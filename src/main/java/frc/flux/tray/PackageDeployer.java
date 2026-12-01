@@ -7,9 +7,13 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -412,6 +416,13 @@ public final class PackageDeployer {
     return val.trim();
   }
 
+  private volatile String lastDeployConfigWarning = "";
+
+  /** Returns any config-overwrite warning emitted by the most recent {@link #deployPackage} call. */
+  public String getLastDeployConfigWarning() {
+    return lastDeployConfigWarning;
+  }
+
   /**
    * Atomically deploys a {@code .fluxpkg.zip} bundle onto the exact JAR executed by {@code
    * robotCommand}, stages and atomically swaps {@code deploy/}, rotates both JAR and {@code
@@ -422,6 +433,7 @@ public final class PackageDeployer {
   public synchronized DeployStamp deployPackage(
       Path fluxPkgZip, RobotTransport robot, boolean forceOverwriteOtherLaptop)
       throws IOException {
+    lastDeployConfigWarning = "";
     RobotSafetyLockout.TransferLease lease =
         lockout.beginTransferLeaseOrThrow("deployPackage:" + fluxPkgZip.getFileName());
     Path tempExtract = null;
@@ -488,6 +500,19 @@ public final class PackageDeployer {
       if (!progress.deploySwapped) {
         Path deployDir = tempExtract.resolve("deploy");
         Files.createDirectories(deployDir);
+        List<String> differingCsvs =
+            detectPackageVsLiveConfigDiffs(deployDir.resolve("configs"), robot);
+        if (!differingCsvs.isEmpty()) {
+          String warning =
+              "WARNING: Package '"
+                  + manifest.packageName()
+                  + "' deploy/configs differs from live robot deploy/configs ("
+                  + String.join(", ", differingCsvs)
+                  + "); overwriting live CSVs. Commit finalized robot CSVs and rebuild a clean"
+                  + " STABLE package so prev_stable matches.";
+          lastDeployConfigWarning = warning;
+          System.err.println(warning);
+        }
         Files.writeString(
             deployDir.resolve("deploy-stamp.json"), newStamp.toJson(), StandardCharsets.UTF_8);
         try {
@@ -524,6 +549,11 @@ public final class PackageDeployer {
           throw new IOException(
               "Failed to snapshot " + activeJarTarget + " into jars/prev_stable.jar.");
         }
+        Path pkgConfigsDir = tempExtract.resolve("deploy").resolve("configs");
+        if (Files.isRegularFile(pkgConfigsDir.resolve("parameters.csv"))) {
+          String stableCfgSha = new FluxFig(pkgConfigsDir).getConfigSha256();
+          robot.writeRemoteText(ConfigSwitcher.LAST_STABLE_CONFIG_SHA_FILE, stableCfgSha + "\n");
+        }
         progress.stableSnapshotSaved = true;
       }
 
@@ -533,6 +563,45 @@ public final class PackageDeployer {
     } finally {
       deleteRecursively(tempExtract);
     }
+  }
+
+  private static List<String> detectPackageVsLiveConfigDiffs(
+      Path pkgConfigsDir, RobotTransport robot) throws IOException {
+    if (!Files.isDirectory(pkgConfigsDir)
+        || !robot.remoteFileExists("deploy/configs/parameters.csv")) {
+      return List.of();
+    }
+    Map<String, String> pkgCsvs = new LinkedHashMap<>();
+    try (Stream<Path> s = Files.list(pkgConfigsDir)) {
+      for (Path p :
+          s.filter(Files::isRegularFile)
+              .filter(f -> f.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".csv"))
+              .sorted()
+              .toList()) {
+        pkgCsvs.put(
+            p.getFileName().toString(),
+            normalizeCsvForDiff(Files.readString(p, StandardCharsets.UTF_8)));
+      }
+    }
+    Set<String> allNames = new TreeSet<>(pkgCsvs.keySet());
+    allNames.addAll(robot.listRemoteCsvFiles("deploy/configs"));
+    List<String> diffs = new ArrayList<>();
+    for (String name : allNames) {
+      if (!name.toLowerCase(Locale.ROOT).endsWith(".csv")) {
+        continue;
+      }
+      String liveRaw = robot.readRemoteText("deploy/configs/" + name);
+      String liveNorm = (liveRaw == null) ? "" : normalizeCsvForDiff(liveRaw);
+      String pkgNorm = pkgCsvs.getOrDefault(name, "");
+      if (!liveNorm.equals(pkgNorm)) {
+        diffs.add(name);
+      }
+    }
+    return diffs;
+  }
+
+  private static String normalizeCsvForDiff(String raw) {
+    return raw.replace("\r\n", "\n").replace('\r', '\n').trim();
   }
 
   private static String buildDeployResumeKey(RobotTransport robot, String activeJarTarget) {
@@ -566,6 +635,7 @@ public final class PackageDeployer {
       if (!robot.copyRemoteDirectory("jars/prev_stable_deploy", "deploy")) {
         throw new IOException("Failed to restore jars/prev_stable_deploy onto deploy/");
       }
+      ConfigSwitcher.refreshLastStableHashFromRemoteDir(robot, "deploy/configs");
       robot.deleteRemoteFile(FluxFig.DEFAULT_TMP_TUNED_SNAPSHOT_REMOTE_PATH);
       inProgressByTarget.clear();
       robot.restartRobotCode();

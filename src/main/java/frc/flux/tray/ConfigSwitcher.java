@@ -26,6 +26,8 @@ public final class ConfigSwitcher {
    */
   public static final String PRE_PRESET_BASE_DIR = "jars/prev_preset_base_configs";
 
+  public static final String LAST_STABLE_CONFIG_SHA_FILE = "jars/last_stable_config_sha.txt";
+
   private static final String PREV_STABLE_CONFIGS_DIR = "jars/prev_stable_deploy/configs";
 
   /** Behavioral delta preset CSV discovered under {@code code/configs/presets/*.csv}. */
@@ -110,6 +112,9 @@ public final class ConfigSwitcher {
       String directive =
           FluxFig.formatActiveProfileDirective(effectiveProfile, mode, sha, channel, preset);
       replaceRemoteConfigsFromLocalDirAtomic(configDir, directive, robot);
+      if (mode == FluxFig.Mode.PRODUCTION) {
+        refreshLockedBaseFromLiveConfigs(robot, sha);
+      }
       robot.deleteRemoteFile(FluxFig.DEFAULT_TMP_TUNED_SNAPSHOT_REMOTE_PATH);
       robot.restartRobotCode();
       return sha;
@@ -144,10 +149,12 @@ public final class ConfigSwitcher {
 
       Map<String, String> baseCsvs = loadRemoteCsvDirectory(robot, baseDir);
       String sha = validateAndHashRemoteCsvs(baseCsvs, robotId);
+      assertLockedBaseMatchesLastStableHash(robot, baseDir, sha);
       String directive =
           FluxFig.formatActiveProfileDirective(
               robotId, FluxFig.Mode.PRODUCTION, sha, "STABLE", "STABLE");
       replaceRemoteConfigsAtomic(baseCsvs, directive, robot);
+      robot.writeRemoteText(LAST_STABLE_CONFIG_SHA_FILE, sha + "\n");
       robot.deleteRemoteFile(FluxFig.DEFAULT_TMP_TUNED_SNAPSHOT_REMOTE_PATH);
       robot.restartRobotCode();
       return new ConfigSwitchResult(robotId, "STABLE", "STABLE", FluxFig.Mode.PRODUCTION, sha);
@@ -186,6 +193,8 @@ public final class ConfigSwitcher {
       if (baseParams == null || baseParams.isBlank()) {
         throw new IOException("Robot has no base parameters.csv under " + baseDir);
       }
+      String baseSha = validateAndHashRemoteCsvs(baseCsvs, robotId);
+      assertLockedBaseMatchesLastStableHash(robot, baseDir, baseSha);
 
       String mergedParams =
           FluxFig.mergeBehavioralPresetParametersCsv(baseParams, presetText, robotId);
@@ -312,10 +321,85 @@ public final class ConfigSwitcher {
           FluxFig.formatActiveProfileDirective(
               activeProfile, FluxFig.Mode.PRODUCTION, release.configSha256(), "STABLE", "STABLE");
       replaceRemoteConfigsFromLocalDirAtomic(hubConfigsDir, directive, robot);
+      refreshLockedBaseFromLiveConfigs(robot, release.configSha256());
       robot.deleteRemoteFile(remoteTmpPath);
       robot.restartRobotCode();
     }
     return release;
+  }
+
+  private static void refreshLockedBaseFromLiveConfigs(RobotTransport robot, String stableSha)
+      throws IOException {
+    boolean hasPrevStable = robot.remoteFileExists(PREV_STABLE_CONFIGS_DIR + "/parameters.csv");
+    if (hasPrevStable) {
+      if (!robot.copyRemoteDirectory("deploy/configs", PREV_STABLE_CONFIGS_DIR)) {
+        throw new IOException(
+            "Failed to refresh " + PREV_STABLE_CONFIGS_DIR + " after STABLE config push.");
+      }
+    }
+    if (!hasPrevStable || robot.remoteFileExists(PRE_PRESET_BASE_DIR + "/parameters.csv")) {
+      if (!robot.copyRemoteDirectory("deploy/configs", PRE_PRESET_BASE_DIR)) {
+        throw new IOException(
+            "Failed to refresh " + PRE_PRESET_BASE_DIR + " after STABLE config push.");
+      }
+    }
+    if (stableSha != null && !stableSha.isBlank()) {
+      robot.writeRemoteText(LAST_STABLE_CONFIG_SHA_FILE, stableSha.trim() + "\n");
+    }
+  }
+
+  /** Recomputes and records {@link #LAST_STABLE_CONFIG_SHA_FILE} from a remote configs directory. */
+  static void refreshLastStableHashFromRemoteDir(RobotTransport robot, String remoteConfigsDir)
+      throws IOException {
+    if (!robot.remoteFileExists(remoteConfigsDir + "/parameters.csv")) {
+      return;
+    }
+    Map<String, String> csvs = loadRemoteCsvDirectory(robot, remoteConfigsDir);
+    Path tempDir = Files.createTempDirectory("fluxtray-stable-sha-");
+    try {
+      for (Map.Entry<String, String> e : csvs.entrySet()) {
+        Files.writeString(tempDir.resolve(e.getKey()), e.getValue(), StandardCharsets.UTF_8);
+      }
+      String sha = new FluxFig(tempDir).getConfigSha256();
+      robot.writeRemoteText(LAST_STABLE_CONFIG_SHA_FILE, sha + "\n");
+    } finally {
+      PackageDeployer.deleteRecursively(tempDir);
+    }
+  }
+
+  private static void assertLockedBaseMatchesLastStableHash(
+      RobotTransport robot, String baseDir, String baseSha) throws IOException {
+    String existingRaw = robot.readRemoteText("deploy/configs/" + FluxFig.ACTIVE_PROFILE_FILE);
+    if (existingRaw != null && !existingRaw.isBlank()) {
+      FluxFig.ActiveProfileDirective existing = FluxFig.parseActiveProfileDirective(existingRaw);
+      if ("STABLE".equalsIgnoreCase(existing.channel())
+          && existing.expectedConfigSha256() != null
+          && !existing.expectedConfigSha256().isBlank()
+          && !baseSha.equalsIgnoreCase(existing.expectedConfigSha256().trim())) {
+        throw new IllegalStateException(
+            "Refusing config switch: locked base "
+                + baseDir
+                + " hash ("
+                + baseSha
+                + ") differs from robot's running STABLE config hash ("
+                + existing.expectedConfigSha256().trim()
+                + "). Re-push STABLE configs or deploy a clean STABLE package first.");
+      }
+    }
+    String recordedStableSha = robot.readRemoteText(LAST_STABLE_CONFIG_SHA_FILE);
+    if (recordedStableSha != null && !recordedStableSha.isBlank()) {
+      String expected = recordedStableSha.trim();
+      if (!baseSha.equalsIgnoreCase(expected)) {
+        throw new IllegalStateException(
+            "Refusing config switch: locked base "
+                + baseDir
+                + " hash ("
+                + baseSha
+                + ") differs from last STABLE config hash ("
+                + expected
+                + "). Re-push STABLE configs or deploy a clean STABLE package first.");
+      }
+    }
   }
 
   private static String resolveOrSnapshotPresetBaseDir(RobotTransport robot) throws IOException {

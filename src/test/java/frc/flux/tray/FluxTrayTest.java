@@ -135,7 +135,9 @@ public final class FluxTrayTest {
               FluxTrayTest::testM130SwitchConfigPresetsLiveTuningTunedSnapshotPosixPathAndRestoreStable,
               FluxTrayTest::testR1LockoutConcurrencyNt4DisconnectAndSnapshotLockoutRethrow,
               FluxTrayTest::testR2ConfigSwitcherNoPrevStablePresetToPresetHashParityAndJarShaIntegrity,
-              FluxTrayTest::testR3SshLockoutMutantsCreatedDirsPoisoningOfflineStallAndSystemCoreRestart);
+              FluxTrayTest::testR3SshLockoutMutantsCreatedDirsPoisoningOfflineStallAndSystemCoreRestart,
+              FluxTrayTest::testSwitchConfigKeepsPushedCsvConfig,
+              FluxTrayTest::testDeployWarnsWhenPackageConfigDiffersFromLive);
       int ran = 0;
       for (RunnableTest suite : suites) {
         suite.run();
@@ -5723,6 +5725,286 @@ public final class FluxTrayTest {
     assertTrue(
         failedRestart.exitCode() != 0,
         "SystemCore restart must exit non-zero when systemctl fails");
+  }
+
+  private static void testSwitchConfigKeepsPushedCsvConfig() throws Exception {
+    Path temp = createTempDir("fluxtray-pt12-");
+    String baseParams =
+        "key,DEFAULT,CHASSIS_3\n"
+            + "controllerProfile,ROBORIO_CANIVORE_2026,ROBORIO_CANIVORE_2026\n"
+            + "loopPeriodMs,20,20\n"
+            + "swerveCanBus,Drivetrain,Drivetrain\n"
+            + "mechCanBus,Mech,rio\n"
+            + "auxCanBus,rio,rio\n"
+            + "maxLinearSpeedMps,4.5,\n"
+            + "maxAngularSpeedRadPerSec,4.71,\n"
+            + "driveStatorLimitAmps,60.0,\n"
+            + "driveSupplyLimitAmps,40.0,\n"
+            + "driveSlipCurrentAmps,60.0,\n"
+            + "joystickSensitivity,0.80,\n"
+            + "rotationSensitivity,1.00,\n"
+            + "pigeonId,20,24\n"
+            + "trackWidthMeters,0.56515,0.5969\n"
+            + "wheelBaseMeters,0.56515,0.5969\n"
+            + "wheelRadiusMeters,0.0508,0.0508\n"
+            + "driveGearRatio,6.394736842105262,6.394736842105262\n"
+            + "turnGearRatio,12.1,12.1\n";
+    String baseSwerve =
+        "robot,corner,driveMotorId,turnMotorId,cancoderId,encoderOffsetRot,invertDrive,invertTurn\n"
+            + "CHASSIS_3,FL,7,8,23,0.121337890625,false,false\n"
+            + "CHASSIS_3,FR,1,2,20,-0.294921875,true,false\n"
+            + "CHASSIS_3,BL,5,6,22,0.0234375,false,false\n"
+            + "CHASSIS_3,BR,3,4,21,0.4716796875,true,false\n";
+    String baseMechs =
+        "robot,mechanism,motorId,canBus,statorLimitAmps,supplyLimitAmps,slipCurrentAmps,gravityType,kP,kI,kD,kS,kV,kA,kG,minPosRot,maxPosRot,followerMotorId,invertFollower,motorInverted,gearRatio\n"
+            + "CHASSIS_3,SwerveDriveFL,7,Drivetrain,60.0,40.0,60.0,NONE,0.90,0.0,0.0,0.14,0.79,0.10,0.0,-10000.0,10000.0,-1,false,false,6.3947\n";
+    String baseCams =
+        "robot,cameraName,portIndex,xMeters,yMeters,zMeters,rollDeg,pitchDeg,yawDeg,stdDevScalar\n";
+    String baseBatt =
+        "batteryName,qrCode,purchaseYear,nominalRintMilliOhms,maxAllowedRintMilliOhms\n"
+            + "2026-B01,FLUX-BAT-2026-B01,2026,15.2,22.0\n";
+
+    Path pkgCfg = temp.resolve("pkg-cfg");
+    Files.createDirectories(pkgCfg);
+    Files.writeString(pkgCfg.resolve("parameters.csv"), baseParams, StandardCharsets.UTF_8);
+    Files.writeString(pkgCfg.resolve("swerve_modules.csv"), baseSwerve, StandardCharsets.UTF_8);
+    Files.writeString(pkgCfg.resolve("mechanisms.csv"), baseMechs, StandardCharsets.UTF_8);
+    Files.writeString(pkgCfg.resolve("cameras.csv"), baseCams, StandardCharsets.UTF_8);
+    Files.writeString(pkgCfg.resolve("batteries.csv"), baseBatt, StandardCharsets.UTF_8);
+
+    Path pushedCfg = temp.resolve("pushed-cfg");
+    Files.createDirectories(pushedCfg);
+    Files.writeString(
+        pushedCfg.resolve("parameters.csv"),
+        baseParams.replace("driveStatorLimitAmps,60.0,", "driveStatorLimitAmps,40.0,"),
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        pushedCfg.resolve("swerve_modules.csv"),
+        baseSwerve.replace("0.4716796875", "0.25"),
+        StandardCharsets.UTF_8);
+    Files.writeString(pushedCfg.resolve("mechanisms.csv"), baseMechs, StandardCharsets.UTF_8);
+    Files.writeString(pushedCfg.resolve("cameras.csv"), baseCams, StandardCharsets.UTF_8);
+    Files.writeString(pushedCfg.resolve("batteries.csv"), baseBatt, StandardCharsets.UTF_8);
+
+    Path presetCrawl = temp.resolve("01_crawl_1p5mps.csv");
+    Files.writeString(
+        presetCrawl,
+        "key,DEFAULT\nmaxLinearSpeedMps,1.5\nmaxAngularSpeedRadPerSec,2.5\njoystickSensitivity,0.65\n",
+        StandardCharsets.UTF_8);
+
+    // Scenario A: Robot seeded with STABLE package, then validated STABLE CSV push updates BR offset
+    // and drive stator limit. Switching to a preset and back to STABLE must preserve pushed CSVs.
+    MockRobotServer rio = new MockRobotServer(temp.resolve("rio-a"), "roborio-2026");
+    rio.setRobotIdentityFile("CHASSIS_3");
+    rio.setRobotStateFile(false, false, "CHASSIS_3");
+    RobotSafetyLockout lockout = new RobotSafetyLockout();
+    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop");
+    ConfigSwitcher switcher = new ConfigSwitcher(lockout);
+    Path jar = writeMinimalJar(temp.resolve("pt12.jar"), "PT12_JAR");
+    Path stablePkg =
+        PackageDeployer.createFluxPkgZip(
+            temp.resolve("STABLE_pt12_roborio-2026_fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_pt12",
+                "roborio-2026",
+                "STABLE",
+                "abc1234",
+                false,
+                configShaOf(pkgCfg),
+                "boris"),
+            jar,
+            pkgCfg);
+    deployer.deployPackage(stablePkg, rio, true);
+
+    String pushedSha = switcher.pushFluxFigConfigs(pushedCfg, null, FluxFig.Mode.PRODUCTION, rio);
+    switcher.switchToBehavioralPreset(presetCrawl, FluxFig.Mode.PRODUCTION, rio);
+    String swerveAfterPreset =
+        Files.readString(
+            rio.rootDir().resolve("deploy/configs/swerve_modules.csv"), StandardCharsets.UTF_8);
+    assertTrue(
+        swerveAfterPreset.contains("0.25") && !swerveAfterPreset.contains("0.4716796875"),
+        "Behavioral preset must preserve pushed BR offset 0.25: " + swerveAfterPreset);
+    FluxFig livePresetFig = FluxFig.load(rio.rootDir().resolve("deploy/configs"), "CHASSIS_3");
+    assertEquals(
+        40.0,
+        livePresetFig.getDouble("driveStatorLimitAmps"),
+        "Behavioral preset must preserve pushed 40 A stator limit");
+    assertEquals(
+        1.5, livePresetFig.getDouble("maxLinearSpeedMps"), "Crawl preset speed must apply");
+
+    ConfigSwitcher.ConfigSwitchResult stableRes = switcher.switchToStableConfig(rio);
+    assertEquals(
+        pushedSha,
+        stableRes.configSha256(),
+        "switchToStableConfig must restore the validated pushed STABLE SHA, not old package SHA");
+    String swerveAfterStable =
+        Files.readString(
+            rio.rootDir().resolve("deploy/configs/swerve_modules.csv"), StandardCharsets.UTF_8);
+    assertTrue(
+        swerveAfterStable.contains("0.25") && !swerveAfterStable.contains("0.4716796875"),
+        "switchToStableConfig must preserve pushed BR offset 0.25: " + swerveAfterStable);
+
+    // Scenario B: No prev_stable_deploy (Gradle-deployed robot using PRE_PRESET_BASE_DIR).
+    MockRobotServer gradleRio = new MockRobotServer(temp.resolve("rio-b"), "roborio-2026");
+    gradleRio.setRobotIdentityFile("CHASSIS_3");
+    gradleRio.setRobotStateFile(false, false, "CHASSIS_3");
+    gradleRio.replaceRemoteDirectoryAtomic(pushedCfg, "deploy/configs");
+    switcher.switchToBehavioralPreset(presetCrawl, FluxFig.Mode.PRODUCTION, gradleRio);
+
+    Path pushedCfg2 = temp.resolve("pushed-cfg-2");
+    Files.createDirectories(pushedCfg2);
+    Files.writeString(pushedCfg2.resolve("parameters.csv"), baseParams, StandardCharsets.UTF_8);
+    Files.writeString(
+        pushedCfg2.resolve("swerve_modules.csv"),
+        baseSwerve.replace("0.4716796875", "0.125"),
+        StandardCharsets.UTF_8);
+    Files.writeString(pushedCfg2.resolve("mechanisms.csv"), baseMechs, StandardCharsets.UTF_8);
+    Files.writeString(pushedCfg2.resolve("cameras.csv"), baseCams, StandardCharsets.UTF_8);
+    Files.writeString(pushedCfg2.resolve("batteries.csv"), baseBatt, StandardCharsets.UTF_8);
+    switcher.pushFluxFigConfigs(pushedCfg2, null, FluxFig.Mode.PRODUCTION, gradleRio);
+    switcher.switchToBehavioralPreset(presetCrawl, FluxFig.Mode.PRODUCTION, gradleRio);
+    String swerveGradleAfter =
+        Files.readString(
+            gradleRio.rootDir().resolve("deploy/configs/swerve_modules.csv"),
+            StandardCharsets.UTF_8);
+    assertTrue(
+        swerveGradleAfter.contains("0.125") && !swerveGradleAfter.contains("0.25"),
+        "Preset switch without prev_stable must refresh PRE_PRESET_BASE_DIR to pushed 0.125: "
+            + swerveGradleAfter);
+
+    // Scenario C: Refuse switching when locked base hash disagrees with robot's last STABLE hash.
+    rio.writeRemoteText(
+        "jars/prev_stable_deploy/configs/swerve_modules.csv",
+        baseSwerve.replace("0.4716796875", "0.999"));
+    boolean presetBlocked = false;
+    try {
+      switcher.switchToBehavioralPreset(presetCrawl, FluxFig.Mode.PRODUCTION, rio);
+    } catch (IllegalStateException expected) {
+      presetBlocked = expected.getMessage().toLowerCase(Locale.ROOT).contains("hash");
+    }
+    assertTrue(
+        presetBlocked,
+        "switchToBehavioralPreset must refuse when locked base hash differs from robot's STABLE hash");
+    boolean stableBlocked = false;
+    try {
+      switcher.switchToStableConfig(rio);
+    } catch (IllegalStateException expected) {
+      stableBlocked = expected.getMessage().toLowerCase(Locale.ROOT).contains("hash");
+    }
+    assertTrue(
+        stableBlocked,
+        "switchToStableConfig must refuse when locked base hash differs from robot's STABLE hash");
+
+    // Scenario D: restoreStable() must resync LAST_STABLE_CONFIG_SHA_FILE to restored base so
+    // subsequent Switch Config succeeds cleanly even if the hash marker had drifted.
+    rio.writeRemoteText(
+        "jars/prev_stable_deploy/configs/swerve_modules.csv",
+        baseSwerve.replace("0.4716796875", "0.25"));
+    rio.writeRemoteText(ConfigSwitcher.LAST_STABLE_CONFIG_SHA_FILE, "deadbeef\n");
+    deployer.restoreStable(rio);
+    ConfigSwitcher.ConfigSwitchResult postRestorePreset =
+        switcher.switchToBehavioralPreset(presetCrawl, FluxFig.Mode.PRODUCTION, rio);
+    assertEquals(
+        "EXPERIMENTAL",
+        postRestorePreset.channel(),
+        "Switch Config must succeed cleanly after restoreStable() resyncs last stable hash");
+  }
+
+  private static void testDeployWarnsWhenPackageConfigDiffersFromLive() throws Exception {
+    Path temp = createTempDir("fluxtray-pt20-");
+    String baseParams =
+        "key,DEFAULT,CHASSIS_3\n"
+            + "controllerProfile,ROBORIO_CANIVORE_2026,ROBORIO_CANIVORE_2026\n"
+            + "loopPeriodMs,20,20\n"
+            + "swerveCanBus,Drivetrain,Drivetrain\n"
+            + "mechCanBus,Mech,rio\n"
+            + "auxCanBus,rio,rio\n"
+            + "maxLinearSpeedMps,4.5,\n"
+            + "maxAngularSpeedRadPerSec,4.71,\n"
+            + "driveStatorLimitAmps,60.0,\n"
+            + "driveSupplyLimitAmps,40.0,\n"
+            + "driveSlipCurrentAmps,60.0,\n"
+            + "pigeonId,20,24\n"
+            + "trackWidthMeters,0.56515,0.5969\n"
+            + "wheelBaseMeters,0.56515,0.5969\n"
+            + "wheelRadiusMeters,0.0508,0.0508\n"
+            + "driveGearRatio,6.394736842105262,6.394736842105262\n"
+            + "turnGearRatio,12.1,12.1\n";
+    String oldSwerve =
+        "robot,corner,driveMotorId,turnMotorId,cancoderId,encoderOffsetRot,invertDrive,invertTurn\n"
+            + "CHASSIS_3,FL,7,8,23,0.121337890625,false,false\n"
+            + "CHASSIS_3,FR,1,2,20,-0.294921875,true,false\n"
+            + "CHASSIS_3,BL,5,6,22,0.0234375,false,false\n"
+            + "CHASSIS_3,BR,3,4,21,0.4716796875,true,false\n";
+    String zeroedSwerve = oldSwerve.replace("0.4716796875", "0.25");
+    String mechs =
+        "robot,mechanism,motorId,canBus,statorLimitAmps,supplyLimitAmps,slipCurrentAmps,gravityType,kP,kI,kD,kS,kV,kA,kG,minPosRot,maxPosRot,followerMotorId,invertFollower,motorInverted,gearRatio\n"
+            + "CHASSIS_3,SwerveDriveFL,7,Drivetrain,60.0,40.0,60.0,NONE,0.90,0.0,0.0,0.14,0.79,0.10,0.0,-10000.0,10000.0,-1,false,false,6.3947\n";
+
+    Path liveCfg = temp.resolve("live-cfg");
+    Files.createDirectories(liveCfg);
+    Files.writeString(liveCfg.resolve("parameters.csv"), baseParams, StandardCharsets.UTF_8);
+    Files.writeString(liveCfg.resolve("swerve_modules.csv"), zeroedSwerve, StandardCharsets.UTF_8);
+    Files.writeString(liveCfg.resolve("mechanisms.csv"), mechs, StandardCharsets.UTF_8);
+
+    Path pkgCfg = temp.resolve("pkg-cfg");
+    Files.createDirectories(pkgCfg);
+    Files.writeString(pkgCfg.resolve("parameters.csv"), baseParams, StandardCharsets.UTF_8);
+    Files.writeString(pkgCfg.resolve("swerve_modules.csv"), oldSwerve, StandardCharsets.UTF_8);
+    Files.writeString(pkgCfg.resolve("mechanisms.csv"), mechs, StandardCharsets.UTF_8);
+
+    MockRobotServer rio = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rio.setRobotIdentityFile("CHASSIS_3");
+    rio.setRobotStateFile(false, false, "CHASSIS_3");
+    rio.replaceRemoteDirectoryAtomic(liveCfg, "deploy/configs");
+
+    Path jar = writeMinimalJar(temp.resolve("pt20.jar"), "PT20_JAR");
+    Path stalePkg =
+        PackageDeployer.createFluxPkgZip(
+            temp.resolve("STABLE_pt20_roborio-2026_fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_pt20",
+                "roborio-2026",
+                "STABLE",
+                "abc5678",
+                false,
+                configShaOf(pkgCfg),
+                "boris"),
+            jar,
+            pkgCfg);
+
+    PackageDeployer deployer = new PackageDeployer(new RobotSafetyLockout(), "ct-laptop");
+    java.io.PrintStream origErr = System.err;
+    ByteArrayOutputStream errBuf1 = new ByteArrayOutputStream();
+    try {
+      System.setErr(new java.io.PrintStream(errBuf1, true, StandardCharsets.UTF_8));
+      deployer.deployPackage(stalePkg, rio, true);
+    } finally {
+      System.setErr(origErr);
+    }
+    String warn1 = errBuf1.toString(StandardCharsets.UTF_8);
+    assertTrue(
+        warn1.contains("WARNING") && warn1.contains("swerve_modules.csv"),
+        "Deploying a package whose CSVs differ from live robot configs must warn on stderr naming swerve_modules.csv, got: "
+            + warn1);
+    assertTrue(
+        deployer.getLastDeployConfigWarning().contains("swerve_modules.csv"),
+        "getLastDeployConfigWarning() must record differing CSV filenames: "
+            + deployer.getLastDeployConfigWarning());
+
+    // Re-deploying the exact same package (now matching live configs) must emit no mismatch warning.
+    ByteArrayOutputStream errBuf2 = new ByteArrayOutputStream();
+    try {
+      System.setErr(new java.io.PrintStream(errBuf2, true, StandardCharsets.UTF_8));
+      deployer.deployPackage(stalePkg, rio, true);
+    } finally {
+      System.setErr(origErr);
+    }
+    String warn2 = errBuf2.toString(StandardCharsets.UTF_8);
+    assertTrue(
+        !warn2.contains("WARNING") && deployer.getLastDeployConfigWarning().isEmpty(),
+        "Deploying a package whose CSVs match live robot configs must not emit a mismatch warning, got: "
+            + warn2);
   }
 
   private static Path writeMinimalJar(Path jarPath, String marker) throws IOException {
