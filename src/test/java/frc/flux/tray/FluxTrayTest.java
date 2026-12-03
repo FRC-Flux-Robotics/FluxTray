@@ -137,7 +137,8 @@ public final class FluxTrayTest {
               FluxTrayTest::testR2ConfigSwitcherNoPrevStablePresetToPresetHashParityAndJarShaIntegrity,
               FluxTrayTest::testR3SshLockoutMutantsCreatedDirsPoisoningOfflineStallAndSystemCoreRestart,
               FluxTrayTest::testSwitchConfigKeepsPushedCsvConfig,
-              FluxTrayTest::testDeployWarnsWhenPackageConfigDiffersFromLive);
+              FluxTrayTest::testDeployWarnsWhenPackageConfigDiffersFromLive,
+              FluxTrayTest::testSnapshotAuditPrintsNoDataForFailedCapture);
       int ran = 0;
       for (RunnableTest suite : suites) {
         suite.run();
@@ -6005,6 +6006,122 @@ public final class FluxTrayTest {
         !warn2.contains("WARNING") && deployer.getLastDeployConfigWarning().isEmpty(),
         "Deploying a package whose CSVs match live robot configs must not emit a mismatch warning, got: "
             + warn2);
+  }
+
+  private static void testSnapshotAuditPrintsNoDataForFailedCapture() throws Exception {
+    java.io.PrintStream origOut = System.out;
+    String emptyAuditOut;
+    String failedAuditOut;
+    String headerOnlyAuditOut;
+    try {
+      FluxSystemSnapshot emptySnap = FluxSystemSnapshot.parse("");
+      ByteArrayOutputStream emptyBuf = new ByteArrayOutputStream();
+      System.setOut(new java.io.PrintStream(emptyBuf, true, StandardCharsets.UTF_8));
+      FluxTrayMain.printSnapshotAudit("empty-snapshot", emptySnap);
+      emptyAuditOut = emptyBuf.toString(StandardCharsets.UTF_8);
+
+      FluxSystemSnapshot failedSnap =
+          FluxSystemSnapshot.parse("# system-snapshot capture failed (non-fatal): SSH exit 255\n");
+      ByteArrayOutputStream failedBuf = new ByteArrayOutputStream();
+      System.setOut(new java.io.PrintStream(failedBuf, true, StandardCharsets.UTF_8));
+      FluxTrayMain.printSnapshotAudit("failed-capture", failedSnap);
+      failedAuditOut = failedBuf.toString(StandardCharsets.UTF_8);
+
+      FluxSystemSnapshot rioHeaderOnly =
+          FluxSystemSnapshot.parse(
+              "[PLATFORM]\ncontrollerType=ROBORIO\nhostname=roboRIO-10413-FRC\n");
+      assertEquals(0, rioHeaderOnly.measuredMetricCount(), "Header-only snapshot has 0 measured");
+      assertEquals(8, rioHeaderOnly.applicableMetricCount(), "ROBORIO has 8 applicable metrics");
+      ByteArrayOutputStream headerBuf = new ByteArrayOutputStream();
+      System.setOut(new java.io.PrintStream(headerBuf, true, StandardCharsets.UTF_8));
+      FluxTrayMain.printSnapshotAudit("roborio-header-only", rioHeaderOnly);
+      headerOnlyAuditOut = headerBuf.toString(StandardCharsets.UTF_8);
+    } finally {
+      System.setOut(origOut);
+    }
+
+    assertTrue(
+        emptyAuditOut.contains("NO DATA")
+            && emptyAuditOut.contains("0/14")
+            && !emptyAuditOut.contains("NOMINAL"),
+        "Empty snapshot audit must print NO DATA (0/14) and never NOMINAL, got:\n" + emptyAuditOut);
+    assertTrue(
+        failedAuditOut.contains("NO DATA")
+            && failedAuditOut.contains("0/14")
+            && !failedAuditOut.contains("NOMINAL"),
+        "Failed capture audit must print NO DATA (0/14) and never NOMINAL, got:\n"
+            + failedAuditOut);
+    assertTrue(
+        headerOnlyAuditOut.contains("NO DATA")
+            && headerOnlyAuditOut.contains("0/8")
+            && !headerOnlyAuditOut.contains("NOMINAL"),
+        "Header-only ROBORIO audit must print NO DATA (0/8) and never NOMINAL, got:\n"
+            + headerOnlyAuditOut);
+
+    Path temp = createTempDir("fluxtray-pt14-watch-verdict-");
+    Path hubDir = temp.resolve("FLUX-10413-Hub");
+    createSampleFluxFigConfigs(hubDir.resolve("03_FluxFig_Configs"), "Drivetrain", 60.0);
+    Path dsLogDir = temp.resolve("ds-logs");
+    Files.createDirectories(dsLogDir);
+
+    MockRobotServer rio = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rio.seedSimulatedMatchLogs("2026-12-03_14-30-00", "FUEL", "a1b2c3d4");
+    RobotSafetyLockout lockout = new RobotSafetyLockout();
+    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null);
+    BatteryAndRunManager mgr = new BatteryAndRunManager(hubDir, lockout, audio);
+    mgr.selectBattery("2026-B03");
+
+    rio.setNextSnapshotRaw("# system-snapshot capture failed (non-fatal): timeout\n");
+    CompletedRunBundle noDataBundle =
+        mgr.pullManualRunLogs(
+            "run_pt14_nodata",
+            "FUEL",
+            "88b120c",
+            "a1b2c3d4",
+            rio,
+            dsLogDir,
+            null,
+            5_000L,
+            null,
+            null);
+    assertEquals(
+        "NO DATA",
+        noDataBundle.systemSnapshot().verdictSummary(noDataBundle.watchDecisions()),
+        "Failed snapshot capture verdict must be NO DATA");
+    String noDataMeta =
+        Files.readString(noDataBundle.runDir().resolve("run-meta.json"), StandardCharsets.UTF_8);
+    assertTrue(
+        noDataMeta.contains("\"watchAlertCount\": 0")
+            && noDataMeta.contains("\"watchVerdict\": \"NO DATA\""),
+        "run-meta.json must record watchVerdict=\"NO DATA\" for failed capture, got:\n"
+            + noDataMeta);
+
+    rio.setNextSnapshotRaw(
+        "[PLATFORM]\ncontrollerType=ROBORIO\nhostname=roboRIO-10413-FRC\n"
+            + "[CPU_AND_IRQ]\ntotalCpuPct=24.5\n[STORAGE]\nfreeStorageMb=480.0\n");
+    CompletedRunBundle nominalBundle =
+        mgr.pullManualRunLogs(
+            "run_pt14_nominal",
+            "FUEL",
+            "88b120c",
+            "a1b2c3d4",
+            rio,
+            dsLogDir,
+            null,
+            10_000L,
+            null,
+            null);
+    assertEquals(
+        "NOMINAL",
+        nominalBundle.systemSnapshot().verdictSummary(nominalBundle.watchDecisions()),
+        "Healthy measured snapshot verdict must be NOMINAL");
+    String nominalMeta =
+        Files.readString(nominalBundle.runDir().resolve("run-meta.json"), StandardCharsets.UTF_8);
+    assertTrue(
+        nominalMeta.contains("\"watchAlertCount\": 0")
+            && nominalMeta.contains("\"watchVerdict\": \"NOMINAL\""),
+        "run-meta.json must record watchVerdict=\"NOMINAL\" for healthy measured snapshot, got:\n"
+            + nominalMeta);
   }
 
   private static Path writeMinimalJar(Path jarPath, String marker) throws IOException {

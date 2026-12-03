@@ -309,7 +309,8 @@ public final class BatteryAndRunManager {
           false,
           "COMPLETE",
           audioRecorder.recordedCues(),
-          decisions);
+          decisions,
+          snapshot.verdictSummary(decisions));
 
       Path targetDir =
           logsOutputDir != null ? logsOutputDir : hubRootDir.resolve(DEFAULT_LOGS_SUBDIR_NAME);
@@ -496,7 +497,8 @@ public final class BatteryAndRunManager {
           false,
           "COMPLETE",
           audioRecorder.recordedCues(),
-          decisions);
+          decisions,
+          snapshot.verdictSummary(decisions));
       audioRecorder.clearRecordedCues();
 
       boolean hasCustomZip = customZipFileName != null && !customZipFileName.isBlank();
@@ -568,7 +570,8 @@ public final class BatteryAndRunManager {
         true,
         "PENDING_ROBOT_LOGS",
         audioRecorder.recordedCues(),
-        List.of());
+        List.of(),
+        "NO DATA");
     audioRecorder.clearRecordedCues();
 
     return new CompletedRunBundle(
@@ -666,6 +669,7 @@ public final class BatteryAndRunManager {
               true,
               "COMPLETE",
               decisions.size(),
+              snapshot.verdictSummary(decisions),
               voiceNotesBlock);
 
           Path tempZip = Files.createTempFile("fluxtray-zip-", ".zip");
@@ -1293,7 +1297,8 @@ public final class BatteryAndRunManager {
       boolean isFmsMatch,
       String syncStatus,
       List<VoiceCue> voiceCues,
-      List<WatchDecision> watchDecisions)
+      List<WatchDecision> watchDecisions,
+      String watchVerdict)
       throws IOException {
     StringBuilder voiceBlock = new StringBuilder(512);
     voiceBlock.append("  \"voiceNotes\": [\n");
@@ -1325,6 +1330,7 @@ public final class BatteryAndRunManager {
         isFmsMatch,
         syncStatus,
         watchDecisions.size(),
+        watchVerdict,
         voiceBlock.toString());
   }
 
@@ -1343,12 +1349,15 @@ public final class BatteryAndRunManager {
       boolean isFmsMatch,
       String syncStatus,
       int watchAlertCount,
+      String watchVerdict,
       String voiceNotesBlock)
       throws IOException {
     String effectiveChannel =
         (configChannel == null || configChannel.isBlank()) ? "STABLE" : configChannel.trim();
     String effectivePreset =
         (configPreset == null || configPreset.isBlank()) ? "STABLE" : configPreset.trim();
+    String effectiveWatchVerdict =
+        (watchVerdict == null || watchVerdict.isBlank()) ? "NO DATA" : watchVerdict.trim();
     StringBuilder sb = new StringBuilder(1024);
     sb.append("{\n");
     sb.append("  \"runId\": \"").append(esc(runId)).append("\",\n");
@@ -1364,6 +1373,7 @@ public final class BatteryAndRunManager {
     sb.append("  \"isFmsMatch\": ").append(isFmsMatch).append(",\n");
     sb.append("  \"syncStatus\": \"").append(esc(syncStatus)).append("\",\n");
     sb.append("  \"watchAlertCount\": ").append(watchAlertCount).append(",\n");
+    sb.append("  \"watchVerdict\": \"").append(esc(effectiveWatchVerdict)).append("\",\n");
     sb.append(voiceNotesBlock).append("\n");
     sb.append("}\n");
     Files.writeString(metaFile, sb.toString(), StandardCharsets.UTF_8);

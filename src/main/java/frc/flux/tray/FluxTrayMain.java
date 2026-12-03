@@ -477,50 +477,72 @@ public final class FluxTrayMain {
   }
 
   public static void printSnapshotAudit(String label, FluxSystemSnapshot snap) {
-    List<WatchDecision> decisions = snap.evaluate();
+    FluxSystemSnapshot effectiveSnap =
+        (snap != null) ? snap : FluxSystemSnapshot.parse("");
+    List<WatchDecision> decisions = effectiveSnap.evaluate();
+    int measuredMetrics = effectiveSnap.measuredMetricCount();
+    int applicableMetrics = effectiveSnap.applicableMetricCount();
+    String verdict = effectiveSnap.verdictSummary(decisions);
     System.out.println("======================================================================");
     System.out.printf(
         Locale.US,
         " FLUX 10413 Offline System Watch Audit — %s (%s)%n",
         label,
-        snap.controllerType());
+        effectiveSnap.controllerType());
     System.out.println("======================================================================");
     System.out.printf(
         Locale.US,
         " Loop Period: %s (p50=%s, p99=%s, max=%s, 1stEnable=%s)%n",
-        FluxSystemSnapshot.formatMetric(snap.loopPeriodMs(), "%.1f", " ms"),
-        FluxSystemSnapshot.formatMetric(snap.loopMedianMs(), "%.2f", " ms"),
-        FluxSystemSnapshot.formatMetric(snap.loopP99Ms(), "%.2f", " ms"),
-        FluxSystemSnapshot.formatMetric(snap.loopMaxMs(), "%.2f", " ms"),
-        FluxSystemSnapshot.formatMetric(snap.firstEnablePeakMs(), "%.2f", " ms"));
+        FluxSystemSnapshot.formatMetric(effectiveSnap.loopPeriodMs(), "%.1f", " ms"),
+        FluxSystemSnapshot.formatMetric(effectiveSnap.loopMedianMs(), "%.2f", " ms"),
+        FluxSystemSnapshot.formatMetric(effectiveSnap.loopP99Ms(), "%.2f", " ms"),
+        FluxSystemSnapshot.formatMetric(effectiveSnap.loopMaxMs(), "%.2f", " ms"),
+        FluxSystemSnapshot.formatMetric(effectiveSnap.firstEnablePeakMs(), "%.2f", " ms"));
     System.out.printf(
         Locale.US,
         " CPU Load:    Total=%s (Java=%s, Vision C++=%s, softirq=%s)%n",
-        FluxSystemSnapshot.formatMetric(snap.totalCpuPct(), "%.1f", "%"),
-        FluxSystemSnapshot.formatMetric(snap.javaProcessCpuPct(), "%.1f", "%"),
-        FluxSystemSnapshot.formatMetric(snap.visionDaemonCpuPct(), "%.1f", "%"),
-        FluxSystemSnapshot.formatMetric(snap.softIrqPct(), "%.1f", "%"));
+        FluxSystemSnapshot.formatMetric(effectiveSnap.totalCpuPct(), "%.1f", "%"),
+        FluxSystemSnapshot.formatMetric(effectiveSnap.javaProcessCpuPct(), "%.1f", "%"),
+        FluxSystemSnapshot.formatMetric(effectiveSnap.visionDaemonCpuPct(), "%.1f", "%"),
+        FluxSystemSnapshot.formatMetric(effectiveSnap.softIrqPct(), "%.1f", "%"));
     System.out.printf(
         Locale.US,
         " Thermal/Pwr: %s @ %s (throttled=%s) | Free Storage: %s%n",
-        FluxSystemSnapshot.formatMetric(snap.cpuTempC(), "%.1f", " °C"),
-        FluxSystemSnapshot.formatMetric(snap.cpuFreqMHz(), "%.0f", " MHz"),
-        FluxSystemSnapshot.formatHexFlags(snap.throttledFlags()),
-        FluxSystemSnapshot.formatMetric(snap.freeStorageMb(), "%.0f", " MB"));
+        FluxSystemSnapshot.formatMetric(effectiveSnap.cpuTempC(), "%.1f", " °C"),
+        FluxSystemSnapshot.formatMetric(effectiveSnap.cpuFreqMHz(), "%.0f", " MHz"),
+        FluxSystemSnapshot.formatHexFlags(effectiveSnap.throttledFlags()),
+        FluxSystemSnapshot.formatMetric(effectiveSnap.freeStorageMb(), "%.0f", " MB"));
     System.out.printf(
         Locale.US,
         " JVM & PMU:   Alloc=%s, GCs=%s (GC Overruns=%s) | IPC=%s, LLC Miss=%s%n",
-        FluxSystemSnapshot.formatMetric(snap.heapAllocRateMbPerSec(), "%.2f", " MB/s"),
-        FluxSystemSnapshot.formatCounter(snap.gcCount(), ""),
-        FluxSystemSnapshot.formatCounter(snap.gcCorrelatedLoopSpikes(), ""),
-        FluxSystemSnapshot.formatMetric(snap.ipc(), "%.2f", ""),
-        FluxSystemSnapshot.formatMetric(snap.llcMissPct(), "%.1f", "%"));
+        FluxSystemSnapshot.formatMetric(effectiveSnap.heapAllocRateMbPerSec(), "%.2f", " MB/s"),
+        FluxSystemSnapshot.formatCounter(effectiveSnap.gcCount(), ""),
+        FluxSystemSnapshot.formatCounter(effectiveSnap.gcCorrelatedLoopSpikes(), ""),
+        FluxSystemSnapshot.formatMetric(effectiveSnap.ipc(), "%.2f", ""),
+        FluxSystemSnapshot.formatMetric(effectiveSnap.llcMissPct(), "%.1f", "%"));
     System.out.println("----------------------------------------------------------------------");
-    if (decisions.isEmpty()) {
-      System.out.println(" VERDICT: NOMINAL (0 watch metric anomalies detected)");
+    if ("NO DATA".equals(verdict)) {
+      System.out.printf(
+          Locale.US,
+          " VERDICT: %s (%d/%d applicable watch metrics measured; capture empty or failed)%n",
+          verdict,
+          measuredMetrics,
+          applicableMetrics);
+    } else if (decisions.isEmpty()) {
+      System.out.printf(
+          Locale.US,
+          " VERDICT: %s (%d/%d applicable watch metrics measured; 0 watch metric anomalies detected)%n",
+          verdict,
+          measuredMetrics,
+          applicableMetrics);
     } else {
-      System.out.println(
-          " VERDICT: " + decisions.size() + " ACTIONABLE WATCH DECISION(S) TRIGGERED:");
+      System.out.printf(
+          Locale.US,
+          " VERDICT: %s (%d/%d applicable watch metrics measured; %d ACTIONABLE WATCH DECISION(S) TRIGGERED):%n",
+          verdict,
+          measuredMetrics,
+          applicableMetrics,
+          decisions.size());
       for (int i = 0; i < decisions.size(); i++) {
         WatchDecision d = decisions.get(i);
         System.out.printf(
