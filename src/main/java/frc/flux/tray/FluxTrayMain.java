@@ -274,6 +274,9 @@ public final class FluxTrayMain {
       case ROBOT_STATUS -> {
         return printRobotStatus(cmd, clockMs);
       }
+      case BOOTSTRAP_ROBORIO -> {
+        return executeBootstrapRoboRio(cmd, clockMs);
+      }
       case VERSION -> {
         System.out.println("FluxTray " + ReleaseVersionHelper.detectCurrentVersion());
         return 0;
@@ -396,10 +399,66 @@ public final class FluxTrayMain {
     }
   }
 
+  private static int executeBootstrapRoboRio(ParsedCommand cmd, LongSupplier clockMs)
+      throws IOException {
+    String robotId;
+    try {
+      robotId = RobotBootstrapper.normalizeAndValidateRobotId(cmd.verbArg());
+    } catch (IllegalArgumentException badId) {
+      System.err.println("ERROR: " + badId.getMessage());
+      return FluxTrayCli.USAGE_EXIT_CODE;
+    }
+    String pkgOpt = cmd.optionOrNull("--package");
+    Path stablePkg = (pkgOpt != null && !pkgOpt.isBlank()) ? Path.of(pkgOpt.trim()) : null;
+    String keyOpt = cmd.optionOrNull("--ssh-key");
+    Path sshKey = (keyOpt != null && !keyOpt.isBlank()) ? Path.of(keyOpt.trim()) : null;
+    boolean skipSshKey = cmd.hasFlag("--skip-ssh-key");
+    boolean force = cmd.hasFlag("--force");
+
+    RobotSafetyLockout lockout = new RobotSafetyLockout();
+    RobotFileOps robot = buildRobotFileOps(cmd, lockout, clockMs);
+    PackageDeployer deployer = new PackageDeployer(lockout, resolveLaptopId(), clockMs);
+    RobotBootstrapper bootstrapper = new RobotBootstrapper();
+    RobotBootstrapper.BootstrapResult res =
+        bootstrapper.bootstrap(robotId, robot, deployer, sshKey, skipSshKey, stablePkg, force);
+
+    System.out.println("Bootstrap Complete: " + res.robotId() + " (" + res.host() + ")");
+    System.out.println(
+        "SSH Key           : "
+            + (res.sshKeyInstalled()
+                ? (res.usedInteractiveKeyInstall() ? "INSTALLED (interactive)" : "VERIFIED")
+                : "SKIPPED"));
+    System.out.println(
+        "Hardware Serial   : "
+            + (!res.hardwareSerial().isEmpty()
+                ? res.hardwareSerial()
+                : "<unavailable via SSH; read from http://" + res.host() + ">"));
+    System.out.println(
+        "Heartbeat Confirm : " + (res.heartbeatConfirmed() ? "CONFIRMED DISABLED" : "PENDING"));
+    if (res.seededStableStamp() != null) {
+      System.out.println(
+          "Seeded STABLE     : "
+              + res.seededStableStamp().packageName()
+              + " ["
+              + res.seededStableStamp().channel()
+              + "] git="
+              + res.seededStableStamp().gitSha()
+              + " config="
+              + res.seededStableStamp().configSha());
+    }
+    printStatusRecord(res.status());
+    return 0;
+  }
+
   private static int printRobotStatus(ParsedCommand cmd, LongSupplier clockMs) throws IOException {
     RobotSafetyLockout lockout = new RobotSafetyLockout();
     RobotFileOps robot = buildRobotFileOps(cmd, lockout, clockMs);
     PackageDeployer.RobotCodeStatus status = PackageDeployer.inspectRobotCode(robot);
+    printStatusRecord(status);
+    return status.generation() == PackageDeployer.CodeGeneration.UNREACHABLE ? 2 : 0;
+  }
+
+  private static void printStatusRecord(PackageDeployer.RobotCodeStatus status) {
     System.out.println("Robot Code Status : " + status.summary());
     System.out.println("Generation        : " + status.generation());
     System.out.println("Platform          : " + status.platform());
@@ -449,7 +508,6 @@ public final class FluxTrayMain {
         }
       }
     }
-    return status.generation() == PackageDeployer.CodeGeneration.UNREACHABLE ? 2 : 0;
   }
 
   private static void executePullAndPackageLogs(ParsedCommand cmd, LongSupplier clockMs)

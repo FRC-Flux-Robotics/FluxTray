@@ -429,21 +429,22 @@ public final class PackageDeployer {
   public synchronized void restoreStable(RobotFileOps robot) throws IOException {
     RobotSafetyLockout.TransferLease lease = lockout.beginTransferLeaseOrThrow("restoreStable");
     try (lease) {
-      robot.assertRobotDisabledForTransfer("restoreStable");
-      if (!robot.remoteFileExists("jars/prev_stable.jar")) {
+      RobotFileOps recoveryOps = robot.forRecoveryRestore();
+      recoveryOps.assertRobotDisabledForTransfer("restoreStable");
+      if (!recoveryOps.remoteFileExists("jars/prev_stable.jar")) {
         throw new IOException("No jars/prev_stable.jar found on robot to restore.");
       }
-      String activeJarTarget = robot.resolveActiveJarRemotePath();
-      if (!robot.copyRemoteFile("jars/prev_stable.jar", activeJarTarget)) {
+      String activeJarTarget = recoveryOps.resolveActiveJarRemotePath();
+      if (!recoveryOps.copyRemoteFile("jars/prev_stable.jar", activeJarTarget)) {
         throw new IOException("Failed to restore jars/prev_stable.jar onto " + activeJarTarget);
       }
-      if (!robot.copyRemoteDirectory("jars/prev_stable_deploy", "deploy")) {
+      if (!recoveryOps.copyRemoteDirectory("jars/prev_stable_deploy", "deploy")) {
         throw new IOException("Failed to restore jars/prev_stable_deploy onto deploy/");
       }
-      ConfigSwitcher.refreshLastStableHashFromRemoteDir(robot, "deploy/configs");
-      robot.deleteRemoteFile(FluxContracts.TUNED_SNAPSHOT_REMOTE_PATH);
+      ConfigSwitcher.refreshLastStableHashFromRemoteDir(recoveryOps, "deploy/configs");
+      recoveryOps.deleteRemoteFile(FluxContracts.TUNED_SNAPSHOT_REMOTE_PATH);
       inProgressByTarget.clear();
-      robot.restartRobotCode();
+      recoveryOps.restartRobotCode();
     }
   }
 

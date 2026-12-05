@@ -36,6 +36,7 @@ public final class FluxTrayCli {
     SYNC_PENDING("--sync-pending", ArgKind.OPTIONAL),
     SELF_TEST("--self-test", ArgKind.NONE),
     ROBOT_STATUS("--robot-status", ArgKind.NONE),
+    BOOTSTRAP_ROBORIO("--bootstrap-roborio", ArgKind.REQUIRED),
     VERSION("--version", ArgKind.NONE),
     CHECK_UPDATE("--check-update", ArgKind.NONE),
     SELF_UPDATE("--self-update", ArgKind.NONE),
@@ -72,6 +73,7 @@ public final class FluxTrayCli {
           "--systemcore",
           "--allow-missing-heartbeat",
           "--force",
+          "--skip-ssh-key",
           "--auto-update",
           "--no-auto-update");
 
@@ -96,6 +98,8 @@ public final class FluxTrayCli {
           "--mode",
           "--author",
           "--notes",
+          "--package",
+          "--ssh-key",
           "--update-repo");
 
   /** Raised for any CLI syntax, verb-count, or unknown-flag error (maps to exit code 2). */
@@ -251,6 +255,7 @@ public final class FluxTrayCli {
       java -jar dist/FluxTray.jar --check-update [--update-repo <owner/repo>]
       java -jar dist/FluxTray.jar --self-update [--update-repo <owner/repo>]
       java -jar dist/FluxTray.jar --robot-status [--host <ip>] [--roborio|--systemcore]
+      java -jar dist/FluxTray.jar --bootstrap-roborio <ROBOT_ID> [--host <ip>] [--roborio|--systemcore] [--package <stable.fluxpkg.zip>] [--ssh-key <path>] [--skip-ssh-key] [--force]
       java -jar dist/FluxTray.jar --version
       java -jar dist/FluxTray.jar --print-ssh-capture-cmd
       java -jar dist/FluxTray.jar --self-test

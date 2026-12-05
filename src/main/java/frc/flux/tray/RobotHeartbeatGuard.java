@@ -34,6 +34,7 @@ final class RobotHeartbeatGuard {
   private final RobotSafetyLockout lockout;
   private final LongSupplier clockMs;
   private final boolean allowMissingHeartbeat;
+  private final boolean recoveryRestore;
   private final String heartbeatFilePath;
   private final CheckedCommandRunner commandRunner;
 
@@ -43,9 +44,20 @@ final class RobotHeartbeatGuard {
       boolean allowMissingHeartbeat,
       String heartbeatFilePath,
       CheckedCommandRunner commandRunner) {
+    this(lockout, clockMs, allowMissingHeartbeat, false, heartbeatFilePath, commandRunner);
+  }
+
+  private RobotHeartbeatGuard(
+      RobotSafetyLockout lockout,
+      LongSupplier clockMs,
+      boolean allowMissingHeartbeat,
+      boolean recoveryRestore,
+      String heartbeatFilePath,
+      CheckedCommandRunner commandRunner) {
     this.lockout = lockout;
     this.clockMs = Objects.requireNonNull(clockMs, "clockMs must not be null");
     this.allowMissingHeartbeat = allowMissingHeartbeat;
+    this.recoveryRestore = recoveryRestore;
     this.heartbeatFilePath =
         (heartbeatFilePath != null && !heartbeatFilePath.isBlank())
             ? heartbeatFilePath
@@ -55,6 +67,17 @@ final class RobotHeartbeatGuard {
 
   boolean isAllowMissingHeartbeat() {
     return allowMissingHeartbeat;
+  }
+
+  boolean isRecoveryRestore() {
+    return recoveryRestore;
+  }
+
+  RobotHeartbeatGuard withRecoveryRestore() {
+    return recoveryRestore
+        ? this
+        : new RobotHeartbeatGuard(
+            lockout, clockMs, allowMissingHeartbeat, true, heartbeatFilePath, commandRunner);
   }
 
   String heartbeatFilePath() {
@@ -71,7 +94,7 @@ final class RobotHeartbeatGuard {
     }
     HeartbeatSample sample = readSample();
     if (!sample.present()) {
-      if (allowMissingHeartbeat || !sample.robotJvmRunning()) {
+      if (allowMissingHeartbeat || recoveryRestore || !sample.robotJvmRunning()) {
         return;
       }
       throw new IllegalStateException(
@@ -83,7 +106,7 @@ final class RobotHeartbeatGuard {
     }
     HeartbeatStatus status = sample.status();
     if (!status.valid()) {
-      if (!sample.robotJvmRunning()) {
+      if (recoveryRestore || !sample.robotJvmRunning()) {
         return;
       }
       throw new IllegalStateException(
@@ -108,6 +131,9 @@ final class RobotHeartbeatGuard {
           "LOCKOUT [" + heartbeatFilePath + "]: Robot is " + reason + "; blocked " + operationName);
     }
     if (sample.remoteEpochSec() <= 0L) {
+      if (recoveryRestore) {
+        return;
+      }
       throw new IllegalStateException(
           "LOCKOUT ["
               + heartbeatFilePath
@@ -116,7 +142,7 @@ final class RobotHeartbeatGuard {
     }
     long remoteNowMs = sample.remoteEpochSec() * 1_000L;
     if (status.isStale(remoteNowMs, HEARTBEAT_MAX_AGE_MS)) {
-      if (!sample.robotJvmRunning()) {
+      if (recoveryRestore || !sample.robotJvmRunning()) {
         return;
       }
       long ageMs = remoteNowMs - status.epochMs();
@@ -175,6 +201,46 @@ final class RobotHeartbeatGuard {
             + LOCKOUT_EXIT_CODE
             + "; }; "
             + "fi";
+    if (recoveryRestore) {
+      String recoveryVerifyBody =
+          "_st=''; _en=''; _fm=''; _ep=''; "
+              + "while IFS='=' read -r _k _v || [ -n \"$_k\" ]; do "
+              + "case \"$_k\" in "
+              + "STATE) _st=\"$_v\";; "
+              + "ENABLED) _en=\"$_v\";; "
+              + "FMS) _fm=\"$_v\";; "
+              + "EPOCH_MS) _ep=\"$_v\";; "
+              + "esac; done < "
+              + quotedHb
+              + "; "
+              + "_hb_valid=1; _hb_stale=0; "
+              + "case \"$_ep\" in ''|0*|*[!0-9]*) _hb_valid=0 ;; esac; "
+              + "if [ \"$_hb_valid\" -eq 1 ]; then "
+              + "_hb=${_ep%???}; [ -n \"$_hb\" ] || _hb=0; _now=$(date +%s); _age=$((_now - _hb)); "
+              + "if [ \"$_age\" -gt "
+              + HEARTBEAT_MAX_AGE_SEC
+              + " ] || [ \"$_age\" -lt -"
+              + HEARTBEAT_MAX_AGE_SEC
+              + " ]; then _hb_stale=1; fi; "
+              + "fi; "
+              + "if [ \"$_hb_valid\" -eq 0 ]; then "
+              + "true; "
+              + "elif [ \"$_hb_stale\" -eq 1 ]; then "
+              + "if [ \"$_st\" = 'DISABLED' ] && [ \"$_en\" = 'false' ] && [ \"$_fm\" = 'false'"
+              + " ]; then true; else "
+              + PROC_JAVA_RUNNING_SNIPPET
+              + "; [ \"$_jvm\" -eq 0 ] || { echo \"LOCKOUT: stale non-disabled heartbeat"
+              + " state=$_st enabled=$_en fms=$_fm\" >&2; exit "
+              + LOCKOUT_EXIT_CODE
+              + "; }; fi; "
+              + "else "
+              + "[ \"$_st\" = 'DISABLED' ] && [ \"$_en\" = 'false' ] && [ \"$_fm\" = 'false' ] "
+              + "|| { echo \"LOCKOUT: state=$_st enabled=$_en fms=$_fm\" >&2; exit "
+              + LOCKOUT_EXIT_CODE
+              + "; }; "
+              + "fi";
+      return "( if [ -f " + quotedHb + " ]; then " + recoveryVerifyBody + "; fi )";
+    }
     if (allowMissingHeartbeat) {
       return "( if [ -f " + quotedHb + " ]; then " + verifyBody + "; fi )";
     }

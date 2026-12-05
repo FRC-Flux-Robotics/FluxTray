@@ -29,6 +29,7 @@ public final class MockRobotServer implements RobotTransport {
   private final String remoteHomeDir;
   private volatile String activeHost = "127.0.0.1";
   private volatile String bootEpochId = "boot-epoch-1";
+  private volatile String hardwareSerial = "032A1B4C";
   private volatile boolean reachable = true;
   private volatile boolean robotJvmRunning = true;
   private volatile boolean autoRefreshHeartbeat = true;
@@ -82,6 +83,15 @@ public final class MockRobotServer implements RobotTransport {
 
   public void setRobotJvmRunning(boolean running) {
     this.robotJvmRunning = running;
+  }
+
+  public void setHardwareSerial(String serial) {
+    this.hardwareSerial = serial != null ? serial : "";
+  }
+
+  public String authorizedKeysText() throws IOException {
+    Path authKeys = rootDir.resolve(".ssh/authorized_keys");
+    return Files.isRegularFile(authKeys) ? Files.readString(authKeys, StandardCharsets.UTF_8) : "";
   }
 
   public void setNextSnapshot(FluxSystemSnapshot snapshot) {
@@ -296,6 +306,24 @@ public final class MockRobotServer implements RobotTransport {
     }
     if (cmd.contains("/proc/sys/kernel/random/boot_id")) {
       return new ExecResult(0, bootEpochId + "\n", "");
+    }
+    if (cmd.contains("/sys/firmware/devicetree/base/serial-number")) {
+      return new ExecResult(0, hardwareSerial + "\n", "");
+    }
+    if (cmd.contains("authorized_keys") && cmd.contains("grep -qxF ")) {
+      String pubKey = extractSingleQuotedAfter(cmd, "grep -qxF ");
+      Path authKeys = rootDir.resolve(".ssh/authorized_keys");
+      Files.createDirectories(authKeys.getParent());
+      List<String> lines =
+          Files.isRegularFile(authKeys)
+              ? new ArrayList<>(Files.readAllLines(authKeys, StandardCharsets.UTF_8))
+              : new ArrayList<>();
+      if (!lines.contains(pubKey)) {
+        lines.add(pubKey);
+        Files.writeString(authKeys, String.join("\n", lines) + "\n", StandardCharsets.UTF_8);
+      }
+      recordOp("installSshKey");
+      return new ExecResult(0, "", "");
     }
     if (cmd.contains("sha256sum ")) {
       String p = extractSingleQuotedAfter(cmd, "sha256sum ");

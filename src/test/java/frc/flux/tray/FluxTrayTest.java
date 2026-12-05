@@ -159,7 +159,10 @@ public final class FluxTrayTest {
               FluxTrayTest::testMultiRobotIdenticalDropAndAlignedEmptyConfigsDebounce,
               FluxTrayTest::testAudioRecorderFallbackFormatNegotiation,
               FluxTrayTest::testPipelineCrossVolumePartMoveDedupFmsSyncAndUnmodifiedRobotRunMeta,
-              FluxTrayTest::testStateFileErrorsReportedOnceAndCliMainExecution);
+              FluxTrayTest::testStateFileErrorsReportedOnceAndCliMainExecution,
+              FluxTrayTest::testPt22RecoveryRestoreUnblocksBootCrashWhileBlockingEnabledAndFms,
+              FluxTrayTest
+                  ::testBootstrapRoboRioInstallsKeyWritesIdentityRestartsAndSeedsStablePackage);
       int ran = 0;
       for (RunnableTest suite : suites) {
         suite.run();
@@ -7369,6 +7372,544 @@ public final class FluxTrayTest {
     assertEquals(0, FluxTrayMain.execute(new String[] {"--help"}, CLOCK), "--help exits 0");
     assertEquals(
         0, FluxTrayMain.execute(new String[] {"--self-test"}, CLOCK), "--self-test exits 0");
+  }
+
+  private static void testPt22RecoveryRestoreUnblocksBootCrashWhileBlockingEnabledAndFms()
+      throws Exception {
+    Path temp = createTempDir("fluxtray-pt22-recovery-");
+    long remoteNowSec = System.currentTimeMillis() / 1_000L;
+    AtomicReference<String> probeResponse = new AtomicReference<>("");
+    SshRobotTransport.ProcessRunner stubRunner =
+        (argv, stdin, timeout) -> {
+          String cmd = argv.get(argv.size() - 1);
+          if (cmd.contains("HEARTBEAT_PRESENT=")) {
+            return new SshRobotTransport.ProcessResult(0, probeResponse.get(), "");
+          }
+          return new SshRobotTransport.ProcessResult(0, "OK\n", "");
+        };
+    RobotSafetyLockout lockout = new RobotSafetyLockout();
+    SshRobotTransport sshTransport =
+        new SshRobotTransport(List.of("10.104.13.2"), false, stubRunner);
+    Path realHbFile = temp.resolve("flux-robot-state");
+    RobotFileOps normalOps =
+        new RobotFileOps(sshTransport, lockout, CLOCK, false, realHbFile.toString());
+    RobotFileOps recoveryOps = normalOps.forRecoveryRestore();
+    assertTrue(!normalOps.isRecoveryRestore(), "Default RobotFileOps is not recovery-scoped");
+    assertTrue(recoveryOps.isRecoveryRestore(), "forRecoveryRestore() sets recovery mode");
+
+    // Absent heartbeat with running JVM: normal blocks, recovery allows.
+    probeResponse.set(
+        "REMOTE_EPOCH_SEC=" + remoteNowSec + "\nROBOT_JVM_RUNNING=1\nHEARTBEAT_PRESENT=0\n");
+    assertThrowsLockout(
+        () -> normalOps.assertRobotDisabledForTransfer("normalAbsent"),
+        "Normal mode blocks absent heartbeat while JVM runs");
+    recoveryOps.assertRobotDisabledForTransfer("recoveryAbsent");
+
+    // Corrupt heartbeat with running JVM: normal blocks, recovery allows.
+    probeResponse.set(
+        "REMOTE_EPOCH_SEC="
+            + remoteNowSec
+            + "\nROBOT_JVM_RUNNING=1\nHEARTBEAT_PRESENT=1\nBROKEN=garbage\n");
+    assertThrowsLockout(
+        () -> normalOps.assertRobotDisabledForTransfer("normalCorrupt"),
+        "Normal mode blocks corrupt heartbeat while JVM runs");
+    recoveryOps.assertRobotDisabledForTransfer("recoveryCorrupt");
+
+    // Stale DISABLED heartbeat with running JVM: normal blocks, recovery allows.
+    probeResponse.set(
+        "REMOTE_EPOCH_SEC="
+            + remoteNowSec
+            + "\nROBOT_JVM_RUNNING=1\nHEARTBEAT_PRESENT=1\nSTATE=DISABLED\nENABLED=false\n"
+            + "FMS=false\nEPOCH_MS="
+            + ((remoteNowSec - 30L) * 1_000L)
+            + "\nROBOT_ID=CHASSIS_3\n");
+    assertThrowsLockout(
+        () -> normalOps.assertRobotDisabledForTransfer("normalStaleDisabled"),
+        "Normal mode blocks stale DISABLED while JVM runs");
+    recoveryOps.assertRobotDisabledForTransfer("recoveryStaleDisabled");
+
+    // Missing remote clock with DISABLED heartbeat: recovery allows.
+    probeResponse.set(
+        "REMOTE_EPOCH_SEC=-1\nROBOT_JVM_RUNNING=1\nHEARTBEAT_PRESENT=1\nSTATE=DISABLED\n"
+            + "ENABLED=false\nFMS=false\nEPOCH_MS="
+            + (remoteNowSec * 1_000L)
+            + "\nROBOT_ID=CHASSIS_3\n");
+    recoveryOps.assertRobotDisabledForTransfer("recoveryMissingClock");
+
+    // Fresh ENABLED, fresh FMS, stale ENABLED+JVM, and stale FMS+JVM MUST ALWAYS block recovery.
+    probeResponse.set(
+        "REMOTE_EPOCH_SEC="
+            + remoteNowSec
+            + "\nROBOT_JVM_RUNNING=1\nHEARTBEAT_PRESENT=1\nSTATE=ENABLED\nENABLED=true\n"
+            + "FMS=false\nEPOCH_MS="
+            + (remoteNowSec * 1_000L)
+            + "\nROBOT_ID=CHASSIS_3\n");
+    assertThrowsLockout(
+        () -> recoveryOps.assertRobotDisabledForTransfer("recoveryFreshEnabled"),
+        "Recovery mode must block fresh ENABLED");
+
+    probeResponse.set(
+        "REMOTE_EPOCH_SEC="
+            + remoteNowSec
+            + "\nROBOT_JVM_RUNNING=1\nHEARTBEAT_PRESENT=1\nSTATE=FMS\nENABLED=false\n"
+            + "FMS=true\nEPOCH_MS="
+            + (remoteNowSec * 1_000L)
+            + "\nROBOT_ID=CHASSIS_3\n");
+    assertThrowsLockout(
+        () -> recoveryOps.assertRobotDisabledForTransfer("recoveryFreshFms"),
+        "Recovery mode must block fresh FMS");
+
+    probeResponse.set(
+        "REMOTE_EPOCH_SEC="
+            + remoteNowSec
+            + "\nROBOT_JVM_RUNNING=1\nHEARTBEAT_PRESENT=1\nSTATE=ENABLED\nENABLED=true\n"
+            + "FMS=false\nEPOCH_MS="
+            + ((remoteNowSec - 30L) * 1_000L)
+            + "\nROBOT_ID=CHASSIS_3\n");
+    assertThrowsLockout(
+        () -> recoveryOps.assertRobotDisabledForTransfer("recoveryStaleEnabled"),
+        "Recovery mode must block stale ENABLED while JVM runs");
+
+    probeResponse.set(
+        "REMOTE_EPOCH_SEC="
+            + remoteNowSec
+            + "\nROBOT_JVM_RUNNING=1\nHEARTBEAT_PRESENT=1\nSTATE=FMS\nENABLED=false\n"
+            + "FMS=true\nEPOCH_MS="
+            + ((remoteNowSec - 30L) * 1_000L)
+            + "\nROBOT_ID=CHASSIS_3\n");
+    assertThrowsLockout(
+        () -> recoveryOps.assertRobotDisabledForTransfer("recoveryStaleFms"),
+        "Recovery mode must block stale FMS while JVM runs");
+
+    // Reset lockout back to DISABLED after the lockout updates above, then verify real /bin/sh
+    // execution of the inline recovery shell guard across all matrix rows.
+    lockout.updateState(false, false, CLOCK.getAsLong());
+    String recoveryShellGuard = recoveryOps.buildInlineHeartbeatGuard();
+    assertEquals(
+        0,
+        sshTransport
+            .runLocalProcess(
+                List.of("/bin/sh", "-n", "-c", recoveryShellGuard + " && echo OK"),
+                null,
+                Duration.ofSeconds(5))
+            .exitCode(),
+        "Inline recovery shell guard passes /bin/sh -n");
+
+    Files.deleteIfExists(realHbFile);
+    assertEquals(
+        0,
+        sshTransport
+            .runLocalProcess(
+                List.of("/bin/sh", "-c", recoveryShellGuard + " && echo OK"),
+                null,
+                Duration.ofSeconds(5))
+            .exitCode(),
+        "Inline recovery guard allows ABSENT heartbeat file");
+
+    Files.writeString(realHbFile, "CORRUPT_PAYLOAD\n", StandardCharsets.UTF_8);
+    assertEquals(
+        0,
+        sshTransport
+            .runLocalProcess(
+                List.of("/bin/sh", "-c", recoveryShellGuard + " && echo OK"),
+                null,
+                Duration.ofSeconds(5))
+            .exitCode(),
+        "Inline recovery guard allows CORRUPT heartbeat file");
+
+    long nowMs = System.currentTimeMillis();
+    Files.writeString(
+        realHbFile,
+        "STATE=DISABLED\nENABLED=false\nFMS=false\nEPOCH_MS=" + (nowMs - 60_000L) + "\n",
+        StandardCharsets.UTF_8);
+    assertEquals(
+        0,
+        sshTransport
+            .runLocalProcess(
+                List.of("/bin/sh", "-c", recoveryShellGuard + " && echo OK"),
+                null,
+                Duration.ofSeconds(5))
+            .exitCode(),
+        "Inline recovery guard allows STALE DISABLED heartbeat");
+
+    Files.writeString(
+        realHbFile,
+        "STATE=ENABLED\nENABLED=true\nFMS=false\nEPOCH_MS=" + nowMs + "\n",
+        StandardCharsets.UTF_8);
+    assertEquals(
+        RobotFileOps.LOCKOUT_EXIT_CODE,
+        sshTransport
+            .runLocalProcess(
+                List.of("/bin/sh", "-c", recoveryShellGuard + " && echo OK"),
+                null,
+                Duration.ofSeconds(5))
+            .exitCode(),
+        "Inline recovery guard blocks fresh ENABLED with exit 42");
+
+    Files.writeString(
+        realHbFile,
+        "STATE=FMS\nENABLED=false\nFMS=true\nEPOCH_MS=" + nowMs + "\n",
+        StandardCharsets.UTF_8);
+    assertEquals(
+        RobotFileOps.LOCKOUT_EXIT_CODE,
+        sshTransport
+            .runLocalProcess(
+                List.of("/bin/sh", "-c", recoveryShellGuard + " && echo OK"),
+                null,
+                Duration.ofSeconds(5))
+            .exitCode(),
+        "Inline recovery guard blocks fresh FMS with exit 42");
+
+    Files.writeString(
+        realHbFile,
+        "STATE=ENABLED\nENABLED=true\nFMS=false\nEPOCH_MS=" + (nowMs - 60_000L) + "\n",
+        StandardCharsets.UTF_8);
+    assertEquals(
+        RobotFileOps.LOCKOUT_EXIT_CODE,
+        sshTransport
+            .runLocalProcess(
+                List.of("/bin/sh", "-c", recoveryShellGuard + " && echo OK"),
+                null,
+                Duration.ofSeconds(5))
+            .exitCode(),
+        "Inline recovery guard blocks STALE ENABLED while JVM runs with exit 42");
+
+    Files.writeString(
+        realHbFile,
+        "STATE=FMS\nENABLED=false\nFMS=true\nEPOCH_MS=" + (nowMs - 60_000L) + "\n",
+        StandardCharsets.UTF_8);
+    assertEquals(
+        RobotFileOps.LOCKOUT_EXIT_CODE,
+        sshTransport
+            .runLocalProcess(
+                List.of("/bin/sh", "-c", recoveryShellGuard + " && echo OK"),
+                null,
+                Duration.ofSeconds(5))
+            .exitCode(),
+        "Inline recovery guard blocks STALE FMS while JVM runs with exit 42");
+
+    // End-to-end TrayController.submitManualRestoreStable() during a boot-crash loop (absent
+    // heartbeat + running JVM) restores prev_stable, while ENABLED and FMS still abort cleanly.
+    MockRobotServer rio = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rio.setRobotIdentityFile("CHASSIS_3");
+    rio.setRobotStateFile(false, false, "CHASSIS_3");
+    RobotSafetyLockout rioLockout = new RobotSafetyLockout();
+    RobotFileOps rioOps = rio.fileOps(rioLockout, CLOCK);
+    PackageDeployer deployer = new PackageDeployer(rioLockout, "ct-laptop", CLOCK);
+
+    Path cfg = createSampleFluxFigConfigs(temp.resolve("cfg"), "Drivetrain", 60.0);
+    String cfgSha = configShaOf(cfg);
+    Path stableJar = writeMinimalJar(temp.resolve("stable.jar"), "PT22_STABLE_JAR");
+    Path brokenJar = writeMinimalJar(temp.resolve("broken.jar"), "PT22_BROKEN_EXP_JAR");
+    Path stableZip =
+        PackageDeployer.createFluxPkgZip(
+            temp.resolve("STABLE_pt22_roborio-2026_fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_pt22", "roborio-2026", "STABLE", "111aaaa", false, cfgSha, "boris"),
+            stableJar,
+            cfg);
+    Path brokenZip =
+        PackageDeployer.createFluxPkgZip(
+            temp.resolve("EXP_broken_roborio-2026_fluxpkg.zip"),
+            new PackageManifest(
+                "EXP_broken", "roborio-2026", "EXPERIMENTAL", "222bbbb", false, cfgSha, "boris"),
+            brokenJar,
+            cfg);
+    deployer.deployPackage(stableZip, rioOps, false);
+    deployer.deployPackage(brokenZip, rioOps, false);
+    assertEquals(
+        "PT22_BROKEN_EXP_JAR",
+        readJarMarker(rio.rootDir().resolve("Flux-RoboRIO-2027.jar")),
+        "Broken EXP JAR active before crash-loop recovery");
+
+    // Simulate boot-crash loop: JVM is alive but /tmp/flux-robot-state is absent.
+    rio.setRobotJvmRunning(true);
+    rio.clearRobotStateFile();
+    assertThrowsLockout(
+        () -> rioOps.assertRobotDisabledForTransfer("normalDeployBlocked"),
+        "Normal transfers stay blocked during absent-heartbeat JVM startup");
+
+    Path stateDir = temp.resolve("state");
+    Path dsDir = temp.resolve("ds");
+    Path logsDir = temp.resolve("logs");
+    Files.createDirectories(dsDir);
+    Files.createDirectories(logsDir);
+    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null, CLOCK);
+    RunPullPipeline pipeline =
+        new RunPullPipeline(
+            temp.resolve("hub"), stateDir, rioLockout, audio, CLOCK, ZoneId.systemDefault(), null);
+    List<String> notifications = new CopyOnWriteArrayList<>();
+    try (TrayController ctrl =
+        new TrayController(
+            rioOps,
+            deployer,
+            pipeline,
+            audio,
+            rioLockout,
+            dsDir,
+            logsDir,
+            stateDir.resolve("fluxtray.log"),
+            CLOCK,
+            (lvl, title, msg) -> notifications.add(lvl + ":" + title + ":" + msg),
+            (status, host) -> {})) {
+      int restartsBefore = rio.restartCount();
+      ctrl.submitManualRestoreStable().get(5, TimeUnit.SECONDS);
+      assertEquals(
+          restartsBefore + 1,
+          rio.restartCount(),
+          "PT-22: Restore STABLE restarts robot during absent-heartbeat crash loop");
+      assertEquals(
+          "PT22_STABLE_JAR",
+          readJarMarker(rio.rootDir().resolve("Flux-RoboRIO-2027.jar")),
+          "PT-22: Active JAR restored to STABLE");
+      assertTrue(
+          notifications.stream().anyMatch(n -> n.contains("FluxTray Restore STABLE")),
+          "Success toast emitted after recovery restore: " + notifications);
+      assertTrue(
+          notifications.stream().anyMatch(n -> n.contains("Pre-Restore Log Pull Skipped")),
+          "Pre-restore log pull warning emitted on absent-heartbeat lockout: " + notifications);
+
+      // Re-deploy broken JAR, then simulate stale DISABLED while JVM runs -> recovery succeeds.
+      rio.setRobotStateFile(false, false, "CHASSIS_3");
+      deployer.deployPackage(brokenZip, rioOps, false);
+      rio.setRobotStateFile(false, false, "CHASSIS_3", CLOCK.getAsLong() - 60_000L);
+      int restartsBeforeStale = rio.restartCount();
+      ctrl.submitManualRestoreStable().get(5, TimeUnit.SECONDS);
+      assertEquals(
+          restartsBeforeStale + 1,
+          rio.restartCount(),
+          "PT-22: Restore STABLE succeeds on stale DISABLED heartbeat");
+      assertEquals(
+          "PT22_STABLE_JAR",
+          readJarMarker(rio.rootDir().resolve("Flux-RoboRIO-2027.jar")),
+          "Active JAR restored to STABLE on stale DISABLED");
+
+      // Re-deploy broken JAR, then mark robot ENABLED -> Restore STABLE MUST ABORT.
+      rio.setRobotStateFile(false, false, "CHASSIS_3");
+      deployer.deployPackage(brokenZip, rioOps, false);
+      rio.setRobotStateFile(true, false, "CHASSIS_3");
+      int restartsBeforeEnabled = rio.restartCount();
+      ctrl.submitManualRestoreStable().get(5, TimeUnit.SECONDS);
+      assertEquals(
+          restartsBeforeEnabled,
+          rio.restartCount(),
+          "PT-22: Restore STABLE must NEVER restart an ENABLED robot");
+      assertEquals(
+          "PT22_BROKEN_EXP_JAR",
+          readJarMarker(rio.rootDir().resolve("Flux-RoboRIO-2027.jar")),
+          "Active JAR untouched when ENABLED");
+
+      // Reset lockout then mark robot FMS -> Restore STABLE MUST ABORT.
+      rioLockout.updateState(false, false, CLOCK.getAsLong());
+      rio.setRobotStateFile(false, true, "CHASSIS_3");
+      ctrl.submitManualRestoreStable().get(5, TimeUnit.SECONDS);
+      assertEquals(
+          restartsBeforeEnabled,
+          rio.restartCount(),
+          "PT-22: Restore STABLE must NEVER restart an FMS-attached robot");
+    } finally {
+      audio.close();
+    }
+  }
+
+  private static void testBootstrapRoboRioInstallsKeyWritesIdentityRestartsAndSeedsStablePackage()
+      throws Exception {
+    Path temp = createTempDir("fluxtray-bootstrap-");
+
+    // CLI parsing: valid position-independent flags + invalid verb combinations.
+    FluxTrayCli.ParsedCommand parsed =
+        FluxTrayCli.parse(
+            new String[] {
+              "--host",
+              "172.22.11.2",
+              "--bootstrap-roborio",
+              "CHASSIS_3",
+              "--package",
+              "/tmp/stable.fluxpkg.zip",
+              "--skip-ssh-key"
+            });
+    assertEquals(FluxTrayCli.Verb.BOOTSTRAP_ROBORIO, parsed.verb(), "Parsed BOOTSTRAP_ROBORIO");
+    assertEquals("CHASSIS_3", parsed.verbArg(), "Parsed robotId arg");
+    assertEquals("/tmp/stable.fluxpkg.zip", parsed.optionOrNull("--package"), "Parsed --package");
+    assertTrue(parsed.hasFlag("--skip-ssh-key"), "Parsed --skip-ssh-key");
+
+    boolean missingArgRejected = false;
+    try {
+      FluxTrayCli.parse(new String[] {"--bootstrap-roborio", "--host", "172.22.11.2"});
+    } catch (FluxTrayCli.CliUsageException expected) {
+      missingArgRejected = true;
+    }
+    assertTrue(missingArgRejected, "--bootstrap-roborio without ROBOT_ID must fail with usage");
+
+    assertEquals("CHASSIS_3", RobotBootstrapper.normalizeAndValidateRobotId(" chassis_3 "), "Norm");
+    for (String badId : List.of("", "unknown", "UNKNOWN", "bad id", "../evil")) {
+      boolean badRejected = false;
+      try {
+        RobotBootstrapper.normalizeAndValidateRobotId(badId);
+      } catch (IllegalArgumentException expected) {
+        badRejected = true;
+      }
+      assertTrue(badRejected, "Invalid robotId rejected: " + badId);
+    }
+
+    // Real /bin/sh verification of BusyBox-safe authorized_keys install command (idempotent +
+    // perms).
+    Path fakeHome = temp.resolve("fake-lvuser");
+    Files.createDirectories(fakeHome);
+    String testPubKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestBootstrapKey10413 ct-laptop";
+    String installCmd =
+        RobotFileOps.buildInstallAuthorizedKeyCommand(fakeHome.toString(), testPubKey);
+    SshRobotTransport helperSsh = new SshRobotTransport(List.of("127.0.0.1"), false);
+    assertEquals(
+        0,
+        helperSsh
+            .runLocalProcess(List.of("/bin/sh", "-c", installCmd), null, Duration.ofSeconds(5))
+            .exitCode(),
+        "First authorized_keys install exits 0");
+    assertEquals(
+        0,
+        helperSsh
+            .runLocalProcess(List.of("/bin/sh", "-c", installCmd), null, Duration.ofSeconds(5))
+            .exitCode(),
+        "Second authorized_keys install is idempotent");
+    Path authFile = fakeHome.resolve(".ssh/authorized_keys");
+    assertEquals(
+        List.of(testPubKey),
+        Files.readAllLines(authFile, StandardCharsets.UTF_8),
+        "authorized_keys contains exactly one deduped key line");
+    assertEquals(
+        Set.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+        Files.getPosixFilePermissions(authFile),
+        "authorized_keys has 0600 permissions");
+
+    // End-to-end virgin roboRIO bootstrap: initially unreachable via BatchMode=yes, absent
+    // heartbeat, interactive key upload enables passwordless SSH, identity written, robot restarts
+    // and emits CHASSIS_3 DISABLED heartbeat, and --package seeds jars/prev_stable.*.
+    MockRobotServer rio = new MockRobotServer(temp.resolve("virgin-rio"), "roborio-2026");
+    rio.setReachable(false);
+    rio.clearRobotStateFile();
+    rio.setRobotJvmRunning(true);
+    rio.setHardwareSerial("0x032a1b4c");
+
+    RobotTransport bootTransport =
+        new DelegatingRobotTransport(rio) {
+          @Override
+          public ExecResult exec(String remoteCommand, byte[] stdin, Duration timeout)
+              throws IOException {
+            ExecResult res = super.exec(remoteCommand, stdin, timeout);
+            if (remoteCommand != null && remoteCommand.contains("frcKillRobot.sh")) {
+              Path idFile = rio.rootDir().resolve("robot-identity.txt");
+              String id =
+                  Files.isRegularFile(idFile)
+                      ? Files.readString(idFile, StandardCharsets.UTF_8).trim()
+                      : "FUEL";
+              rio.setRobotStateFile(false, false, id);
+            }
+            return res;
+          }
+        };
+
+    RobotSafetyLockout lockout = new RobotSafetyLockout();
+    RobotFileOps rioOps = new RobotFileOps(bootTransport, lockout, CLOCK, false);
+    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop", CLOCK);
+
+    Path cfg = createSampleFluxFigConfigs(temp.resolve("cfg"), "Drivetrain", 60.0);
+    String cfgSha = configShaOf(cfg);
+    Path stableJar = writeMinimalJar(temp.resolve("stable.jar"), "BOOT_STABLE_JAR");
+    Path stableZip =
+        PackageDeployer.createFluxPkgZip(
+            temp.resolve("STABLE_v2027.1.0_roborio-2026_fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_v2027.1.0", "roborio-2026", "STABLE", "abc1234", false, cfgSha, "boris"),
+            stableJar,
+            cfg);
+
+    AtomicInteger interactiveInstalls = new AtomicInteger(0);
+    RobotBootstrapper.LocalKeyInstaller stubKeyInstaller =
+        new RobotBootstrapper.LocalKeyInstaller() {
+          @Override
+          public String ensureLocalEd25519PublicKey(Path privateKeyPath) throws IOException {
+            Files.createDirectories(privateKeyPath.getParent());
+            Files.writeString(
+                Path.of(privateKeyPath.toString() + ".pub"),
+                testPubKey + "\n",
+                StandardCharsets.UTF_8);
+            return testPubKey;
+          }
+
+          @Override
+          public void installKeyInteractively(
+              String host, String user, String remoteHomeDir, String publicKeyLine)
+              throws IOException {
+            interactiveInstalls.incrementAndGet();
+            Path authKeys = rio.rootDir().resolve(".ssh/authorized_keys");
+            Files.createDirectories(authKeys.getParent());
+            Files.writeString(authKeys, publicKeyLine + "\n", StandardCharsets.UTF_8);
+            rio.setReachable(true);
+          }
+        };
+
+    Path localKey = temp.resolve("client-ssh/id_ed25519");
+    RobotBootstrapper bootstrapper = new RobotBootstrapper(stubKeyInstaller, 2_000L, 25L);
+    RobotBootstrapper.BootstrapResult first =
+        bootstrapper.bootstrap("chassis_3", rioOps, deployer, localKey, false, stableZip, false);
+
+    assertEquals("CHASSIS_3", first.robotId(), "Bootstrap normalized robotId");
+    assertTrue(first.sshKeyInstalled(), "SSH key installed");
+    assertTrue(first.usedInteractiveKeyInstall(), "Used interactive fallback on virgin roboRIO");
+    assertEquals(1, interactiveInstalls.get(), "Interactive install invoked once");
+    assertTrue(first.heartbeatConfirmed(), "Matching CHASSIS_3 DISABLED heartbeat confirmed");
+    assertEquals("032A1B4C", first.hardwareSerial(), "Hardware serial normalized without 0x");
+    assertEquals(
+        "CHASSIS_3\n",
+        Files.readString(rio.rootDir().resolve("robot-identity.txt"), StandardCharsets.UTF_8),
+        "robot-identity.txt written");
+    assertTrue(first.seededStableStamp() != null, "Seeded STABLE package stamp returned");
+    assertTrue(first.status().hasPrevStable(), "prev_stable.jar seeded");
+    assertEquals(
+        "BOOT_STABLE_JAR",
+        readJarMarker(rio.rootDir().resolve("jars/prev_stable.jar")),
+        "prev_stable.jar matches seeded STABLE package");
+
+    // Re-running bootstrap once passwordless SSH is working skips interactive fallback and dedupes
+    // authorized_keys cleanly.
+    RobotBootstrapper.BootstrapResult second =
+        bootstrapper.bootstrap("CHASSIS_3", rioOps, deployer, localKey, false, null, false);
+    assertTrue(!second.usedInteractiveKeyInstall(), "Second run uses passwordless SSH directly");
+    assertEquals(1, interactiveInstalls.get(), "Interactive install not called again");
+    assertEquals(
+        testPubKey + "\n", rio.authorizedKeysText(), "authorized_keys remains deduplicated");
+
+    // Safety lockout: bootstrap refuses to mutate an ENABLED or FMS-attached controller.
+    rio.setRobotStateFile(true, false, "CHASSIS_3");
+    int restartsBeforeLockout = rio.restartCount();
+    assertThrowsLockout(
+        () -> bootstrapper.bootstrap("FUEL", rioOps, deployer, localKey, true, null, false),
+        "Bootstrap must refuse ENABLED controller");
+    assertEquals(restartsBeforeLockout, rio.restartCount(), "No restart on ENABLED lockout");
+    assertEquals(
+        "CHASSIS_3\n",
+        Files.readString(rio.rootDir().resolve("robot-identity.txt"), StandardCharsets.UTF_8),
+        "robot-identity.txt untouched on ENABLED lockout");
+
+    lockout.updateState(false, false, CLOCK.getAsLong());
+    rio.setRobotStateFile(false, true, "CHASSIS_3");
+    assertThrowsLockout(
+        () -> bootstrapper.bootstrap("FUEL", rioOps, deployer, localKey, true, null, false),
+        "Bootstrap must refuse FMS-attached controller");
+  }
+
+  private static void assertThrowsLockout(ThrowingRunnable action, String message)
+      throws Exception {
+    try {
+      action.run();
+    } catch (IllegalStateException expected) {
+      assertTrue(
+          expected.getMessage() != null && expected.getMessage().contains("LOCKOUT"),
+          message + " (unexpected message: " + expected.getMessage() + ")");
+      return;
+    }
+    throw new AssertionError("Expected LOCKOUT IllegalStateException: " + message);
   }
 
   private static void deleteCsvsInDir(Path dir) throws IOException {

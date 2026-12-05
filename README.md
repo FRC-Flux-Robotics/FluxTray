@@ -7,7 +7,7 @@
 ## 1. Core Capabilities
 
 1. **Live NT4 State Detection, Defense-in-Depth `/tmp/flux-robot-state` Lockout & `Enabled -> Disabled` Auto-Trigger ([`Nt4RobotStateClient.java`](src/main/java/frc/flux/tray/Nt4RobotStateClient.java), [`RobotSafetyLockout.java`](src/main/java/frc/flux/tray/RobotSafetyLockout.java), [`RobotHeartbeatGuard.java`](src/main/java/frc/flux/tray/RobotHeartbeatGuard.java)):**
-   * Connects over pure-Java JDK 17 WebSockets to `ws://<host>:5810/nt/FluxTray` reading `/FMSInfo/FMSControlData` (`Enabled` bit `0x01`, `FMS` bit `0x10`), synchronizes the active SSH host with NT4 discovery, and checks robot-side `/tmp/flux-robot-state` over SSH (including an inlined BusyBox-safe shell guard shared by both live SSH and test transports) before every mutating transfer, swap, and restart.
+   * Connects over pure-Java JDK 17 WebSockets to `ws://<host>:5810/nt/FluxTray` reading `/FMSInfo/FMSControlData` (`Enabled` bit `0x01`, `FMS` bit `0x10`), synchronizes the active SSH host with NT4 discovery, and checks robot-side `/tmp/flux-robot-state` over SSH (including an inlined BusyBox-safe shell guard shared by both live SSH and test transports) before every mutating transfer, swap, and restart. `Restore STABLE` and `--bootstrap-roborio` use a recovery-scoped guard (`PT-22`) that recovers crashing/starting JVMs with absent, corrupt, or stale `DISABLED` heartbeats while continuing to fail closed on any live or stale `ENABLED`/`FMS` state.
    * Initializes `lastDisabledTimestampMs = -1L` so automatic pulls trigger strictly once per observed `Enabled -> Disabled` transition after `>= 3.0s` continuously Disabled.
 2. **Ports, Adapters & Contracts SSH Transport, Atomic `robotCommand` Deployer, 5-Slot Full-State Rollback & JVM Restart ([`RobotTransport.java`](src/main/java/frc/flux/tray/RobotTransport.java), [`SshRobotTransport.java`](src/main/java/frc/flux/tray/SshRobotTransport.java), [`RobotFileOps.java`](src/main/java/frc/flux/tray/RobotFileOps.java), [`PackageDeployer.java`](src/main/java/frc/flux/tray/PackageDeployer.java), [`ConfigSwitcher.java`](src/main/java/frc/flux/tray/ConfigSwitcher.java)):**
    * Multi-host roboRIO discovery (`10.104.13.2`, `172.22.11.2`, `roboRIO-10413-FRC.local`, `lvuser@`) and SystemCore discovery (`10.104.13.2`, `172.26.0.1`, `172.27.0.1`, `172.30.0.1`, `robot.local`, `systemcore@`), split timeouts (`15 s` SSH command / `300 s` transfer), OS-safe `UserKnownHostsFile=NUL|/dev/null`, lossless binary `ssh` stdin/stdout streaming (zero `scp`), pure-Java USTAR tar-over-SSH `deploy/` streaming, and canonicalized probing of `~/logs`, `/U/logs`, and `/media/sda1`.
@@ -73,4 +73,11 @@ java -jar dist/FluxTray.jar --restore-stable
 java -jar dist/FluxTray.jar --rollback 1
 java -jar dist/FluxTray.jar --sync-pending C:\Users\DriverStation\FLUX-10413-Hub
 java -jar dist/FluxTray.jar --robot-status
+java -jar dist/FluxTray.jar --bootstrap-roborio CHASSIS_3 --host 172.22.11.2 --package STABLE_v2027.1.0_roborio-2026_fluxpkg.zip
+```
+
+### Windows Driver Station Preflight (`scripts/setup-ct-laptop.ps1`)
+Run the idempotent PowerShell setup script on a fresh Windows Driver Station laptop to configure WPILib JDK 17 `PATH`, clone/warm `Flux-RoboRIO-2027`, stage `C:\Flux10413\FluxTray.jar` + the `STABLE` bundle, run `--self-test`, and register the Startup shortcut (without launching the tray prematurely):
+```powershell
+powershell -ExecutionPolicy Bypass -File "G:\My Drive\FLUX-10413-Hub\setup-ct-laptop.ps1"
 ```

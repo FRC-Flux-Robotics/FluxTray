@@ -337,7 +337,7 @@ public final class TrayController implements Closeable {
       try {
         CompletedRunBundle preLogs =
             pullPendingLogsBeforeMutation(
-                "prerestore", "Pre-Restore Log Pull Skipped", "Restore STABLE");
+                "prerestore", "Pre-Restore Log Pull Skipped", "Restore STABLE", true);
         deployer.restoreStable(robot);
         String suffix =
             (preLogs != null && preLogs.zipArchive() != null)
@@ -505,6 +505,11 @@ public final class TrayController implements Closeable {
 
   private CompletedRunBundle pullPendingLogsBeforeMutation(
       String runPrefix, String warnTitle, String actionLabel) {
+    return pullPendingLogsBeforeMutation(runPrefix, warnTitle, actionLabel, false);
+  }
+
+  private CompletedRunBundle pullPendingLogsBeforeMutation(
+      String runPrefix, String warnTitle, String actionLabel, boolean allowRecoveryContinue) {
     long nowMs = clockMs.getAsLong();
     try {
       PullOptions opts =
@@ -524,11 +529,14 @@ public final class TrayController implements Closeable {
       return pullPipeline.pullRun(opts, robot);
     } catch (IllegalStateException lockoutEx) {
       String msg = lockoutEx.getMessage();
-      boolean isLockout =
+      String msgUpper = msg != null ? msg.toUpperCase(Locale.ROOT) : "";
+      boolean isEnabledOrFmsLockout =
           lockout.isEnabled()
               || lockout.isFmsAttached()
-              || (msg != null && msg.toUpperCase(Locale.ROOT).contains("LOCKOUT"));
-      if (isLockout) {
+              || (msgUpper.contains("LOCKOUT")
+                  && (msgUpper.contains("ENABLED") || msgUpper.contains("FMS")));
+      boolean isAnyLockout = isEnabledOrFmsLockout || msgUpper.contains("LOCKOUT");
+      if (isEnabledOrFmsLockout || (!allowRecoveryContinue && isAnyLockout)) {
         throw lockoutEx;
       }
       notify.notify(

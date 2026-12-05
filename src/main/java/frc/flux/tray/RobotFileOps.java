@@ -148,6 +148,29 @@ public final class RobotFileOps {
     }
   }
 
+  private RobotFileOps(
+      RobotTransport transport, RobotHeartbeatGuard heartbeatGuard, Set<String> createdRemoteDirs) {
+    this.transport = Objects.requireNonNull(transport, "transport must not be null");
+    this.heartbeatGuard = Objects.requireNonNull(heartbeatGuard, "heartbeatGuard must not be null");
+    this.createdRemoteDirs.addAll(createdRemoteDirs);
+  }
+
+  /**
+   * Returns a recovery-scoped view allowing {@code Restore STABLE} and initial bootstrap to proceed
+   * when a crashing or starting JVM has an absent, corrupt, or stale {@code DISABLED} heartbeat,
+   * while still blocking any live or stale {@code ENABLED}/{@code FMS} robot.
+   */
+  public RobotFileOps forRecoveryRestore() {
+    if (heartbeatGuard.isRecoveryRestore()) {
+      return this;
+    }
+    return new RobotFileOps(transport, heartbeatGuard.withRecoveryRestore(), createdRemoteDirs);
+  }
+
+  public boolean isRecoveryRestore() {
+    return heartbeatGuard.isRecoveryRestore();
+  }
+
   public static boolean isUnknownRobotIdentity(String robotId) {
     return robotId == null
         || robotId.isBlank()
@@ -597,6 +620,83 @@ public final class RobotFileOps {
             null,
             COMMAND_TIMEOUT);
     return RemoteDiagnosticsParser.parseDiagnosticsOutput(out);
+  }
+
+  /**
+   * Reads the controller's hardware serial number (device-tree, {@code ni-rt.ini}, or U-Boot env),
+   * returning normalized uppercase hex without {@code 0x}, or empty string when unavailable.
+   */
+  public String readHardwareSerial() throws IOException {
+    String cmd =
+        "_sn=''; "
+            + "if [ -r /sys/firmware/devicetree/base/serial-number ]; then "
+            + "_sn=$(tr -d '\\0\\r\\n ' < /sys/firmware/devicetree/base/serial-number 2>/dev/null"
+            + " || true); fi; "
+            + "if [ -z \"$_sn\" ] && [ -r /etc/natinst/share/ni-rt.ini ]; then "
+            + "_sn=$(awk -F= '/^[[:space:]]*[Ss][Ee][Rr][Ii][Aa][Ll][Nn][Uu][Mm][[:space:]]*=/"
+            + "{gsub(/^[[:space:]]+|[[:space:]]+$/,\"\",$2); print $2; exit}' "
+            + "/etc/natinst/share/ni-rt.ini 2>/dev/null || true); fi; "
+            + "if [ -z \"$_sn\" ] && command -v fw_printenv >/dev/null 2>&1; then "
+            + "_sn=$(fw_printenv -n serial# 2>/dev/null || true); fi; "
+            + "printf '%s\\n' \"$_sn\"";
+    String raw = runCheckedExec(cmd, null, COMMAND_TIMEOUT).trim();
+    if (raw.isEmpty()) {
+      return "";
+    }
+    String firstLine = raw.split("\\R")[0].trim().toUpperCase(Locale.ROOT);
+    if (firstLine.startsWith("0X")) {
+      firstLine = firstLine.substring(2);
+    }
+    return firstLine.matches("[0-9A-F]{6,32}") ? firstLine : "";
+  }
+
+  /**
+   * Idempotently appends an SSH public key to {@code ~/.ssh/authorized_keys} with strict POSIX
+   * permissions ({@code 700}/{@code 600}).
+   */
+  public void installSshPublicKey(String publicKeyLine) throws IOException {
+    String normalized = validateSshPublicKeyLine(publicKeyLine);
+    assertRobotDisabledForTransfer("installSshPublicKey");
+    String cmd = buildInstallAuthorizedKeyCommand(transport.remoteHomeDir(), normalized);
+    runCheckedExec(buildInlineHeartbeatGuard() + " && " + cmd, null, COMMAND_TIMEOUT);
+  }
+
+  static String validateSshPublicKeyLine(String publicKeyLine) {
+    if (publicKeyLine == null || publicKeyLine.isBlank()) {
+      throw new IllegalArgumentException("SSH public key must not be blank");
+    }
+    String trimmed = publicKeyLine.trim();
+    if (trimmed.contains("\n") || trimmed.contains("\r")) {
+      throw new IllegalArgumentException("SSH public key must be a single line");
+    }
+    if (!trimmed.startsWith("ssh-")
+        && !trimmed.startsWith("ecdsa-")
+        && !trimmed.startsWith("sk-")) {
+      throw new IllegalArgumentException(
+          "Unsupported SSH public key format (expected ssh-ed25519, ssh-rsa, or ecdsa-*)");
+    }
+    return trimmed;
+  }
+
+  static String buildInstallAuthorizedKeyCommand(String remoteHomeDir, String publicKeyLine) {
+    String sshDir = remoteHomeDir + "/.ssh";
+    String authKeys = sshDir + "/authorized_keys";
+    return "mkdir -p "
+        + shQuote(sshDir)
+        + " && chmod 700 "
+        + shQuote(sshDir)
+        + " && touch "
+        + shQuote(authKeys)
+        + " && (grep -qxF "
+        + shQuote(publicKeyLine)
+        + " "
+        + shQuote(authKeys)
+        + " || printf '%s\\n' "
+        + shQuote(publicKeyLine)
+        + " >> "
+        + shQuote(authKeys)
+        + ") && chmod 600 "
+        + shQuote(authKeys);
   }
 
   private void ensureRemoteParentDir(String fullRemotePath) throws IOException {
