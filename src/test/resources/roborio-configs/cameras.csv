@@ -1,0 +1,2 @@
+robot,cameraName,portIndex,xMeters,yMeters,zMeters,rollDeg,pitchDeg,yawDeg,stdDevScalar
+FUEL,limelightsc0,0,0.28,0.25,0.52,0.0,15.0,0.0,1.0

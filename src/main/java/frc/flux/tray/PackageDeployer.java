@@ -1,45 +1,68 @@
 package frc.flux.tray;
 
+import frc.lib.fluxfig.FluxContracts;
+import frc.lib.fluxfig.FluxContracts.PackageManifest;
 import frc.lib.fluxfig.FluxFig;
+import frc.lib.fluxfig.FluxJson;
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import java.util.function.LongSupplier;
 import java.util.stream.Stream;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipFile;
-import java.util.zip.ZipOutputStream;
 
 /**
- * Atomic SFTP Package / {@code FluxFig} Config Switcher, 5-Slot Full-State Rollback Ring ({@code
- * prev_1..5.jar} + {@code prev_1..5_deploy/} + {@code prev_stable}), and Live JVM Restart Manager.
+ * Atomic Package Deployer, 5-Slot Full-State Rollback Ring ({@code prev_1..5.jar} + {@code
+ * prev_1..5_deploy/} + {@code prev_stable}), and Live JVM Restart Manager over {@link
+ * RobotFileOps}.
  */
 public final class PackageDeployer {
 
   public static final int ROLLBACK_RING_SLOTS = 5;
-  public static final String DEFAULT_JAR_NAME = "frcUserProgram.jar";
-  private static final Pattern ROBOT_COMMAND_JAR_PATTERN =
-      Pattern.compile("-jar\\s+(?:\"([^\"]+)\"|'([^']+)'|(\\S+))");
+  public static final String DEFAULT_JAR_NAME = RobotFileOps.DEFAULT_JAR_NAME;
+  private static final String REMOTE_DEPLOY_STAMP_PATH =
+      "deploy/" + FluxContracts.DEPLOY_STAMP_FILENAME;
 
-  public record PackageManifest(
-      String packageName,
-      String targetPlatform,
-      String channel,
-      String gitSha,
-      boolean gitDirty,
-      String configSha,
-      String authorLaptop) {}
+  /** Permanent package-validation verdict (distinct from transient local/Drive I/O failures). */
+  public static class PackageValidationException extends IllegalStateException {
+    public PackageValidationException(String message) {
+      super(message);
+    }
+
+    public PackageValidationException(String message, Throwable cause) {
+      super(message, cause);
+    }
+  }
+
+  /** Permanent validation verdict indicating a package targets a different controller platform. */
+  public static final class PlatformMismatchException extends PackageValidationException {
+    private final String expectedPlatform;
+    private final String actualPlatform;
+
+    public PlatformMismatchException(
+        String message, String expectedPlatform, String actualPlatform) {
+      super(message);
+      this.expectedPlatform = expectedPlatform;
+      this.actualPlatform = actualPlatform;
+    }
+
+    public String expectedPlatform() {
+      return expectedPlatform;
+    }
+
+    public String actualPlatform() {
+      return actualPlatform;
+    }
+  }
 
   public record DeployStamp(
       String packageName,
@@ -51,21 +74,21 @@ public final class PackageDeployer {
 
     public String toJson() {
       return "{\n"
-          + "  \"packageName\": \""
-          + escape(packageName)
-          + "\",\n"
-          + "  \"channel\": \""
-          + escape(channel)
-          + "\",\n"
-          + "  \"gitSha\": \""
-          + escape(gitSha)
-          + "\",\n"
-          + "  \"configSha\": \""
-          + escape(configSha)
-          + "\",\n"
-          + "  \"deployedByLaptop\": \""
-          + escape(deployedByLaptop)
-          + "\",\n"
+          + "  \"packageName\": "
+          + FluxJson.quote(packageName != null ? packageName : "")
+          + ",\n"
+          + "  \"channel\": "
+          + FluxJson.quote(channel != null ? channel : "")
+          + ",\n"
+          + "  \"gitSha\": "
+          + FluxJson.quote(gitSha != null ? gitSha : "")
+          + ",\n"
+          + "  \"configSha\": "
+          + FluxJson.quote(configSha != null ? configSha : "")
+          + ",\n"
+          + "  \"deployedByLaptop\": "
+          + FluxJson.quote(deployedByLaptop != null ? deployedByLaptop : "")
+          + ",\n"
           + "  \"timestampEpochMs\": "
           + timestampEpochMs
           + "\n}\n";
@@ -75,18 +98,26 @@ public final class PackageDeployer {
       if (json == null || json.isBlank()) {
         return null;
       }
-      Map<String, String> m = parseFlatJson(json);
+      Map<String, String> m;
+      try {
+        m = FluxJson.parseFlatObject(json);
+      } catch (IllegalArgumentException malformed) {
+        return null;
+      }
+      if (m.isEmpty()) {
+        return null;
+      }
       long ts = 0L;
       try {
-        ts = Long.parseLong(m.getOrDefault("timestampEpochMs", "0"));
-      } catch (NumberFormatException ignored) {
+        ts = FluxJson.optionalLong(m, "timestampEpochMs", 0L);
+      } catch (IllegalArgumentException ignored) {
       }
       return new DeployStamp(
-          m.getOrDefault("packageName", ""),
-          m.getOrDefault("channel", ""),
-          m.getOrDefault("gitSha", ""),
-          m.getOrDefault("configSha", ""),
-          m.getOrDefault("deployedByLaptop", ""),
+          FluxJson.optionalString(m, "packageName", ""),
+          FluxJson.optionalString(m, "channel", ""),
+          FluxJson.optionalString(m, "gitSha", ""),
+          FluxJson.optionalString(m, FluxContracts.CONFIG_SHA_KEY, ""),
+          FluxJson.optionalString(m, "deployedByLaptop", ""),
           ts);
     }
   }
@@ -104,10 +135,10 @@ public final class PackageDeployer {
       CodeGeneration generation,
       String platform,
       String activeJar,
-      RobotTransport.RobotStateHeartbeat heartbeat,
+      RobotFileOps.HeartbeatStatus heartbeat,
       DeployStamp deployStamp,
       boolean hasPrevStable,
-      RobotTransport.RobotDiagnostics diagnostics) {
+      RobotFileOps.RobotDiagnostics diagnostics) {
 
     public boolean isLegacyOrNonFlux() {
       return generation == CodeGeneration.LEGACY_OR_NON_FLUX;
@@ -134,40 +165,43 @@ public final class PackageDeployer {
                     : " heartbeat=ABSENT")
                 + freePart;
         case FLUX_2027_UNSTAMPED ->
-            "FLUX 2027 (unstamped/Gradle deploy, no deploy-stamp.json) jar="
+            "FLUX 2027 (unstamped/Gradle deploy, no "
+                + FluxContracts.DEPLOY_STAMP_FILENAME
+                + ") jar="
                 + activeJar
                 + " heartbeat="
                 + heartbeat.state()
                 + freePart;
         case LEGACY_OR_NON_FLUX ->
-            "LEGACY / NON-FLUX (e.g. New_Robot 2026: no /tmp/flux-robot-state, no deploy-stamp.json) jar="
+            "LEGACY / NON-FLUX (e.g. New_Robot 2026: no "
+                + FluxContracts.ROBOT_STATE_HEARTBEAT_REMOTE_PATH
+                + ", no "
+                + FluxContracts.DEPLOY_STAMP_FILENAME
+                + ") jar="
                 + activeJar
                 + freePart;
       };
     }
   }
 
-  /**
-   * Read-only inspection of the robot controller to distinguish 2027 FLUX code from legacy {@code
-   * New_Robot} code without requiring {@code /tmp/flux-robot-state} or mutating any files.
-   */
-  public static RobotCodeStatus inspectRobotCode(RobotTransport robot) throws IOException {
+  /** Read-only controller inspection distinguishing 2027 FLUX code from legacy robot code. */
+  public static RobotCodeStatus inspectRobotCode(RobotFileOps robot) throws IOException {
     String platform = robot.controllerPlatform();
     if (!robot.isReachable()) {
       return new RobotCodeStatus(
           CodeGeneration.UNREACHABLE,
           platform,
           "",
-          RobotTransport.RobotStateHeartbeat.absent(),
+          RobotFileOps.HeartbeatStatus.absent(),
           null,
           false,
-          RobotTransport.RobotDiagnostics.empty());
+          RobotFileOps.RobotDiagnostics.empty());
     }
     String activeJar = robot.resolveActiveJarRemotePath();
-    RobotTransport.RobotStateHeartbeat hb = robot.readRobotStateHeartbeat();
-    DeployStamp stamp = DeployStamp.fromJson(robot.readRemoteText("deploy/deploy-stamp.json"));
+    RobotFileOps.HeartbeatStatus hb = robot.readRobotStateHeartbeat();
+    DeployStamp stamp = DeployStamp.fromJson(robot.readRemoteText(REMOTE_DEPLOY_STAMP_PATH));
     boolean hasPrevStable = robot.remoteFileExists("jars/prev_stable.jar");
-    RobotTransport.RobotDiagnostics diag = robot.readDiagnostics();
+    RobotFileOps.RobotDiagnostics diag = robot.readDiagnostics();
     CodeGeneration gen;
     if (stamp != null) {
       gen = CodeGeneration.FLUX_2027_PACKAGE;
@@ -196,243 +230,56 @@ public final class PackageDeployer {
 
   private final RobotSafetyLockout lockout;
   private final String laptopId;
+  private final LongSupplier clockMs;
   private final Map<String, InProgressDeploy> inProgressByTarget = new LinkedHashMap<>();
-
-  public PackageDeployer(RobotSafetyLockout lockout, String laptopId) {
-    this.lockout = lockout;
-    this.laptopId = laptopId;
-  }
-
-  /**
-   * Extracts the exact robot JAR filename executed by {@code /home/lvuser/robotCommand} (for
-   * example {@code /home/lvuser/Flux-RoboRIO-2027.jar} &rarr; {@code Flux-RoboRIO-2027.jar}),
-   * falling back to {@code frcUserProgram.jar} when absent.
-   */
-  public static String parseJarPathFromRobotCommand(String robotCommandContent) {
-    if (robotCommandContent == null || robotCommandContent.isBlank()) {
-      return DEFAULT_JAR_NAME;
-    }
-    Matcher m = ROBOT_COMMAND_JAR_PATTERN.matcher(robotCommandContent);
-    if (!m.find()) {
-      return DEFAULT_JAR_NAME;
-    }
-    String raw =
-        m.group(1) != null ? m.group(1) : (m.group(2) != null ? m.group(2) : m.group(3));
-    if (raw == null || raw.isBlank()) {
-      return DEFAULT_JAR_NAME;
-    }
-    String cleaned = raw.trim();
-    if (cleaned.startsWith("/home/lvuser/")) {
-      return cleaned.substring("/home/lvuser/".length());
-    }
-    if (cleaned.startsWith("/home/systemcore/")) {
-      return cleaned.substring("/home/systemcore/".length());
-    }
-    return cleaned;
-  }
-
-  /** Builds a self-contained {@code .fluxpkg.zip} package archive for testing or release. */
-  public static Path createFluxPkgZip(
-      Path outputZip, PackageManifest manifest, Path jarFile, Path configDir) throws IOException {
-    Files.createDirectories(outputZip.getParent());
-    try (ZipOutputStream zos = new ZipOutputStream(Files.newOutputStream(outputZip))) {
-      String manifestJson =
-          "{\n"
-              + "  \"packageName\": \""
-              + escape(manifest.packageName())
-              + "\",\n"
-              + "  \"targetPlatform\": \""
-              + escape(manifest.targetPlatform())
-              + "\",\n"
-              + "  \"channel\": \""
-              + escape(manifest.channel())
-              + "\",\n"
-              + "  \"gitSha\": \""
-              + escape(manifest.gitSha())
-              + "\",\n"
-              + "  \"gitDirty\": "
-              + manifest.gitDirty()
-              + ",\n"
-              + "  \"configSha\": \""
-              + escape(manifest.configSha())
-              + "\",\n"
-              + "  \"authorLaptop\": \""
-              + escape(manifest.authorLaptop())
-              + "\"\n}\n";
-      putTextEntry(zos, "manifest.json", manifestJson);
-
-      zos.putNextEntry(new ZipEntry("frcUserProgram.jar"));
-      Files.copy(jarFile, zos);
-      zos.closeEntry();
-
-      if (configDir != null && Files.isDirectory(configDir)) {
-        boolean hasConfigsSubdir = Files.isDirectory(configDir.resolve("configs"));
-        try (Stream<Path> walk = Files.walk(configDir)) {
-          for (Path file : walk.filter(Files::isRegularFile).sorted().toList()) {
-            String rel = configDir.relativize(file).toString().replace('\\', '/');
-            String entryName;
-            if (!hasConfigsSubdir && !rel.contains("/") && rel.endsWith(".csv")) {
-              entryName = "deploy/configs/" + rel;
-            } else if (rel.startsWith("deploy/")) {
-              entryName = rel;
-            } else {
-              entryName = "deploy/" + rel;
-            }
-            zos.putNextEntry(new ZipEntry(entryName));
-            Files.copy(file, zos);
-            zos.closeEntry();
-          }
-        }
-      }
-    }
-    return outputZip;
-  }
-
-  /**
-   * Locally validates a {@code .fluxpkg.zip} archive before touching the robot: verifies ZIP
-   * integrity, strict fail-closed {@code manifest.json}, target platform match, {@code
-   * frcUserProgram.jar} presence, required {@code deploy/configs/parameters.csv}, and {@link
-   * FluxFig#validateStrict()}.
-   */
-  public static PackageManifest validatePackageArchiveLocally(
-      Path fluxPkgZip, String expectedControllerPlatform) throws IOException {
-    Path tempExtract = Files.createTempDirectory("fluxpkg-validate-");
-    try {
-      extractZip(fluxPkgZip, tempExtract);
-      return validateExtractedPackage(
-          tempExtract, fluxPkgZip.getFileName().toString(), expectedControllerPlatform);
-    } finally {
-      deleteRecursively(tempExtract);
-    }
-  }
-
-  private static PackageManifest validateExtractedPackage(
-      Path extractedRoot, String sourceName, String expectedControllerPlatform) throws IOException {
-    Path manifestPath = extractedRoot.resolve("manifest.json");
-    if (!Files.isRegularFile(manifestPath)) {
-      throw new IOException("Missing manifest.json inside " + sourceName);
-    }
-    PackageManifest manifest =
-        parseStrictManifest(Files.readString(manifestPath, StandardCharsets.UTF_8), sourceName);
-
-    if (expectedControllerPlatform != null
-        && !manifest.targetPlatform().equalsIgnoreCase(expectedControllerPlatform)) {
-      throw new IllegalArgumentException(
-          "Platform mismatch: package targets '"
-              + manifest.targetPlatform()
-              + "' but robot is '"
-              + expectedControllerPlatform
-              + "'");
-    }
-
-    Path jarPath = extractedRoot.resolve("frcUserProgram.jar");
-    if (!Files.isRegularFile(jarPath)) {
-      throw new IOException("Missing frcUserProgram.jar inside " + sourceName);
-    }
-    verifyJarArchiveNonEmpty(jarPath, sourceName);
-
-    Path configDir = extractedRoot.resolve("deploy/configs");
-    if (!Files.isDirectory(configDir) || !Files.isRegularFile(configDir.resolve("parameters.csv"))) {
-      throw new IOException(
-          "Invalid package " + sourceName + ": missing required deploy/configs/parameters.csv");
-    }
-    FluxFig fig = new FluxFig(configDir);
-    List<String> errors = fig.validateStrict();
-    if (!errors.isEmpty()) {
-      throw new IllegalStateException("FluxFig strict validation failed: " + errors);
-    }
-    String actualConfigSha = fig.getConfigSha256();
-    // Allow Gradle's explicit 00000000 fallback when fluxfig subprocess hashing was unavailable;
-    // reject any real manifest/config mismatch before touching the robot.
-    if (!"00000000".equalsIgnoreCase(manifest.configSha())
-        && !actualConfigSha.equalsIgnoreCase(manifest.configSha())) {
-      throw new IllegalStateException(
-          "Config SHA-256 mismatch in "
-              + sourceName
-              + ": manifest="
-              + manifest.configSha()
-              + ", deploy/configs="
-              + actualConfigSha);
-    }
-    return manifest;
-  }
-
-  private static void verifyJarArchiveNonEmpty(Path jarPath, String sourceName) throws IOException {
-    try (ZipFile jarZip = new ZipFile(jarPath.toFile())) {
-      if (!jarZip.entries().hasMoreElements()) {
-        throw new IOException("Empty frcUserProgram.jar archive inside " + sourceName);
-      }
-    } catch (IOException ex) {
-      throw new IOException(
-          "Corrupt or non-ZIP frcUserProgram.jar inside " + sourceName + ": " + ex.getMessage(),
-          ex);
-    }
-  }
-
-  static PackageManifest parseStrictManifest(String rawJson, String sourceName) throws IOException {
-    Map<String, String> mf = parseFlatJson(rawJson);
-    if (mf.isEmpty()) {
-      throw new IOException("Malformed manifest.json inside " + sourceName);
-    }
-    String packageName = requireNonBlankField(mf, "packageName", sourceName);
-    String targetPlatform = requireNonBlankField(mf, "targetPlatform", sourceName);
-    String channel = requireNonBlankField(mf, "channel", sourceName);
-    if (!"STABLE".equalsIgnoreCase(channel) && !"EXPERIMENTAL".equalsIgnoreCase(channel)) {
-      throw new IOException(
-          "Malformed manifest.json inside "
-              + sourceName
-              + ": invalid channel '"
-              + channel
-              + "' (expected STABLE or EXPERIMENTAL)");
-    }
-    String gitSha = requireNonBlankField(mf, "gitSha", sourceName);
-    String gitDirtyRaw = requireNonBlankField(mf, "gitDirty", sourceName);
-    boolean gitDirty;
-    if ("true".equalsIgnoreCase(gitDirtyRaw)) {
-      gitDirty = true;
-    } else if ("false".equalsIgnoreCase(gitDirtyRaw)) {
-      gitDirty = false;
-    } else {
-      throw new IOException(
-          "Malformed manifest.json inside "
-              + sourceName
-              + ": invalid gitDirty '"
-              + gitDirtyRaw
-              + "'");
-    }
-    String configSha = requireNonBlankField(mf, "configSha", sourceName);
-    String authorLaptop = mf.getOrDefault("authorLaptop", "");
-    return new PackageManifest(
-        packageName, targetPlatform, channel, gitSha, gitDirty, configSha, authorLaptop);
-  }
-
-  private static String requireNonBlankField(
-      Map<String, String> map, String key, String sourceName) throws IOException {
-    String val = map.get(key);
-    if (val == null || val.isBlank()) {
-      throw new IOException(
-          "Malformed manifest.json inside " + sourceName + ": missing required field '" + key + "'");
-    }
-    return val.trim();
-  }
-
   private volatile String lastDeployConfigWarning = "";
 
-  /** Returns any config-overwrite warning emitted by the most recent {@link #deployPackage} call. */
+  public PackageDeployer(RobotSafetyLockout lockout, String laptopId, LongSupplier clockMs) {
+    this.lockout = Objects.requireNonNull(lockout, "lockout must not be null");
+    this.laptopId = laptopId != null ? laptopId : "ds-laptop";
+    this.clockMs = Objects.requireNonNull(clockMs, "clockMs must not be null");
+  }
+
+  public static String parseJarPathFromRobotCommand(String robotCommandContent) {
+    return RobotFileOps.parseJarPathFromRobotCommand(robotCommandContent);
+  }
+
+  public static Path createFluxPkgZip(
+      Path outputZip, PackageManifest manifest, Path jarFile, Path configDir) throws IOException {
+    return PackageArchiveValidator.createFluxPkgZip(outputZip, manifest, jarFile, configDir);
+  }
+
+  public static PackageManifest validatePackageArchiveLocally(
+      Path fluxPkgZip, String expectedControllerPlatform) throws IOException {
+    return PackageArchiveValidator.validatePackageArchiveLocally(
+        fluxPkgZip, expectedControllerPlatform);
+  }
+
+  static Optional<String> peekManifestTargetPlatform(Path fluxPkgZip) {
+    return PackageArchiveValidator.peekManifestTargetPlatform(fluxPkgZip);
+  }
+
+  static PackageManifest parseStrictManifest(String rawJson, String sourceName) {
+    return PackageArchiveValidator.parseStrictManifest(rawJson, sourceName);
+  }
+
+  static void deleteRecursively(Path dir) throws IOException {
+    PackageArchiveValidator.deleteRecursively(dir);
+  }
+
   public String getLastDeployConfigWarning() {
     return lastDeployConfigWarning;
   }
 
   /**
-   * Atomically deploys a {@code .fluxpkg.zip} bundle onto the exact JAR executed by {@code
-   * robotCommand}, stages and atomically swaps {@code deploy/}, rotates both JAR and {@code
-   * deploy/} into the 5-slot rollback ring at most once per package hash (resuming retries at the
-   * failed step), rolls back the JAR if {@code deploy/} fails, protects {@code prev_stable} from
-   * dirty {@code EXPERIMENTAL} packages, and restarts robot code.
+   * Atomically deploys a {@code .fluxpkg.zip} bundle onto the active JAR executed by {@code
+   * robotCommand}, stages and atomically swaps {@code deploy/}, rotates the 5-slot rollback ring
+   * idempotently (even across tray restarts when {@code prev_1.jar} or the active JAR already
+   * matches), rolls back the JAR if {@code deploy/} fails, avoids redundant {@code prev_stable.jar}
+   * copies when remote SHA-256 matches, and restarts robot code.
    */
   public synchronized DeployStamp deployPackage(
-      Path fluxPkgZip, RobotTransport robot, boolean forceOverwriteOtherLaptop)
-      throws IOException {
+      Path fluxPkgZip, RobotFileOps robot, boolean forceOverwriteOtherLaptop) throws IOException {
     lastDeployConfigWarning = "";
     RobotSafetyLockout.TransferLease lease =
         lockout.beginTransferLeaseOrThrow("deployPackage:" + fluxPkgZip.getFileName());
@@ -441,9 +288,9 @@ public final class PackageDeployer {
       tempExtract = Files.createTempDirectory("fluxpkg-extract-");
       robot.assertRobotDisabledForTransfer("deployPackage:" + fluxPkgZip.getFileName());
       String pkgSha256 = DriveWatcher.sha256File(fluxPkgZip);
-      extractZip(fluxPkgZip, tempExtract);
+      PackageArchiveValidator.extractZip(fluxPkgZip, tempExtract);
       PackageManifest manifest =
-          validateExtractedPackage(
+          PackageArchiveValidator.validateExtractedPackage(
               tempExtract, fluxPkgZip.getFileName().toString(), robot.controllerPlatform());
 
       String activeJarTarget = robot.resolveActiveJarRemotePath();
@@ -452,8 +299,7 @@ public final class PackageDeployer {
       boolean resumingSamePackage = progress != null && pkgSha256.equals(progress.packageSha256);
 
       if (!resumingSamePackage || (!progress.jarUploaded && !progress.deploySwapped)) {
-        String existingStampJson = robot.readRemoteText("deploy/deploy-stamp.json");
-        DeployStamp existing = DeployStamp.fromJson(existingStampJson);
+        DeployStamp existing = DeployStamp.fromJson(robot.readRemoteText(REMOTE_DEPLOY_STAMP_PATH));
         if (existing != null
             && !existing.deployedByLaptop().isEmpty()
             && !existing.deployedByLaptop().equalsIgnoreCase(laptopId)
@@ -474,14 +320,27 @@ public final class PackageDeployer {
         inProgressByTarget.put(resumeKey, progress);
       }
 
+      Path jarPath = tempExtract.resolve(DEFAULT_JAR_NAME);
+      String incomingJarSha = DriveWatcher.sha256File(jarPath);
+      String remoteActiveJarSha =
+          progress.hadPreviousJar ? robot.remoteFileSha256(activeJarTarget) : null;
+
       if (!progress.ringRotated) {
-        rotateRollbackRing(robot, activeJarTarget);
+        String prev1JarSha = robot.remoteFileSha256("jars/prev_1.jar");
+        boolean alreadyBackedUpInPrev1 =
+            remoteActiveJarSha != null && remoteActiveJarSha.equalsIgnoreCase(prev1JarSha);
+        boolean activeAlreadyMatchesIncoming =
+            remoteActiveJarSha != null && remoteActiveJarSha.equalsIgnoreCase(incomingJarSha);
+        if (!alreadyBackedUpInPrev1 && !activeAlreadyMatchesIncoming) {
+          rotateRollbackRing(robot, activeJarTarget);
+        }
         progress.ringRotated = true;
       }
 
-      Path jarPath = tempExtract.resolve("frcUserProgram.jar");
       if (!progress.jarUploaded) {
-        robot.uploadFileAtomic(jarPath, activeJarTarget);
+        if (remoteActiveJarSha == null || !remoteActiveJarSha.equalsIgnoreCase(incomingJarSha)) {
+          robot.uploadFileAtomic(jarPath, activeJarTarget);
+        }
         progress.jarUploaded = true;
       }
 
@@ -494,7 +353,7 @@ public final class PackageDeployer {
                   manifest.gitSha(),
                   manifest.configSha(),
                   laptopId,
-                  System.currentTimeMillis());
+                  clockMs.getAsLong());
       progress.stamp = newStamp;
 
       if (!progress.deploySwapped) {
@@ -514,12 +373,13 @@ public final class PackageDeployer {
           System.err.println(warning);
         }
         Files.writeString(
-            deployDir.resolve("deploy-stamp.json"), newStamp.toJson(), StandardCharsets.UTF_8);
+            deployDir.resolve(FluxContracts.DEPLOY_STAMP_FILENAME),
+            newStamp.toJson(),
+            StandardCharsets.UTF_8);
         try {
           robot.replaceRemoteDirectoryAtomic(deployDir, "deploy");
           progress.deploySwapped = true;
         } catch (IOException | RuntimeException deployEx) {
-          // Never leave the robot split-brained with the new JAR and previous deploy/ directory.
           try {
             if (progress.hadPreviousJar && robot.remoteFileExists("jars/prev_1.jar")) {
               if (robot.copyRemoteFile("jars/prev_1.jar", activeJarTarget)) {
@@ -539,15 +399,16 @@ public final class PackageDeployer {
 
       boolean cleanStable = "STABLE".equalsIgnoreCase(manifest.channel()) && !manifest.gitDirty();
       if (cleanStable && !progress.stableSnapshotSaved) {
-        // Snapshot deploy/ before copying the live JAR into prev_stable.jar so a failed
-        // deploy copy never leaves prev_stable.jar paired with a stale prev_stable_deploy/,
-        // and reuse remote copy instead of uploading the multi-MB JAR twice over SSH.
         if (!robot.copyRemoteDirectory("deploy", "jars/prev_stable_deploy")) {
           throw new IOException("Failed to snapshot deploy/ into jars/prev_stable_deploy.");
         }
-        if (!robot.copyRemoteFile(activeJarTarget, "jars/prev_stable.jar")) {
-          throw new IOException(
-              "Failed to snapshot " + activeJarTarget + " into jars/prev_stable.jar.");
+        String existingPrevStableSha = robot.remoteFileSha256("jars/prev_stable.jar");
+        if (existingPrevStableSha == null
+            || !existingPrevStableSha.equalsIgnoreCase(incomingJarSha)) {
+          if (!robot.copyRemoteFile(activeJarTarget, "jars/prev_stable.jar")) {
+            throw new IOException(
+                "Failed to snapshot " + activeJarTarget + " into jars/prev_stable.jar.");
+          }
         }
         Path pkgConfigsDir = tempExtract.resolve("deploy").resolve("configs");
         if (Files.isRegularFile(pkgConfigsDir.resolve("parameters.csv"))) {
@@ -561,12 +422,83 @@ public final class PackageDeployer {
       inProgressByTarget.remove(resumeKey);
       return newStamp;
     } finally {
-      deleteRecursively(tempExtract);
+      PackageArchiveValidator.deleteRecursively(tempExtract);
     }
   }
 
-  private static List<String> detectPackageVsLiveConfigDiffs(
-      Path pkgConfigsDir, RobotTransport robot) throws IOException {
+  public synchronized void restoreStable(RobotFileOps robot) throws IOException {
+    RobotSafetyLockout.TransferLease lease = lockout.beginTransferLeaseOrThrow("restoreStable");
+    try (lease) {
+      robot.assertRobotDisabledForTransfer("restoreStable");
+      if (!robot.remoteFileExists("jars/prev_stable.jar")) {
+        throw new IOException("No jars/prev_stable.jar found on robot to restore.");
+      }
+      String activeJarTarget = robot.resolveActiveJarRemotePath();
+      if (!robot.copyRemoteFile("jars/prev_stable.jar", activeJarTarget)) {
+        throw new IOException("Failed to restore jars/prev_stable.jar onto " + activeJarTarget);
+      }
+      if (!robot.copyRemoteDirectory("jars/prev_stable_deploy", "deploy")) {
+        throw new IOException("Failed to restore jars/prev_stable_deploy onto deploy/");
+      }
+      ConfigSwitcher.refreshLastStableHashFromRemoteDir(robot, "deploy/configs");
+      robot.deleteRemoteFile(FluxContracts.TUNED_SNAPSHOT_REMOTE_PATH);
+      inProgressByTarget.clear();
+      robot.restartRobotCode();
+    }
+  }
+
+  public synchronized void rollbackToSlot(int slot, RobotFileOps robot) throws IOException {
+    if (slot < 1 || slot > ROLLBACK_RING_SLOTS) {
+      throw new IllegalArgumentException(
+          "Rollback slot must be between 1 and " + ROLLBACK_RING_SLOTS);
+    }
+    RobotSafetyLockout.TransferLease lease =
+        lockout.beginTransferLeaseOrThrow("rollbackToSlot:" + slot);
+    try (lease) {
+      robot.assertRobotDisabledForTransfer("rollbackToSlot:" + slot);
+      String slotPath = "jars/prev_" + slot + ".jar";
+      if (!robot.remoteFileExists(slotPath)) {
+        throw new IOException("Rollback slot " + slotPath + " does not exist on robot.");
+      }
+      String activeJarTarget = robot.resolveActiveJarRemotePath();
+      if (!robot.copyRemoteFile(slotPath, activeJarTarget)) {
+        throw new IOException("Failed to restore " + slotPath + " onto " + activeJarTarget);
+      }
+      String deploySlot = "jars/prev_" + slot + "_deploy";
+      if (!robot.copyRemoteDirectory(deploySlot, "deploy")) {
+        throw new IOException("Failed to restore " + deploySlot + " onto deploy/");
+      }
+      robot.deleteRemoteFile(FluxContracts.TUNED_SNAPSHOT_REMOTE_PATH);
+      inProgressByTarget.clear();
+      robot.restartRobotCode();
+    }
+  }
+
+  static void snapshotRollbackRingForConfigChange(RobotFileOps robot) throws IOException {
+    if (!robot.remoteFileExists("deploy/configs/parameters.csv")) {
+      return;
+    }
+    rotateRollbackRing(robot, robot.resolveActiveJarRemotePath());
+  }
+
+  private static void rotateRollbackRing(RobotFileOps robot, String activeJarTarget)
+      throws IOException {
+    for (int i = ROLLBACK_RING_SLOTS - 1; i >= 1; i--) {
+      String srcJar = "jars/prev_" + i + ".jar";
+      String dstJar = "jars/prev_" + (i + 1) + ".jar";
+      if (robot.remoteFileExists(srcJar)) {
+        robot.copyRemoteFile(srcJar, dstJar);
+      }
+      robot.copyRemoteDirectory("jars/prev_" + i + "_deploy", "jars/prev_" + (i + 1) + "_deploy");
+    }
+    if (robot.remoteFileExists(activeJarTarget)) {
+      robot.copyRemoteFile(activeJarTarget, "jars/prev_1.jar");
+    }
+    robot.copyRemoteDirectory("deploy", "jars/prev_1_deploy");
+  }
+
+  private static List<String> detectPackageVsLiveConfigDiffs(Path pkgConfigsDir, RobotFileOps robot)
+      throws IOException {
     if (!Files.isDirectory(pkgConfigsDir)
         || !robot.remoteFileExists("deploy/configs/parameters.csv")) {
       return List.of();
@@ -604,8 +536,8 @@ public final class PackageDeployer {
     return raw.replace("\r\n", "\n").replace('\r', '\n').trim();
   }
 
-  private static String buildDeployResumeKey(RobotTransport robot, String activeJarTarget) {
-    String identity = RobotTransport.UNKNOWN_ROBOT_IDENTITY;
+  private static String buildDeployResumeKey(RobotFileOps robot, String activeJarTarget) {
+    String identity = RobotFileOps.UNKNOWN_ROBOT_IDENTITY;
     try {
       String detected = robot.detectRobotIdentity();
       if (detected != null && !detected.isBlank()) {
@@ -614,284 +546,5 @@ public final class PackageDeployer {
     } catch (IOException ignored) {
     }
     return identity + "|" + robot.controllerPlatform() + "|" + activeJarTarget;
-  }
-
-  /**
-   * 1-Click "Restore STABLE": atomically restores {@code jars/prev_stable.jar} onto the active
-   * {@code robotCommand} JAR target, restores {@code jars/prev_stable_deploy/}, clears any
-   * temporary {@code /tmp/fluxfig-tuned-snapshot.txt}, and restarts robot code.
-   */
-  public synchronized void restoreStable(RobotTransport robot) throws IOException {
-    RobotSafetyLockout.TransferLease lease = lockout.beginTransferLeaseOrThrow("restoreStable");
-    try (lease) {
-      robot.assertRobotDisabledForTransfer("restoreStable");
-      if (!robot.remoteFileExists("jars/prev_stable.jar")) {
-        throw new IOException("No jars/prev_stable.jar found on robot to restore.");
-      }
-      String activeJarTarget = robot.resolveActiveJarRemotePath();
-      if (!robot.copyRemoteFile("jars/prev_stable.jar", activeJarTarget)) {
-        throw new IOException("Failed to restore jars/prev_stable.jar onto " + activeJarTarget);
-      }
-      if (!robot.copyRemoteDirectory("jars/prev_stable_deploy", "deploy")) {
-        throw new IOException("Failed to restore jars/prev_stable_deploy onto deploy/");
-      }
-      ConfigSwitcher.refreshLastStableHashFromRemoteDir(robot, "deploy/configs");
-      robot.deleteRemoteFile(FluxFig.DEFAULT_TMP_TUNED_SNAPSHOT_REMOTE_PATH);
-      inProgressByTarget.clear();
-      robot.restartRobotCode();
-    }
-  }
-
-  /** Rolls back active JAR and {@code deploy/} to slot {@code 1..5} and restarts robot code. */
-  public synchronized void rollbackToSlot(int slot, RobotTransport robot) throws IOException {
-    if (slot < 1 || slot > ROLLBACK_RING_SLOTS) {
-      throw new IllegalArgumentException(
-          "Rollback slot must be between 1 and " + ROLLBACK_RING_SLOTS);
-    }
-    RobotSafetyLockout.TransferLease lease =
-        lockout.beginTransferLeaseOrThrow("rollbackToSlot:" + slot);
-    try (lease) {
-      robot.assertRobotDisabledForTransfer("rollbackToSlot:" + slot);
-      String slotPath = "jars/prev_" + slot + ".jar";
-      if (!robot.remoteFileExists(slotPath)) {
-        throw new IOException("Rollback slot " + slotPath + " does not exist on robot.");
-      }
-      String activeJarTarget = robot.resolveActiveJarRemotePath();
-      if (!robot.copyRemoteFile(slotPath, activeJarTarget)) {
-        throw new IOException("Failed to restore " + slotPath + " onto " + activeJarTarget);
-      }
-      String deploySlot = "jars/prev_" + slot + "_deploy";
-      if (!robot.copyRemoteDirectory(deploySlot, "deploy")) {
-        throw new IOException("Failed to restore " + deploySlot + " onto deploy/");
-      }
-      robot.deleteRemoteFile(FluxFig.DEFAULT_TMP_TUNED_SNAPSHOT_REMOTE_PATH);
-      inProgressByTarget.clear();
-      robot.restartRobotCode();
-    }
-  }
-
-  private static void rotateRollbackRing(RobotTransport robot, String activeJarTarget)
-      throws IOException {
-    for (int i = ROLLBACK_RING_SLOTS - 1; i >= 1; i--) {
-      String srcJar = "jars/prev_" + i + ".jar";
-      String dstJar = "jars/prev_" + (i + 1) + ".jar";
-      if (robot.remoteFileExists(srcJar)) {
-        robot.copyRemoteFile(srcJar, dstJar);
-      }
-      robot.copyRemoteDirectory("jars/prev_" + i + "_deploy", "jars/prev_" + (i + 1) + "_deploy");
-    }
-    if (robot.remoteFileExists(activeJarTarget)) {
-      robot.copyRemoteFile(activeJarTarget, "jars/prev_1.jar");
-    }
-    robot.copyRemoteDirectory("deploy", "jars/prev_1_deploy");
-  }
-
-  private static void extractZip(Path zipPath, Path destDir) throws IOException {
-    try (ZipFile zf = new ZipFile(zipPath.toFile())) {
-      var entries = zf.entries();
-      while (entries.hasMoreElements()) {
-        ZipEntry e = entries.nextElement();
-        Path out = destDir.resolve(e.getName()).normalize();
-        if (!out.startsWith(destDir)) {
-          throw new IOException("Blocked zip-slip entry: " + e.getName());
-        }
-        if (e.isDirectory()) {
-          Files.createDirectories(out);
-        } else {
-          Files.createDirectories(out.getParent());
-          try (InputStream in = zf.getInputStream(e)) {
-            Files.copy(in, out, StandardCopyOption.REPLACE_EXISTING);
-          }
-        }
-      }
-    }
-  }
-
-  private static void putTextEntry(ZipOutputStream zos, String name, String text)
-      throws IOException {
-    zos.putNextEntry(new ZipEntry(name));
-    zos.write(text.getBytes(StandardCharsets.UTF_8));
-    zos.closeEntry();
-  }
-
-  /**
-   * Parses a flat JSON object ({@code { ... }}) on either single or multiple lines into string
-   * key/value pairs, skipping nested arrays/objects and returning an empty map on malformed syntax.
-   */
-  static Map<String, String> parseFlatJson(String json) {
-    Map<String, String> map = new LinkedHashMap<>();
-    if (json == null) {
-      return map;
-    }
-    String s = json.trim();
-    if (s.length() < 2 || s.charAt(0) != '{' || s.charAt(s.length() - 1) != '}') {
-      return map;
-    }
-    int len = s.length();
-    int i = 1;
-    while (i < len) {
-      i = skipWhitespace(s, i);
-      if (i >= len) {
-        return Map.of();
-      }
-      char c = s.charAt(i);
-      if (c == '}') {
-        i = skipWhitespace(s, i + 1);
-        return i == len ? map : Map.of();
-      }
-      if (c != '"') {
-        return Map.of();
-      }
-      StringBuilder keyBuf = new StringBuilder();
-      int afterKey = readJsonString(s, i, keyBuf);
-      if (afterKey < 0) {
-        return Map.of();
-      }
-      i = skipWhitespace(s, afterKey);
-      if (i >= len || s.charAt(i) != ':') {
-        return Map.of();
-      }
-      i = skipWhitespace(s, i + 1);
-      if (i >= len) {
-        return Map.of();
-      }
-      char vc = s.charAt(i);
-      if (vc == '"') {
-        StringBuilder valBuf = new StringBuilder();
-        int afterVal = readJsonString(s, i, valBuf);
-        if (afterVal < 0) {
-          return Map.of();
-        }
-        map.put(keyBuf.toString(), valBuf.toString());
-        i = afterVal;
-      } else if (vc == '{' || vc == '[') {
-        int afterNested = skipNestedJson(s, i);
-        if (afterNested < 0) {
-          return Map.of();
-        }
-        i = afterNested;
-      } else {
-        int start = i;
-        while (i < len) {
-          char pc = s.charAt(i);
-          if (pc == ',' || pc == '}' || Character.isWhitespace(pc)) {
-            break;
-          }
-          i++;
-        }
-        String primitive = s.substring(start, i);
-        if (primitive.isEmpty()) {
-          return Map.of();
-        }
-        if (!"null".equals(primitive)) {
-          map.put(keyBuf.toString(), primitive);
-        }
-      }
-      i = skipWhitespace(s, i);
-      if (i >= len) {
-        return Map.of();
-      }
-      if (s.charAt(i) == ',') {
-        i++;
-      } else if (s.charAt(i) == '}') {
-        i = skipWhitespace(s, i + 1);
-        return i == len ? map : Map.of();
-      } else {
-        return Map.of();
-      }
-    }
-    return Map.of();
-  }
-
-  private static int skipWhitespace(String s, int idx) {
-    while (idx < s.length() && Character.isWhitespace(s.charAt(idx))) {
-      idx++;
-    }
-    return idx;
-  }
-
-  private static int readJsonString(String s, int openQuoteIdx, StringBuilder out) {
-    int i = openQuoteIdx + 1;
-    while (i < s.length()) {
-      char c = s.charAt(i++);
-      if (c == '\\') {
-        if (i >= s.length()) {
-          return -1;
-        }
-        char esc = s.charAt(i++);
-        switch (esc) {
-          case '"', '\\', '/' -> out.append(esc);
-          case 'n' -> out.append('\n');
-          case 'r' -> out.append('\r');
-          case 't' -> out.append('\t');
-          case 'b' -> out.append('\b');
-          case 'f' -> out.append('\f');
-          case 'u' -> {
-            if (i + 4 > s.length()) {
-              return -1;
-            }
-            try {
-              out.append((char) Integer.parseInt(s.substring(i, i + 4), 16));
-            } catch (NumberFormatException e) {
-              return -1;
-            }
-            i += 4;
-          }
-          default -> out.append(esc);
-        }
-      } else if (c == '"') {
-        return i;
-      } else {
-        out.append(c);
-      }
-    }
-    return -1;
-  }
-
-  private static int skipNestedJson(String s, int openIdx) {
-    int depth = 0;
-    boolean inQuotes = false;
-    boolean escaped = false;
-    for (int i = openIdx; i < s.length(); i++) {
-      char c = s.charAt(i);
-      if (escaped) {
-        escaped = false;
-        continue;
-      }
-      if (inQuotes) {
-        if (c == '\\') {
-          escaped = true;
-        } else if (c == '"') {
-          inQuotes = false;
-        }
-        continue;
-      }
-      if (c == '"') {
-        inQuotes = true;
-      } else if (c == '{' || c == '[') {
-        depth++;
-      } else if (c == '}' || c == ']') {
-        depth--;
-        if (depth == 0) {
-          return i + 1;
-        }
-      }
-    }
-    return -1;
-  }
-
-  private static String escape(String s) {
-    return s == null ? "" : s.replace("\\", "\\\\").replace("\"", "\\\"");
-  }
-
-  static void deleteRecursively(Path dir) throws IOException {
-    if (dir == null || !Files.exists(dir)) {
-      return;
-    }
-    try (Stream<Path> s = Files.walk(dir)) {
-      for (Path p : s.sorted((a, b) -> b.compareTo(a)).toList()) {
-        Files.deleteIfExists(p);
-      }
-    }
   }
 }

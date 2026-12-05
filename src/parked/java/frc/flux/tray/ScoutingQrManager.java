@@ -35,7 +35,8 @@ public final class ScoutingQrManager {
   public static final String SCOUTING_CSV_HEADER =
       "eventCode,matchNumber,allianceStation,teamNumber,scouterId,autoStartZone,autoScored,teleopCycles,defenseRating,endgameStatus,sequenceNumber,timestampEpochSec,queueNotes,hmacHex";
 
-  private static final int MATRIX_GRID_SIZE = 45; // 45x45 grid with 3x 7x7 corner finders -> ~223 bytes capacity
+  private static final int MATRIX_GRID_SIZE =
+      45; // 45x45 grid with 3x 7x7 corner finders -> ~223 bytes capacity
   private static final int FINDER_SIZE = 7;
 
   /** 5-Tap Match Stand Scouting record synced via signed on-screen QR code. */
@@ -103,7 +104,10 @@ public final class ScoutingQrManager {
     if (secretKeyHex == null || secretKeyHex.length() < 32) {
       throw new IllegalArgumentException("secretKeyHex must be at least 128 bits (32 hex chars)");
     }
-    String base = basePwaUrl == null || basePwaUrl.isBlank() ? "https://frc-flux-robotics.github.io/scout.html" : basePwaUrl.trim();
+    String base =
+        basePwaUrl == null || basePwaUrl.isBlank()
+            ? "https://frc-flux-robotics.github.io/scout.html"
+            : basePwaUrl.trim();
     return base + "#enroll?student=" + scouterId.trim() + "&key=" + secretKeyHex.trim();
   }
 
@@ -279,7 +283,11 @@ public final class ScoutingQrManager {
     int maxBytes = ((MATRIX_GRID_SIZE * MATRIX_GRID_SIZE) - (3 * 64) - 48) / 8;
     if (data.length > maxBytes) {
       throw new IllegalArgumentException(
-          "Payload length (" + data.length + " bytes) exceeds 2D matrix capacity (" + maxBytes + ")");
+          "Payload length ("
+              + data.length
+              + " bytes) exceeds 2D matrix capacity ("
+              + maxBytes
+              + ")");
     }
 
     CRC32 crc = new CRC32();
@@ -448,7 +456,9 @@ public final class ScoutingQrManager {
     Files.writeString(swJs, buildServiceWorkerJs(), StandardCharsets.UTF_8);
     Files.writeString(scoutHtml, buildScoutHtml(keyHex), StandardCharsets.UTF_8);
 
-    String enrollUri = generateEnrollmentUri("https://frc-flux-robotics.github.io/scout.html", "scouter-1", keyHex);
+    String enrollUri =
+        generateEnrollmentUri(
+            "https://frc-flux-robotics.github.io/scout.html", "scouter-1", keyHex);
     writeVisualMatrixPng(enrollUri, enrollPng);
     return scoutHtml;
   }
@@ -531,265 +541,265 @@ public final class ScoutingQrManager {
 
   private static String buildWebManifestJson() {
     return """
-        {
-          "name": "FLUX 10413 Offline Match Stand Scouting (/scout)",
-          "short_name": "FLUX Scout",
-          "start_url": "./scout.html",
-          "display": "standalone",
-          "background_color": "#212020",
-          "theme_color": "#254BA0"
-        }
-        """;
+    {
+      "name": "FLUX 10413 Offline Match Stand Scouting (/scout)",
+      "short_name": "FLUX Scout",
+      "start_url": "./scout.html",
+      "display": "standalone",
+      "background_color": "#212020",
+      "theme_color": "#254BA0"
+    }
+    """;
   }
 
   private static String buildServiceWorkerJs() {
     return """
-        const CACHE_NAME = 'flux-10413-scout-v1';
-        const ASSETS = ['./scout.html', './manifest.webmanifest'];
-        self.addEventListener('install', event => {
-          event.waitUntil(caches.open(CACHE_NAME).then(cache => cache.addAll(ASSETS)));
-          self.skipWaiting();
-        });
-        self.addEventListener('activate', event => {
-          event.waitUntil(self.clients.claim());
-        });
-        self.addEventListener('fetch', event => {
-          event.respondWith(
-            caches.match(event.request).then(cached => cached || fetch(event.request))
-          );
-        });
-        """;
+    const CACHE_NAME = 'flux-10413-scout-v1';
+    const ASSETS = ['./scout.html', './manifest.webmanifest'];
+    self.addEventListener('install', event => {
+      event.waitUntil(caches.open(CACHE_NAME).then(cache => cache.addAll(ASSETS)));
+      self.skipWaiting();
+    });
+    self.addEventListener('activate', event => {
+      event.waitUntil(self.clients.claim());
+    });
+    self.addEventListener('fetch', event => {
+      event.respondWith(
+        caches.match(event.request).then(cached => cached || fetch(event.request))
+      );
+    });
+    """;
   }
 
   private static String buildScoutHtml(String defaultTeamSecretHex) {
     return """
-        <!DOCTYPE html>
-        <html lang="en">
-        <head>
-          <meta charset="UTF-8" />
-          <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-          <title>FLUX 10413 — /scout Offline Match Stand Scouting</title>
-          <link rel="manifest" href="./manifest.webmanifest" />
-          <style>
-            :root {
-              --black: #212020;
-              --royal: #254BA0;
-              --electric: #2B7BFF;
-              --silver: #BFBFBF;
-              --light: #F2F3F5;
-              --white: #FFFFFF;
-              --green: #16A34A;
-            }
-            * { box-sizing: border-box; font-family: 'Space Grotesk', system-ui, -apple-system, sans-serif; }
-            body { margin: 0; background: var(--black); color: var(--white); padding: 14px; }
-            .card { background: #2B2A2A; border: 1.5px solid var(--royal); border-radius: 12px; padding: 14px; margin-bottom: 12px; }
-            h1 { font-size: 18px; margin: 0 0 4px 0; color: var(--white); letter-spacing: 0.03em; }
-            .sub { font-size: 12px; color: var(--silver); margin-bottom: 10px; }
-            .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px; }
-            label { font-size: 11.5px; font-weight: 700; color: var(--silver); text-transform: uppercase; display: block; margin-bottom: 4px; }
-            input, select { width: 100%; padding: 9px 10px; border-radius: 8px; border: 1px solid #444; background: #181818; color: var(--white); font-size: 14px; font-weight: 600; }
-            .tap-group { display: flex; gap: 6px; flex-wrap: wrap; }
-            .tap-btn { flex: 1; min-width: 72px; padding: 10px 8px; border-radius: 8px; border: 1.5px solid #444; background: #181818; color: var(--white); font-weight: 700; font-size: 13px; cursor: pointer; text-align: center; }
-            .tap-btn.active { background: var(--royal); border-color: var(--electric); }
-            .counter { display: flex; align-items: center; gap: 10px; }
-            .counter button { width: 44px; height: 42px; border-radius: 8px; border: none; background: var(--royal); color: var(--white); font-size: 20px; font-weight: 700; cursor: pointer; }
-            .counter span { font-size: 22px; font-weight: 700; min-width: 38px; text-align: center; }
-            .submit-btn { width: 100%; padding: 13px; border-radius: 10px; border: none; background: var(--electric); color: var(--white); font-size: 15px; font-weight: 700; cursor: pointer; margin-top: 6px; }
-            #qr-box { text-align: center; display: none; }
-            canvas { background: #FFF; padding: 8px; border-radius: 8px; max-width: 100%; height: auto; }
-            .payload-box { font-family: ui-monospace, monospace; font-size: 11px; word-break: break-all; background: #141414; padding: 8px; border-radius: 6px; margin-top: 8px; color: #A7F3D0; }
-          </style>
-        </head>
-        <body>
-          <div class="card">
-            <h1>FLUX 10413 · /scout STAND SCOUTING</h1>
-            <div class="sub" id="status-bar">100% Offline PWA · E301/G303 Safe · Signed QR Sync</div>
-            <div class="row">
-              <div><label>Event Code</label><input id="eventCode" value="2027NYTR" /></div>
-              <div><label>Match #</label><input id="matchNumber" type="number" value="1" min="1" /></div>
-            </div>
-            <div class="row">
-              <div>
-                <label>Alliance Station</label>
-                <select id="allianceStation">
-                  <option>Red 1</option><option>Red 2</option><option>Red 3</option>
-                  <option>Blue 1</option><option>Blue 2</option><option selected>Blue 3</option>
-                </select>
-              </div>
-              <div><label>Team #</label><input id="teamNumber" type="number" value="10413" min="1" /></div>
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+      <meta charset="UTF-8" />
+      <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+      <title>FLUX 10413 — /scout Offline Match Stand Scouting</title>
+      <link rel="manifest" href="./manifest.webmanifest" />
+      <style>
+        :root {
+          --black: #212020;
+          --royal: #254BA0;
+          --electric: #2B7BFF;
+          --silver: #BFBFBF;
+          --light: #F2F3F5;
+          --white: #FFFFFF;
+          --green: #16A34A;
+        }
+        * { box-sizing: border-box; font-family: 'Space Grotesk', system-ui, -apple-system, sans-serif; }
+        body { margin: 0; background: var(--black); color: var(--white); padding: 14px; }
+        .card { background: #2B2A2A; border: 1.5px solid var(--royal); border-radius: 12px; padding: 14px; margin-bottom: 12px; }
+        h1 { font-size: 18px; margin: 0 0 4px 0; color: var(--white); letter-spacing: 0.03em; }
+        .sub { font-size: 12px; color: var(--silver); margin-bottom: 10px; }
+        .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px; }
+        label { font-size: 11.5px; font-weight: 700; color: var(--silver); text-transform: uppercase; display: block; margin-bottom: 4px; }
+        input, select { width: 100%; padding: 9px 10px; border-radius: 8px; border: 1px solid #444; background: #181818; color: var(--white); font-size: 14px; font-weight: 600; }
+        .tap-group { display: flex; gap: 6px; flex-wrap: wrap; }
+        .tap-btn { flex: 1; min-width: 72px; padding: 10px 8px; border-radius: 8px; border: 1.5px solid #444; background: #181818; color: var(--white); font-weight: 700; font-size: 13px; cursor: pointer; text-align: center; }
+        .tap-btn.active { background: var(--royal); border-color: var(--electric); }
+        .counter { display: flex; align-items: center; gap: 10px; }
+        .counter button { width: 44px; height: 42px; border-radius: 8px; border: none; background: var(--royal); color: var(--white); font-size: 20px; font-weight: 700; cursor: pointer; }
+        .counter span { font-size: 22px; font-weight: 700; min-width: 38px; text-align: center; }
+        .submit-btn { width: 100%; padding: 13px; border-radius: 10px; border: none; background: var(--electric); color: var(--white); font-size: 15px; font-weight: 700; cursor: pointer; margin-top: 6px; }
+        #qr-box { text-align: center; display: none; }
+        canvas { background: #FFF; padding: 8px; border-radius: 8px; max-width: 100%; height: auto; }
+        .payload-box { font-family: ui-monospace, monospace; font-size: 11px; word-break: break-all; background: #141414; padding: 8px; border-radius: 6px; margin-top: 8px; color: #A7F3D0; }
+      </style>
+    </head>
+    <body>
+      <div class="card">
+        <h1>FLUX 10413 · /scout STAND SCOUTING</h1>
+        <div class="sub" id="status-bar">100% Offline PWA · E301/G303 Safe · Signed QR Sync</div>
+        <div class="row">
+          <div><label>Event Code</label><input id="eventCode" value="2027NYTR" /></div>
+          <div><label>Match #</label><input id="matchNumber" type="number" value="1" min="1" /></div>
+        </div>
+        <div class="row">
+          <div>
+            <label>Alliance Station</label>
+            <select id="allianceStation">
+              <option>Red 1</option><option>Red 2</option><option>Red 3</option>
+              <option>Blue 1</option><option>Blue 2</option><option selected>Blue 3</option>
+            </select>
+          </div>
+          <div><label>Team #</label><input id="teamNumber" type="number" value="10413" min="1" /></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <label>1. Auto Starting Zone</label>
+        <div class="tap-group" id="autoZoneGroup">
+          <button type="button" class="tap-btn" onclick="setChoice('autoZone','LEFT',this)">LEFT</button>
+          <button type="button" class="tap-btn active" onclick="setChoice('autoZone','CENTER',this)">CENTER</button>
+          <button type="button" class="tap-btn" onclick="setChoice('autoZone','RIGHT',this)">RIGHT</button>
+        </div>
+        <div class="row" style="margin-top:10px;">
+          <div>
+            <label>2. Auto Pieces Scored</label>
+            <div class="counter">
+              <button type="button" onclick="stepVal('autoScored',-1)">-</button>
+              <span id="autoScored">2</span>
+              <button type="button" onclick="stepVal('autoScored',1)">+</button>
             </div>
           </div>
-
-          <div class="card">
-            <label>1. Auto Starting Zone</label>
-            <div class="tap-group" id="autoZoneGroup">
-              <button type="button" class="tap-btn" onclick="setChoice('autoZone','LEFT',this)">LEFT</button>
-              <button type="button" class="tap-btn active" onclick="setChoice('autoZone','CENTER',this)">CENTER</button>
-              <button type="button" class="tap-btn" onclick="setChoice('autoZone','RIGHT',this)">RIGHT</button>
+          <div>
+            <label>3. Teleop Cycles</label>
+            <div class="counter">
+              <button type="button" onclick="stepVal('teleopCycles',-1)">-</button>
+              <span id="teleopCycles">8</span>
+              <button type="button" onclick="stepVal('teleopCycles',1)">+</button>
             </div>
-            <div class="row" style="margin-top:10px;">
-              <div>
-                <label>2. Auto Pieces Scored</label>
-                <div class="counter">
-                  <button type="button" onclick="stepVal('autoScored',-1)">-</button>
-                  <span id="autoScored">2</span>
-                  <button type="button" onclick="stepVal('autoScored',1)">+</button>
-                </div>
-              </div>
-              <div>
-                <label>3. Teleop Cycles</label>
-                <div class="counter">
-                  <button type="button" onclick="stepVal('teleopCycles',-1)">-</button>
-                  <span id="teleopCycles">8</span>
-                  <button type="button" onclick="stepVal('teleopCycles',1)">+</button>
-                </div>
-              </div>
-            </div>
-            <label style="margin-top:10px;">4. Defense Rating (0 = None, 5 = Lockdown)</label>
-            <div class="tap-group" id="defGroup">
-              <button type="button" class="tap-btn active" onclick="setChoice('defense','0',this)">0</button>
-              <button type="button" class="tap-btn" onclick="setChoice('defense','1',this)">1</button>
-              <button type="button" class="tap-btn" onclick="setChoice('defense','2',this)">2</button>
-              <button type="button" class="tap-btn" onclick="setChoice('defense','3',this)">3</button>
-              <button type="button" class="tap-btn" onclick="setChoice('defense','4',this)">4</button>
-              <button type="button" class="tap-btn" onclick="setChoice('defense','5',this)">5</button>
-            </div>
-            <label style="margin-top:10px;">5. Endgame Status</label>
-            <div class="tap-group" id="endgameGroup">
-              <button type="button" class="tap-btn" onclick="setChoice('endgame','NONE',this)">NONE</button>
-              <button type="button" class="tap-btn" onclick="setChoice('endgame','PARK',this)">PARK</button>
-              <button type="button" class="tap-btn" onclick="setChoice('endgame','SHALLOW_CLIMB',this)">SHALLOW</button>
-              <button type="button" class="tap-btn active" onclick="setChoice('endgame','DEEP_CLIMB',this)">DEEP</button>
-            </div>
-            <label style="margin-top:10px;">Last-Second Queue / Partner Notes</label>
-            <input id="queueNotes" placeholder="e.g. Needs center lane in Auto, fast feeder..." />
-            <button type="button" class="submit-btn" onclick="generateSignedQr()">GENERATE SIGNED MATCH QR</button>
           </div>
+        </div>
+        <label style="margin-top:10px;">4. Defense Rating (0 = None, 5 = Lockdown)</label>
+        <div class="tap-group" id="defGroup">
+          <button type="button" class="tap-btn active" onclick="setChoice('defense','0',this)">0</button>
+          <button type="button" class="tap-btn" onclick="setChoice('defense','1',this)">1</button>
+          <button type="button" class="tap-btn" onclick="setChoice('defense','2',this)">2</button>
+          <button type="button" class="tap-btn" onclick="setChoice('defense','3',this)">3</button>
+          <button type="button" class="tap-btn" onclick="setChoice('defense','4',this)">4</button>
+          <button type="button" class="tap-btn" onclick="setChoice('defense','5',this)">5</button>
+        </div>
+        <label style="margin-top:10px;">5. Endgame Status</label>
+        <div class="tap-group" id="endgameGroup">
+          <button type="button" class="tap-btn" onclick="setChoice('endgame','NONE',this)">NONE</button>
+          <button type="button" class="tap-btn" onclick="setChoice('endgame','PARK',this)">PARK</button>
+          <button type="button" class="tap-btn" onclick="setChoice('endgame','SHALLOW_CLIMB',this)">SHALLOW</button>
+          <button type="button" class="tap-btn active" onclick="setChoice('endgame','DEEP_CLIMB',this)">DEEP</button>
+        </div>
+        <label style="margin-top:10px;">Last-Second Queue / Partner Notes</label>
+        <input id="queueNotes" placeholder="e.g. Needs center lane in Auto, fast feeder..." />
+        <button type="button" class="submit-btn" onclick="generateSignedQr()">GENERATE SIGNED MATCH QR</button>
+      </div>
 
-          <div class="card" id="qr-box">
-            <label>Scan with Pit / Driver Station Laptop Webcam (FluxTray)</label>
-            <canvas id="qr-canvas" width="360" height="360"></canvas>
-            <div class="payload-box" id="qr-payload"></div>
-          </div>
+      <div class="card" id="qr-box">
+        <label>Scan with Pit / Driver Station Laptop Webcam (FluxTray)</label>
+        <canvas id="qr-canvas" width="360" height="360"></canvas>
+        <div class="payload-box" id="qr-payload"></div>
+      </div>
 
-          <script>
-            if ('serviceWorker' in navigator) {
-              navigator.serviceWorker.register('./sw.js').catch(() => {});
-            }
-            const DEFAULT_KEY = "__DEFAULT_TEAM_SECRET_HEX__";
-            const state = { autoZone: 'CENTER', defense: '0', endgame: 'DEEP_CLIMB' };
+      <script>
+        if ('serviceWorker' in navigator) {
+          navigator.serviceWorker.register('./sw.js').catch(() => {});
+        }
+        const DEFAULT_KEY = "__DEFAULT_TEAM_SECRET_HEX__";
+        const state = { autoZone: 'CENTER', defense: '0', endgame: 'DEEP_CLIMB' };
 
-            (function checkEnrollHash() {
-              if (location.hash.startsWith('#enroll?')) {
-                const params = new URLSearchParams(location.hash.slice(8));
-                if (params.get('student')) localStorage.setItem('flux_scouter_id', params.get('student'));
-                if (params.get('key')) localStorage.setItem('flux_team_key', params.get('key'));
-                history.replaceState(null, '', location.pathname + location.search);
-                document.getElementById('status-bar').textContent =
-                  'Enrolled: ' + (localStorage.getItem('flux_scouter_id') || 'scouter-1') + ' (Key Provisioned)';
-              }
-            })();
+        (function checkEnrollHash() {
+          if (location.hash.startsWith('#enroll?')) {
+            const params = new URLSearchParams(location.hash.slice(8));
+            if (params.get('student')) localStorage.setItem('flux_scouter_id', params.get('student'));
+            if (params.get('key')) localStorage.setItem('flux_team_key', params.get('key'));
+            history.replaceState(null, '', location.pathname + location.search);
+            document.getElementById('status-bar').textContent =
+              'Enrolled: ' + (localStorage.getItem('flux_scouter_id') || 'scouter-1') + ' (Key Provisioned)';
+          }
+        })();
 
-            function setChoice(key, val, btn) {
-              state[key] = val;
-              btn.parentElement.querySelectorAll('.tap-btn').forEach(b => b.classList.remove('active'));
-              btn.classList.add('active');
-            }
-            function stepVal(id, delta) {
-              const el = document.getElementById(id);
-              el.textContent = Math.max(0, parseInt(el.textContent || '0', 10) + delta);
-            }
-            function b64Url(str) {
-              return btoa(unescape(encodeURIComponent(str))).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
-            }
-            async function hmacHex16(canonical, keyStr) {
-              const enc = new TextEncoder();
-              const cryptoKey = await crypto.subtle.importKey(
-                'raw', enc.encode(keyStr), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']
-              );
-              const sig = new Uint8Array(await crypto.subtle.sign('HMAC', cryptoKey, enc.encode(canonical)));
-              return Array.from(sig.slice(0, 8)).map(b => b.toString(16).padStart(2, '0')).join('');
-            }
-            async function generateSignedQr() {
-              const seq = (parseInt(localStorage.getItem('flux_seq') || '0', 10) + 1);
-              localStorage.setItem('flux_seq', String(seq));
-              const scouter = localStorage.getItem('flux_scouter_id') || 'scouter-1';
-              const key = localStorage.getItem('flux_team_key') || DEFAULT_KEY;
-              const ts = Math.floor(Date.now() / 1000);
-              const notesB64 = b64Url(document.getElementById('queueNotes').value.trim());
-              const canonical = [
-                'FLUXSCOUT1',
-                document.getElementById('eventCode').value.trim(),
-                document.getElementById('matchNumber').value.trim(),
-                document.getElementById('allianceStation').value.trim(),
-                document.getElementById('teamNumber').value.trim(),
-                scouter,
-                state.autoZone,
-                document.getElementById('autoScored').textContent.trim(),
-                document.getElementById('teleopCycles').textContent.trim(),
-                state.defense,
-                state.endgame,
-                String(seq),
-                String(ts),
-                notesB64
-              ].join('|');
-              const hmac = await hmacHex16(canonical, key);
-              const fullPayload = canonical + '|' + hmac;
-              document.getElementById('qr-payload').textContent = fullPayload;
-              document.getElementById('qr-box').style.display = 'block';
-              drawFinderMatrix(fullPayload);
-            }
-            function crc32Bytes(arr) {
-              let c = 0xFFFFFFFF;
-              for (let i = 0; i < arr.length; i++) {
-                c ^= arr[i];
-                for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xEDB88320 & -(c & 1));
-              }
-              return (c ^ 0xFFFFFFFF) >>> 0;
-            }
-            function drawFinderMatrix(payload) {
-              const canvas = document.getElementById('qr-canvas');
-              const ctx = canvas.getContext('2d');
-              const N = 45, F = 7, Q = 4;
-              const mod = Math.floor(canvas.width / (N + Q * 2));
-              ctx.fillStyle = '#FFFFFF';
-              ctx.fillRect(0, 0, canvas.width, canvas.height);
-              ctx.fillStyle = '#000000';
-              const data = new TextEncoder().encode(payload);
-              const crc = crc32Bytes(data);
-              const packet = new Uint8Array(6 + data.length);
-              packet[0] = (data.length >>> 8) & 0xFF;
-              packet[1] = data.length & 0xFF;
-              packet[2] = (crc >>> 24) & 0xFF;
-              packet[3] = (crc >>> 16) & 0xFF;
-              packet[4] = (crc >>> 8) & 0xFF;
-              packet[5] = crc & 0xFF;
-              packet.set(data, 6);
-              function isFinder(r, c) {
-                return (r < F + 1 && c < F + 1) || (r < F + 1 && c >= N - F - 1) || (r >= N - F - 1 && c < F + 1);
-              }
-              function paintFinder(sr, sc) {
-                for (let r = 0; r < F; r++) for (let c = 0; c < F; c++) {
-                  if (r === 0 || r === F - 1 || c === 0 || c === F - 1 || (r >= 2 && r <= 4 && c >= 2 && c <= 4)) {
-                    ctx.fillRect((sc + c + Q) * mod, (sr + r + Q) * mod, mod, mod);
-                  }
-                }
-              }
-              paintFinder(0, 0); paintFinder(N - F, 0); paintFinder(0, N - F);
-              let bitIdx = 0;
-              for (let r = 0; r < N; r++) for (let c = 0; c < N; c++) {
-                if (isFinder(r, c)) continue;
-                const bit = bitIdx < packet.length * 8
-                  ? ((packet[bitIdx >> 3] >> (7 - (bitIdx & 7))) & 1) === 1
-                  : ((r + c) & 1) === 0;
-                bitIdx++;
-                if (bit) ctx.fillRect((c + Q) * mod, (r + Q) * mod, mod, mod);
+        function setChoice(key, val, btn) {
+          state[key] = val;
+          btn.parentElement.querySelectorAll('.tap-btn').forEach(b => b.classList.remove('active'));
+          btn.classList.add('active');
+        }
+        function stepVal(id, delta) {
+          const el = document.getElementById(id);
+          el.textContent = Math.max(0, parseInt(el.textContent || '0', 10) + delta);
+        }
+        function b64Url(str) {
+          return btoa(unescape(encodeURIComponent(str))).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
+        }
+        async function hmacHex16(canonical, keyStr) {
+          const enc = new TextEncoder();
+          const cryptoKey = await crypto.subtle.importKey(
+            'raw', enc.encode(keyStr), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']
+          );
+          const sig = new Uint8Array(await crypto.subtle.sign('HMAC', cryptoKey, enc.encode(canonical)));
+          return Array.from(sig.slice(0, 8)).map(b => b.toString(16).padStart(2, '0')).join('');
+        }
+        async function generateSignedQr() {
+          const seq = (parseInt(localStorage.getItem('flux_seq') || '0', 10) + 1);
+          localStorage.setItem('flux_seq', String(seq));
+          const scouter = localStorage.getItem('flux_scouter_id') || 'scouter-1';
+          const key = localStorage.getItem('flux_team_key') || DEFAULT_KEY;
+          const ts = Math.floor(Date.now() / 1000);
+          const notesB64 = b64Url(document.getElementById('queueNotes').value.trim());
+          const canonical = [
+            'FLUXSCOUT1',
+            document.getElementById('eventCode').value.trim(),
+            document.getElementById('matchNumber').value.trim(),
+            document.getElementById('allianceStation').value.trim(),
+            document.getElementById('teamNumber').value.trim(),
+            scouter,
+            state.autoZone,
+            document.getElementById('autoScored').textContent.trim(),
+            document.getElementById('teleopCycles').textContent.trim(),
+            state.defense,
+            state.endgame,
+            String(seq),
+            String(ts),
+            notesB64
+          ].join('|');
+          const hmac = await hmacHex16(canonical, key);
+          const fullPayload = canonical + '|' + hmac;
+          document.getElementById('qr-payload').textContent = fullPayload;
+          document.getElementById('qr-box').style.display = 'block';
+          drawFinderMatrix(fullPayload);
+        }
+        function crc32Bytes(arr) {
+          let c = 0xFFFFFFFF;
+          for (let i = 0; i < arr.length; i++) {
+            c ^= arr[i];
+            for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xEDB88320 & -(c & 1));
+          }
+          return (c ^ 0xFFFFFFFF) >>> 0;
+        }
+        function drawFinderMatrix(payload) {
+          const canvas = document.getElementById('qr-canvas');
+          const ctx = canvas.getContext('2d');
+          const N = 45, F = 7, Q = 4;
+          const mod = Math.floor(canvas.width / (N + Q * 2));
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.fillStyle = '#000000';
+          const data = new TextEncoder().encode(payload);
+          const crc = crc32Bytes(data);
+          const packet = new Uint8Array(6 + data.length);
+          packet[0] = (data.length >>> 8) & 0xFF;
+          packet[1] = data.length & 0xFF;
+          packet[2] = (crc >>> 24) & 0xFF;
+          packet[3] = (crc >>> 16) & 0xFF;
+          packet[4] = (crc >>> 8) & 0xFF;
+          packet[5] = crc & 0xFF;
+          packet.set(data, 6);
+          function isFinder(r, c) {
+            return (r < F + 1 && c < F + 1) || (r < F + 1 && c >= N - F - 1) || (r >= N - F - 1 && c < F + 1);
+          }
+          function paintFinder(sr, sc) {
+            for (let r = 0; r < F; r++) for (let c = 0; c < F; c++) {
+              if (r === 0 || r === F - 1 || c === 0 || c === F - 1 || (r >= 2 && r <= 4 && c >= 2 && c <= 4)) {
+                ctx.fillRect((sc + c + Q) * mod, (sr + r + Q) * mod, mod, mod);
               }
             }
-          </script>
-        </body>
-        </html>
-        """
+          }
+          paintFinder(0, 0); paintFinder(N - F, 0); paintFinder(0, N - F);
+          let bitIdx = 0;
+          for (let r = 0; r < N; r++) for (let c = 0; c < N; c++) {
+            if (isFinder(r, c)) continue;
+            const bit = bitIdx < packet.length * 8
+              ? ((packet[bitIdx >> 3] >> (7 - (bitIdx & 7))) & 1) === 1
+              : ((r + c) & 1) === 0;
+            bitIdx++;
+            if (bit) ctx.fillRect((c + Q) * mod, (r + Q) * mod, mod, mod);
+          }
+        }
+      </script>
+    </body>
+    </html>
+    """
         .replace("__DEFAULT_TEAM_SECRET_HEX__", defaultTeamSecretHex);
   }
 }

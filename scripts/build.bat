@@ -28,31 +28,59 @@ if defined JDK_BIN (
 )
 
 if not exist "libs" mkdir "libs"
-if not exist "build\classes\main" mkdir "build\classes\main"
-if not exist "build\classes\test" mkdir "build\classes\test"
+if exist "build\classes\main" rmdir /s /q "build\classes\main"
+if exist "build\classes\test" rmdir /s /q "build\classes\test"
+mkdir "build\classes\main"
+mkdir "build\classes\test"
 if not exist "build\libs" mkdir "build\libs"
 if not exist "dist" mkdir "dist"
 
 if exist "..\FluxFig\dist\fluxfig.jar" copy /y "..\FluxFig\dist\fluxfig.jar" "libs\fluxfig-1.0.0.jar" >nul
 
 echo [1/3] Compiling FluxTray (Java 17+ compatible bytecode)...
-dir /s /b src\main\java\*.java > build\sources.txt
-"%JAVAC_CMD%" --release 17 -encoding UTF-8 -Xlint:all,-serial -Werror -cp "libs\fluxfig-1.0.0.jar" -d build\classes\main @build\sources.txt
+if exist "build\sources.txt" del /f /q "build\sources.txt"
+for /r "src\main\java" %%F in (*.java) do echo "%%~fF">> "build\sources.txt"
+"%JAVAC_CMD%" --release 17 -encoding UTF-8 -Xlint:all,-serial -Werror -cp "libs\fluxfig-1.0.0.jar" -d "build\classes\main" @"build\sources.txt"
 if errorlevel 1 exit /b 1
 
-dir /s /b src\test\java\*.java > build\test-sources.txt
-"%JAVAC_CMD%" --release 17 -encoding UTF-8 -Xlint:all,-serial -Werror -cp "build\classes\main;libs\fluxfig-1.0.0.jar" -d build\classes\test @build\test-sources.txt
+if exist "build\test-sources.txt" del /f /q "build\test-sources.txt"
+for /r "src\test\java" %%F in (*.java) do echo "%%~fF">> "build\test-sources.txt"
+"%JAVAC_CMD%" --release 17 -encoding UTF-8 -Xlint:all,-serial -Werror -cp "build\classes\main;libs\fluxfig-1.0.0.jar" -d "build\classes\test" @"build\test-sources.txt"
 if errorlevel 1 exit /b 1
 
 echo [2/3] Running FluxTray unit, MockRobotServer ^& SystemCore Watch Metric tests...
-"%JAVA_CMD%" -ea -cp "build\classes\main;build\classes\test;libs\fluxfig-1.0.0.jar" frc.flux.tray.FluxTrayTest
+"%JAVA_CMD%" -ea -Djava.awt.headless=true -cp "build\classes\main;build\classes\test;src\test\resources;libs\fluxfig-1.0.0.jar" frc.flux.tray.FluxTrayTest
 if errorlevel 1 exit /b 1
 
-echo [3/3] Packaging executable dist\FluxTray.jar...
-pushd build\classes\main
+echo [3/3] Packaging executable build\libs\FluxTray.jar ^& dist\FluxTray.jar...
+pushd "build\classes\main"
 "%JAR_CMD%" xf "%ROOT_DIR%\libs\fluxfig-1.0.0.jar" frc
+if errorlevel 1 (
+    popd
+    exit /b 1
+)
 popd
-"%JAR_CMD%" --create --date=1980-01-01T00:00:02Z --file build\libs\FluxTray.jar --main-class frc.flux.tray.FluxTrayMain -C build\classes\main .
-copy /y build\libs\FluxTray.jar dist\FluxTray.jar >nul
 
-echo Done! Executable JAR: %ROOT_DIR%\dist\FluxTray.jar
+set "RESOLVED_VERSION=%FLUXTRAY_VERSION%"
+if not defined RESOLVED_VERSION (
+    for /f "delims=" %%V in ('git describe --tags --abbrev=0 2^>nul') do set "RESOLVED_VERSION=%%V"
+)
+if defined RESOLVED_VERSION (
+    if /i "!RESOLVED_VERSION:~0,1!"=="v" set "RESOLVED_VERSION=!RESOLVED_VERSION:~1!"
+)
+if not defined RESOLVED_VERSION set "RESOLVED_VERSION=2027.1.0"
+
+(
+    echo Manifest-Version: 1.0
+    echo Main-Class: frc.flux.tray.FluxTrayMain
+    echo Implementation-Title: FluxTray
+    echo Implementation-Version: !RESOLVED_VERSION!
+) > "build\MANIFEST.MF"
+
+"%JAR_CMD%" --create --date=1980-01-01T00:00:02Z --file "build\libs\FluxTray.jar" --manifest "build\MANIFEST.MF" -C "build\classes\main" .
+if errorlevel 1 exit /b 1
+copy /y "build\libs\FluxTray.jar" "dist\FluxTray.jar" >nul
+"%JAVA_CMD%" -Djava.awt.headless=true -jar "dist\FluxTray.jar" --self-test
+if errorlevel 1 exit /b 1
+
+echo Done! Executable JAR: %ROOT_DIR%\dist\FluxTray.jar (version=!RESOLVED_VERSION!)

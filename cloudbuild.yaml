@@ -30,6 +30,7 @@ steps:
         set -euo pipefail
         chmod +x ./scripts/build.sh
         ./scripts/build.sh
+        java -Djava.awt.headless=true -jar dist/FluxTray.jar --self-test
 
   - name: "gcr.io/google.com/cloudsdktool/cloud-sdk:slim"
     id: "publish-fluxtray-jar-to-gcs"
@@ -38,9 +39,12 @@ steps:
       - "-c"
       - |
         set -euo pipefail
+        RESOLVED_VERSION="$(awk '/^Implementation-Version:/ {print $2}' build/MANIFEST.MF | tr -d '\r')"
+        if [ -z "${RESOLVED_VERSION}" ]; then
+          RESOLVED_VERSION="2027.1.0"
+        fi
         gcloud storage cp dist/FluxTray.jar gs://infra-2008/frc-10413/tools/FluxTray-latest.jar
-        gcloud storage cp dist/FluxTray.jar gs://infra-2008/frc-10413/tools/FluxTray-2027.1.0.jar
-        gcloud storage cp dist/FluxTray.jar gs://infra-2008/frc-10413/tools/FluxTray-1.0.0.jar
-        echo "Published gs://infra-2008/frc-10413/tools/FluxTray-latest.jar (v2027.1.0)"
+        gcloud storage cp dist/FluxTray.jar "gs://infra-2008/frc-10413/tools/FluxTray-${RESOLVED_VERSION}.jar"
+        echo "Published gs://infra-2008/frc-10413/tools/FluxTray-latest.jar (v${RESOLVED_VERSION})"
 
 logsBucket: "gs://infra-2008/_cloudbuild/logs"

@@ -1,54 +1,49 @@
 package frc.flux.tray;
 
-import frc.flux.tray.BatteryAndRunManager.CompletedRunBundle;
+import frc.flux.tray.RunPullPipeline.CompletedRunBundle;
+import frc.lib.fluxfig.FluxContracts;
+import frc.lib.fluxfig.FluxContracts.PackageManifest;
 import frc.lib.fluxfig.FluxFig;
 import java.io.IOException;
-import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.util.Comparator;
-import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
-import java.util.TreeSet;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
 
 /**
- * Watches the synced Google Drive {@code code/} folder (and {@code code/configs/*.csv}) with
- * SHA-256 2-poll stabilization, per-robot persisted applied state and global rejected latches in
- * {@code drive-watcher-state.json}, local fail-closed validation, pull-pending-logs-FIRST before
- * mutating the robot, atomic deploy + restart, and a {@code >= 25 s} empty-{@code code/} rollback
- * debounce. Supports offline-first sync on home Wi-Fi followed by automatic deploy upon connecting
- * to each robot ({@code FUEL}, {@code CORAL}, etc.).
+ * Watches the synced Google Drive {@code code/} folder (both platform-matched {@code .fluxpkg.zip}
+ * bundles and {@code code/configs/*.csv}) with SHA-256 2-poll stabilization, per-robot persisted
+ * applied/rejected state via {@link DriveWatcherStateStore}, transient I/O validation retry,
+ * pull-pending-logs-FIRST via {@link DriveWatcherApplyStep}, and aligned {@code >= 25 s}
+ * empty-{@code code/} rollback debounce.
  */
 public final class DriveWatcher {
 
   public static final int REQUIRED_STABLE_POLLS = 2;
   public static final long DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS = 25_000L;
-  public static final long INITIAL_UNREACHABLE_BACKOFF_MS = 2_000L;
-  public static final long MAX_UNREACHABLE_BACKOFF_MS = 60_000L;
-  public static final String STATE_FILE_NAME = "drive-watcher-state.json";
-  public static final String BOOTSTRAP_ROBOT_KEY = "BOOTSTRAP";
+  public static final long INITIAL_UNREACHABLE_BACKOFF_MS =
+      DriveWatcherApplyStep.INITIAL_BACKOFF_MS;
+  public static final long MAX_UNREACHABLE_BACKOFF_MS = DriveWatcherApplyStep.MAX_BACKOFF_MS;
+  public static final String STATE_FILE_NAME = DriveWatcherStateStore.STATE_FILE_NAME;
+  public static final String BOOTSTRAP_ROBOT_KEY = DriveWatcherApplyStep.BOOTSTRAP_ROBOT_KEY;
   public static final String PARTIAL_CONFIGS_ERROR_MESSAGE =
       "code/configs/ requires full config folder including parameters.csv";
   public static final String UNIDENTIFIED_ROBOT_ERROR_MESSAGE =
-      "Robot identity is unknown — write the robot name (e.g. CHASSIS_3, FUEL, CORAL) to /home/lvuser/robot-identity.txt before FluxTray can deploy or sync configs.";
-  private static final String ROBOT_PKG_KEY_PREFIX = "robotPkg.";
-  private static final String ROBOT_CFG_KEY_PREFIX = "robotCfg.";
-  private static final String ROBOT_ACTIVE_KEY_PREFIX = "robotActivePkg.";
+      DriveWatcherApplyStep.UNIDENTIFIED_ROBOT_ERROR_MESSAGE;
 
   public enum ActionType {
     NONE,
     DEPLOYED_PACKAGE,
     PUSHED_CONFIGS,
     RESTORED_STABLE,
+    RESTORE_UNAVAILABLE,
     REJECTED_INVALID_PACKAGE,
     REJECTED_INVALID_CONFIG,
     DEFERRED_LOCKOUT
@@ -62,30 +57,26 @@ public final class DriveWatcher {
     void notify(String level, String title, String message);
   }
 
-  private final Path codeDir;
-  private final Path logsDir;
-  private final Path localDsLogDir;
-  private final RobotTransport robot;
-  private final PackageDeployer deployer;
-  private final ConfigSwitcher configSwitcher;
-  private final BatteryAndRunManager runManager;
-  private final RobotSafetyLockout lockout;
-  private final NotificationSink notifications;
-  private final Path stateFile;
-  private final long emptyCodeRollbackDelayMs;
-  private final Consumer<Boolean> transferBusyCallback;
+  @FunctionalInterface
+  public interface PackageValidator {
+    PackageManifest validate(Path fluxPkgZip, String expectedPlatform) throws IOException;
+  }
 
   private record CachedFileFingerprint(
       Path path, long sizeBytes, long lastModifiedMs, String sha256) {}
 
+  private final Path codeDir;
+  private final RobotFileOps robot;
+  private final PackageDeployer deployer;
+  private final ConfigSwitcher configSwitcher;
+  private final NotificationSink notifications;
+  private final long emptyCodeRollbackDelayMs;
+  private final PackageValidator packageValidator;
+  private final DriveWatcherApplyStep applyStep;
+  private final DriveWatcherStateStore store;
+
   private String pendingPackageHash = null;
   private int stablePackagePolls = 0;
-  private String lastAppliedPackageHash = null;
-  private String lastRejectedPackageHash = null;
-  private final Map<String, String> appliedPackageHashByRobot = new LinkedHashMap<>();
-  private final Map<String, Boolean> hadActivePackageByRobot = new LinkedHashMap<>();
-  private int emptyPackagePolls = 0;
-  private long emptyCodeSinceMs = -1L;
   private CachedFileFingerprint cachedPkgFingerprint = null;
   private String lastValidatedPackageHash = null;
   private String lastValidatedPackagePlatform = null;
@@ -93,379 +84,277 @@ public final class DriveWatcher {
 
   private String pendingConfigsHash = null;
   private int stableConfigsPolls = 0;
-  private String lastAppliedConfigsHash = null;
-  private String lastRejectedConfigsHash = null;
-  private final Map<String, String> appliedConfigsHashByRobot = new LinkedHashMap<>();
   private String cachedConfigsMetadataSignature = null;
   private String cachedConfigsHash = null;
   private String lastValidatedConfigsHash = null;
+  private String lastValidatedConfigsScope = null;
 
-  private String connectedRobotId = null;
-  private long nextReachableProbeAllowedMs = 0L;
-  private long currentUnreachableBackoffMs = INITIAL_UNREACHABLE_BACKOFF_MS;
-  private long nextDeployRetryAllowedMs = 0L;
-  private long currentDeployFailureBackoffMs = INITIAL_UNREACHABLE_BACKOFF_MS;
-  private String failedOperationKey = null;
-  private String lastErrorToastKey = null;
+  private int emptyCodePolls = 0;
+  private long emptyCodeSinceMs = -1L;
+  private final Set<String> restoreUnavailableNotifiedRobots = new LinkedHashSet<>();
 
   public DriveWatcher(
       Path codeDir,
       Path logsDir,
       Path localDsLogDir,
-      RobotTransport robot,
+      RobotFileOps robot,
       PackageDeployer deployer,
-      BatteryAndRunManager runManager,
-      RobotSafetyLockout lockout,
-      NotificationSink notifications) {
-    this(
-        codeDir,
-        logsDir,
-        localDsLogDir,
-        robot,
-        deployer,
-        runManager,
-        lockout,
-        notifications,
-        runManager != null ? runManager.stateDir() : defaultStateDir(),
-        DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
-        null);
-  }
-
-  public DriveWatcher(
-      Path codeDir,
-      Path logsDir,
-      Path localDsLogDir,
-      RobotTransport robot,
-      PackageDeployer deployer,
-      BatteryAndRunManager runManager,
-      RobotSafetyLockout lockout,
-      NotificationSink notifications,
-      Path stateDir,
-      long emptyCodeRollbackDelayMs) {
-    this(
-        codeDir,
-        logsDir,
-        localDsLogDir,
-        robot,
-        deployer,
-        runManager,
-        lockout,
-        notifications,
-        stateDir,
-        emptyCodeRollbackDelayMs,
-        null);
-  }
-
-  public DriveWatcher(
-      Path codeDir,
-      Path logsDir,
-      Path localDsLogDir,
-      RobotTransport robot,
-      PackageDeployer deployer,
-      BatteryAndRunManager runManager,
+      RunPullPipeline pullPipeline,
       RobotSafetyLockout lockout,
       NotificationSink notifications,
       Path stateDir,
       long emptyCodeRollbackDelayMs,
       Consumer<Boolean> transferBusyCallback) {
-    this.codeDir = codeDir;
-    this.logsDir = logsDir;
-    this.localDsLogDir = localDsLogDir;
-    this.robot = robot;
-    this.deployer = deployer;
-    this.configSwitcher = new ConfigSwitcher(lockout);
-    this.runManager = runManager;
-    this.lockout = lockout;
-    this.notifications = notifications != null ? notifications : (lvl, title, msg) -> {};
-    Path resolvedStateDir = stateDir != null ? stateDir : defaultStateDir();
-    this.stateFile = resolvedStateDir.resolve(STATE_FILE_NAME);
-    this.emptyCodeRollbackDelayMs = Math.max(0L, emptyCodeRollbackDelayMs);
-    this.transferBusyCallback =
-        transferBusyCallback != null ? transferBusyCallback : ignored -> {};
-    loadPersistedState();
+    this(
+        codeDir,
+        logsDir,
+        localDsLogDir,
+        robot,
+        deployer,
+        pullPipeline,
+        lockout,
+        notifications,
+        stateDir,
+        emptyCodeRollbackDelayMs,
+        transferBusyCallback,
+        PackageDeployer::validatePackageArchiveLocally);
   }
 
-  private static Path defaultStateDir() {
-    String stateProp = System.getProperty("flux.state.dir");
-    if (stateProp != null && !stateProp.isBlank()) {
-      return Path.of(stateProp.trim());
-    }
-    return Path.of(System.getProperty("user.home"), ".fluxtray");
+  DriveWatcher(
+      Path codeDir,
+      Path logsDir,
+      Path localDsLogDir,
+      RobotFileOps robot,
+      PackageDeployer deployer,
+      RunPullPipeline pullPipeline,
+      RobotSafetyLockout lockout,
+      NotificationSink notifications,
+      Path stateDir,
+      long emptyCodeRollbackDelayMs,
+      Consumer<Boolean> transferBusyCallback,
+      PackageValidator packageValidator) {
+    this.codeDir = codeDir;
+    this.robot = Objects.requireNonNull(robot, "robot must not be null");
+    this.deployer = Objects.requireNonNull(deployer, "deployer must not be null");
+    this.configSwitcher = new ConfigSwitcher(lockout);
+    this.notifications = notifications != null ? notifications : (lvl, title, msg) -> {};
+    Path resolvedStateDir =
+        Objects.requireNonNull(
+            stateDir != null ? stateDir : pullPipeline.stateDir(), "stateDir must not be null");
+    this.emptyCodeRollbackDelayMs = Math.max(0L, emptyCodeRollbackDelayMs);
+    this.packageValidator =
+        packageValidator != null
+            ? packageValidator
+            : PackageDeployer::validatePackageArchiveLocally;
+    this.applyStep =
+        new DriveWatcherApplyStep(
+            robot,
+            pullPipeline,
+            lockout,
+            localDsLogDir,
+            logsDir,
+            this.notifications,
+            transferBusyCallback);
+    this.store =
+        new DriveWatcherStateStore(resolvedStateDir.resolve(STATE_FILE_NAME), this.notifications);
   }
 
   public Path stateFile() {
-    return stateFile;
+    return store.stateFile();
   }
 
-  /**
-   * Clears unreachable-robot probe backoff and cached robot identity (called immediately when NT4
-   * connects or reconnects so swapping between robots such as {@code FUEL} and {@code CORAL}
-   * resolves the newly connected robot).
-   */
   public synchronized void onRobotConnected() {
-    connectedRobotId = null;
-    resetUnreachableBackoff();
-    clearOperationFailureState();
+    applyStep.onRobotConnected();
+    restoreUnavailableNotifiedRobots.clear();
   }
 
-  /** Clears cached robot identity when disconnected so the next connected robot is re-identified. */
   public synchronized void onRobotDisconnected() {
-    connectedRobotId = null;
-    clearOperationFailureState();
+    applyStep.onRobotDisconnected();
+    restoreUnavailableNotifiedRobots.clear();
   }
 
-  /** Clears unreachable-robot probe backoff and cached robot identity. */
   public synchronized void resetUnreachableBackoff() {
-    connectedRobotId = null;
-    nextReachableProbeAllowedMs = 0L;
-    currentUnreachableBackoffMs = INITIAL_UNREACHABLE_BACKOFF_MS;
-  }
-
-  private void clearOperationFailureState() {
-    nextDeployRetryAllowedMs = 0L;
-    currentDeployFailureBackoffMs = INITIAL_UNREACHABLE_BACKOFF_MS;
-    failedOperationKey = null;
-    lastErrorToastKey = null;
-  }
-
-  private void notifyErrorOnce(String toastKey, String title, String message) {
-    if (!toastKey.equals(lastErrorToastKey)) {
-      lastErrorToastKey = toastKey;
-      notifications.notify("ERROR", title, message);
-    }
-  }
-
-  private boolean isBackedOffForOperation(String opKey, long nowMs) {
-    return opKey != null
-        && opKey.equals(failedOperationKey)
-        && nowMs < nextDeployRetryAllowedMs;
-  }
-
-  private void recordOperationFailure(long nowMs, String opKey, String title, Throwable ex) {
-    String detail =
-        (ex.getMessage() != null && !ex.getMessage().isBlank())
-            ? ex.getMessage().trim()
-            : ex.getClass().getSimpleName();
-    if (!opKey.equals(failedOperationKey)) {
-      failedOperationKey = opKey;
-      currentDeployFailureBackoffMs = INITIAL_UNREACHABLE_BACKOFF_MS;
-    }
-    nextDeployRetryAllowedMs = nowMs + currentDeployFailureBackoffMs;
-    currentDeployFailureBackoffMs =
-        Math.min(MAX_UNREACHABLE_BACKOFF_MS, currentDeployFailureBackoffMs * 2L);
-    notifyErrorOnce(title + "|" + detail, title, detail);
+    applyStep.resetUnreachableBackoff();
   }
 
   synchronized int packageValidationExtractCount() {
     return packageValidationExtractCount;
   }
 
-  private boolean checkRobotReachableWithBackoff(long nowMs) {
-    if (nowMs < nextReachableProbeAllowedMs) {
-      return false;
-    }
-    if (robot.isReachable()) {
-      nextReachableProbeAllowedMs = 0L;
-      currentUnreachableBackoffMs = INITIAL_UNREACHABLE_BACKOFF_MS;
-      return true;
-    }
-    connectedRobotId = null;
-    nextReachableProbeAllowedMs = nowMs + currentUnreachableBackoffMs;
-    currentUnreachableBackoffMs =
-        Math.min(MAX_UNREACHABLE_BACKOFF_MS, currentUnreachableBackoffMs * 2L);
-    return false;
+  static String sha256File(Path file) throws IOException {
+    return DriveWatcherStateStore.sha256File(file);
   }
 
-  private String resolveConnectedRobotId(long nowMs) {
-    if (connectedRobotId != null) {
-      return connectedRobotId;
-    }
-    try {
-      String resolved = normalizeRobotKey(robot.detectRobotIdentity());
-      if (resolved == null) {
-        if (robot.isBootstrapAllowed()) {
-          return BOOTSTRAP_ROBOT_KEY;
-        }
-        notifyErrorOnce(
-            "unidentified-robot",
-            "FluxTray Robot Identity Unknown",
-            UNIDENTIFIED_ROBOT_ERROR_MESSAGE);
-        return null;
-      }
-      if ("unidentified-robot".equals(lastErrorToastKey)) {
-        lastErrorToastKey = null;
-      }
-      connectedRobotId = resolved;
-      return resolved;
-    } catch (IOException ioEx) {
-      connectedRobotId = null;
-      nextReachableProbeAllowedMs = nowMs + currentUnreachableBackoffMs;
-      currentUnreachableBackoffMs =
-          Math.min(MAX_UNREACHABLE_BACKOFF_MS, currentUnreachableBackoffMs * 2L);
-      return null;
-    }
-  }
-
-  private static String normalizeRobotKey(String raw) {
-    if (RobotTransport.isUnknownRobotIdentity(raw)) {
-      return null;
-    }
-    String cleaned = raw.trim().toUpperCase(Locale.ROOT).replaceAll("[^A-Z0-9_-]", "_");
-    if (cleaned.isEmpty() || "UNKNOWN".equals(cleaned)) {
-      return null;
-    }
-    return cleaned;
-  }
-
-  private boolean isPackageAlreadyAppliedToConnectedRobot(String pkgHash) {
-    return connectedRobotId != null && pkgHash.equals(appliedPackageHashByRobot.get(connectedRobotId));
-  }
-
-  private boolean isConfigsAlreadyAppliedToConnectedRobot(String cfgHash) {
-    return connectedRobotId != null && cfgHash.equals(appliedConfigsHashByRobot.get(connectedRobotId));
-  }
-
-  private boolean hasAnyActivePackage() {
-    for (Boolean active : hadActivePackageByRobot.values()) {
-      if (Boolean.TRUE.equals(active)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  private String resolvePackageHashCached(Path latestPkg) throws IOException {
-    long size = Files.size(latestPkg);
-    long mtime = lastModifiedSafe(latestPkg);
-    if (cachedPkgFingerprint != null
-        && cachedPkgFingerprint.path().equals(latestPkg)
-        && cachedPkgFingerprint.sizeBytes() == size
-        && cachedPkgFingerprint.lastModifiedMs() == mtime) {
-      String cachedHash = cachedPkgFingerprint.sha256();
-      boolean settled =
-          isPackageAlreadyAppliedToConnectedRobot(cachedHash)
-              || cachedHash.equals(lastRejectedPackageHash)
-              || (cachedHash.equals(pendingPackageHash)
-                  && stablePackagePolls >= REQUIRED_STABLE_POLLS);
-      if (settled) {
-        return cachedHash;
-      }
-    }
-    String computed = sha256File(latestPkg);
-    cachedPkgFingerprint = new CachedFileFingerprint(latestPkg, size, mtime, computed);
-    return computed;
-  }
-
-  private String resolveConfigsHashCached(Path configsDir) throws IOException {
-    String metaSig = csvDirectoryMetadataSignature(configsDir);
-    if (metaSig.equals(cachedConfigsMetadataSignature) && cachedConfigsHash != null) {
-      boolean settled =
-          isConfigsAlreadyAppliedToConnectedRobot(cachedConfigsHash)
-              || cachedConfigsHash.equals(lastRejectedConfigsHash)
-              || (cachedConfigsHash.equals(pendingConfigsHash)
-                  && stableConfigsPolls >= REQUIRED_STABLE_POLLS);
-      if (settled) {
-        return cachedConfigsHash;
-      }
-    }
-    String computed = sha256CsvDirectory(configsDir);
-    cachedConfigsMetadataSignature = metaSig;
-    cachedConfigsHash = computed;
-    return computed;
+  static String sha256CsvDirectory(Path dir) throws IOException {
+    return DriveWatcherStateStore.sha256CsvDirectory(dir);
   }
 
   /**
-   * Executes one deterministic watch cycle (serialized onto the tray action worker in production or
-   * called directly in unit tests).
+   * Executes one deterministic watch cycle (serialized onto the tray action worker in tray mode).
    */
   public synchronized PollOutcome pollOnce(long nowMs) throws IOException {
     if (codeDir == null || !Files.isDirectory(codeDir)) {
       return new PollOutcome(ActionType.NONE, "codeDir absent", null);
     }
 
-    Path latestPkg = findNewestFluxPkg(codeDir);
-    if (latestPkg != null) {
-      emptyPackagePolls = 0;
-      emptyCodeSinceMs = -1L;
-      String pkgHash = resolvePackageHashCached(latestPkg);
-      if (isPackageAlreadyAppliedToConnectedRobot(pkgHash)) {
-        if (!Boolean.TRUE.equals(hadActivePackageByRobot.get(connectedRobotId))) {
-          hadActivePackageByRobot.put(connectedRobotId, Boolean.TRUE);
-          persistStateQuietly();
-        }
-      } else if (!pkgHash.equals(lastRejectedPackageHash)) {
-        if (pkgHash.equals(pendingPackageHash)) {
-          stablePackagePolls++;
-        } else {
-          pendingPackageHash = pkgHash;
-          stablePackagePolls = 1;
-        }
-        if (stablePackagePolls >= REQUIRED_STABLE_POLLS) {
-          String platform = robot.controllerPlatform();
-          if (!pkgHash.equals(lastValidatedPackageHash)
-              || !platform.equals(lastValidatedPackagePlatform)) {
-            try {
-              packageValidationExtractCount++;
-              PackageDeployer.validatePackageArchiveLocally(latestPkg, platform);
-              lastValidatedPackageHash = pkgHash;
-              lastValidatedPackagePlatform = platform;
-            } catch (IOException | IllegalArgumentException | IllegalStateException badPkg) {
-              lastRejectedPackageHash = pkgHash;
-              pendingPackageHash = null;
-              stablePackagePolls = 0;
-              persistStateQuietly();
-              String msg =
-                  "Rejected invalid package "
-                      + latestPkg.getFileName()
-                      + ": "
-                      + badPkg.getMessage();
-              notifications.notify("ERROR", "FluxTray Package Rejected", msg);
-              return new PollOutcome(ActionType.REJECTED_INVALID_PACKAGE, msg, null);
-            }
-          }
+    String platform = robot.controllerPlatform();
+    Path latestPkg = findNewestFluxPkg(codeDir, platform);
+    Path configsDir = codeDir.resolve("configs");
+    boolean hasConfigs = Files.isDirectory(configsDir) && hasAnyCsvFile(configsDir);
 
-          if (lockout.isEnabled() || lockout.isFmsAttached()) {
-            return new PollOutcome(
-                ActionType.DEFERRED_LOCKOUT, "Deferred package deploy while Enabled/FMS", null);
-          }
-          if (!checkRobotReachableWithBackoff(nowMs)) {
-            return new PollOutcome(ActionType.NONE, "Robot unreachable for package deploy", null);
-          }
-          String robotId = resolveConnectedRobotId(nowMs);
-          if (robotId == null) {
-            return new PollOutcome(
-                ActionType.NONE, "Robot unreachable or identity unknown for package deploy", null);
-          }
-          if (pkgHash.equals(appliedPackageHashByRobot.get(robotId))) {
-            pendingPackageHash = null;
-            stablePackagePolls = 0;
-            if (!BOOTSTRAP_ROBOT_KEY.equals(robotId)
-                && !Boolean.TRUE.equals(hadActivePackageByRobot.get(robotId))) {
-              hadActivePackageByRobot.put(robotId, Boolean.TRUE);
-              persistStateQuietly();
-            }
-          } else {
-            String opKey = "pkg:" + robotId + ":" + pkgHash;
-            if (isBackedOffForOperation(opKey, nowMs)) {
-              return new PollOutcome(
-                  ActionType.NONE, "Backing off failed package deploy for " + robotId, null);
-            }
-            transferBusyCallback.accept(true);
-            try {
-              CompletedRunBundle preLogs = pullPendingLogsBestEffort(nowMs, "package deploy");
+    if (latestPkg != null || hasConfigs) {
+      emptyCodePolls = 0;
+      emptyCodeSinceMs = -1L;
+      restoreUnavailableNotifiedRobots.clear();
+    }
+
+    if (latestPkg != null) {
+      PollOutcome pkgOutcome = processPackageDrop(latestPkg, platform, nowMs);
+      if (pkgOutcome != null) {
+        return pkgOutcome;
+      }
+    }
+
+    if (hasConfigs) {
+      PollOutcome cfgOutcome = processConfigsDrop(configsDir, platform, nowMs);
+      if (cfgOutcome != null) {
+        return cfgOutcome;
+      }
+    }
+
+    if (latestPkg == null && !hasConfigs && store.hasAnyActiveDrop()) {
+      PollOutcome emptyOutcome = processEmptyCodeRollback(nowMs);
+      if (emptyOutcome != null) {
+        return emptyOutcome;
+      }
+    }
+
+    return new PollOutcome(ActionType.NONE, "Idle", null);
+  }
+
+  private PollOutcome processPackageDrop(Path latestPkg, String platform, long nowMs)
+      throws IOException {
+    String pkgHash = resolvePackageHashCached(latestPkg, platform);
+    String connectedId = applyStep.connectedRobotId();
+    if (connectedId == null
+        && (store.appliedPackageHashByRobot.containsValue(pkgHash)
+            || store.rejectedPackageHashByRobot.containsValue(pkgHash))) {
+      connectedId = applyStep.tryResolveConnectedRobotIdQuietly(nowMs);
+    }
+    if (store.isPackageAlreadyApplied(pkgHash, connectedId)) {
+      if (!Boolean.TRUE.equals(store.hadActivePackageByRobot.get(connectedId))) {
+        store.hadActivePackageByRobot.put(connectedId, Boolean.TRUE);
+        store.persist();
+      }
+      return null;
+    }
+    if (store.isPackageRejectedForScope(pkgHash, platform, connectedId)) {
+      return null;
+    }
+
+    if (pkgHash.equals(pendingPackageHash)) {
+      stablePackagePolls++;
+    } else {
+      pendingPackageHash = pkgHash;
+      stablePackagePolls = 1;
+    }
+    if (stablePackagePolls < REQUIRED_STABLE_POLLS) {
+      return new PollOutcome(
+          ActionType.NONE, "Stabilizing package " + latestPkg.getFileName(), null);
+    }
+
+    String validateOpKey = "validate-pkg:" + platform + ":" + pkgHash;
+    if (!pkgHash.equals(lastValidatedPackageHash)
+        || !platform.equals(lastValidatedPackagePlatform)) {
+      if (applyStep.isBackedOffForOperation(validateOpKey, nowMs)) {
+        return new PollOutcome(
+            ActionType.NONE,
+            "Backing off transient validation I/O error for " + latestPkg.getFileName(),
+            null);
+      }
+      try {
+        packageValidationExtractCount++;
+        packageValidator.validate(latestPkg, platform);
+        lastValidatedPackageHash = pkgHash;
+        lastValidatedPackagePlatform = platform;
+        applyStep.clearOperationFailureState();
+      } catch (PackageDeployer.PlatformMismatchException mismatch) {
+        store.rejectedPackageHashByPlatform.put(platform, pkgHash);
+        pendingPackageHash = null;
+        stablePackagePolls = 0;
+        store.persist();
+        String msg =
+            "Rejected invalid package " + latestPkg.getFileName() + ": " + mismatch.getMessage();
+        notifications.notify("ERROR", "FluxTray Package Rejected", msg);
+        return new PollOutcome(ActionType.REJECTED_INVALID_PACKAGE, msg, null);
+      } catch (PackageDeployer.PackageValidationException | IllegalArgumentException badPkg) {
+        String rejectRobotId =
+            connectedId != null ? connectedId : applyStep.tryResolveConnectedRobotIdQuietly(nowMs);
+        store.latchRejectedPackage(pkgHash, platform, rejectRobotId);
+        pendingPackageHash = null;
+        stablePackagePolls = 0;
+        store.persist();
+        String msg =
+            "Rejected invalid package " + latestPkg.getFileName() + ": " + badPkg.getMessage();
+        notifications.notify("ERROR", "FluxTray Package Rejected", msg);
+        return new PollOutcome(ActionType.REJECTED_INVALID_PACKAGE, msg, null);
+      } catch (IllegalStateException badPkg) {
+        String rejectRobotId =
+            connectedId != null ? connectedId : applyStep.tryResolveConnectedRobotIdQuietly(nowMs);
+        store.latchRejectedPackage(pkgHash, platform, rejectRobotId);
+        pendingPackageHash = null;
+        stablePackagePolls = 0;
+        store.persist();
+        String msg =
+            "Rejected invalid package " + latestPkg.getFileName() + ": " + badPkg.getMessage();
+        notifications.notify("ERROR", "FluxTray Package Rejected", msg);
+        return new PollOutcome(ActionType.REJECTED_INVALID_PACKAGE, msg, null);
+      } catch (IOException transientIo) {
+        applyStep.recordOperationFailure(
+            nowMs, validateOpKey, "FluxTray Package Read Error", transientIo);
+        return new PollOutcome(
+            ActionType.NONE,
+            "Transient I/O error validating "
+                + latestPkg.getFileName()
+                + " (will retry): "
+                + transientIo.getMessage(),
+            null);
+      }
+    }
+
+    PollOutcome result =
+        applyStep.runGuarded(
+            nowMs,
+            "package deploy",
+            "FluxTray Deploy Failed",
+            robotId -> "pkg:" + robotId + ":" + pkgHash,
+            robotId -> {
+              if (pkgHash.equals(store.appliedPackageHashByRobot.get(robotId))) {
+                pendingPackageHash = null;
+                stablePackagePolls = 0;
+                if (!BOOTSTRAP_ROBOT_KEY.equals(robotId)
+                    && !Boolean.TRUE.equals(store.hadActivePackageByRobot.get(robotId))) {
+                  store.hadActivePackageByRobot.put(robotId, Boolean.TRUE);
+                  store.persist();
+                }
+                return new PollOutcome(ActionType.NONE, "Already applied to " + robotId, null);
+              }
+              if (pkgHash.equals(store.rejectedPackageHashByRobot.get(robotId))) {
+                return new PollOutcome(ActionType.NONE, "Already rejected for " + robotId, null);
+              }
+              return null;
+            },
+            (robotId, preLogs) -> {
               PackageDeployer.DeployStamp stamp = deployer.deployPackage(latestPkg, robot, true);
-              appliedPackageHashByRobot.put(robotId, pkgHash);
+              store.appliedPackageHashByRobot.put(robotId, pkgHash);
+              store.rejectedPackageHashByRobot.remove(robotId);
+              store.rejectedPackageHashByPlatform.remove(platform);
               if (!BOOTSTRAP_ROBOT_KEY.equals(robotId)) {
-                hadActivePackageByRobot.put(robotId, Boolean.TRUE);
-                lastAppliedPackageHash = pkgHash;
-                lastRejectedPackageHash = null;
-                persistStateQuietly();
-              } else {
-                lastRejectedPackageHash = null;
+                store.hadActivePackageByRobot.put(robotId, Boolean.TRUE);
+                store.persist();
               }
               pendingPackageHash = null;
               stablePackagePolls = 0;
-              clearOperationFailureState();
               String msg =
                   "Deployed "
                       + stamp.packageName()
@@ -478,195 +367,130 @@ public final class DriveWatcher {
                       + ") and restarted robot.";
               notifications.notify("INFO", "FluxTray Deploy Complete", msg);
               return new PollOutcome(ActionType.DEPLOYED_PACKAGE, msg, preLogs);
-            } catch (IllegalStateException stateEx) {
-              if (isSafetyLockoutError(stateEx)) {
-                recordOperationFailure(nowMs, opKey, "FluxTray Safety Lockout", stateEx);
-                throw stateEx;
-              }
-              recordOperationFailure(nowMs, opKey, "FluxTray Deploy Failed", stateEx);
-              return new PollOutcome(
-                  ActionType.NONE, "Deploy failed (backing off): " + stateEx.getMessage(), null);
-            } catch (IOException | RuntimeException deployEx) {
-              recordOperationFailure(nowMs, opKey, "FluxTray Deploy Failed", deployEx);
-              return new PollOutcome(
-                  ActionType.NONE, "Deploy failed (backing off): " + deployEx.getMessage(), null);
-            } finally {
-              transferBusyCallback.accept(false);
-            }
-          }
-        } else {
-          return new PollOutcome(
-              ActionType.NONE, "Stabilizing package " + latestPkg.getFileName(), null);
-        }
+            });
+    return result.action() == ActionType.NONE && result.summary().startsWith("Already ")
+        ? null
+        : result;
+  }
+
+  private PollOutcome processConfigsDrop(Path configsDir, String platform, long nowMs)
+      throws IOException {
+    String cfgHash = resolveConfigsHashCached(configsDir, platform);
+    String connectedId = applyStep.connectedRobotId();
+    if (connectedId == null
+        && (store.appliedConfigsHashByRobot.containsValue(cfgHash)
+            || store.rejectedConfigsHashByRobot.containsValue(cfgHash))) {
+      connectedId = applyStep.tryResolveConnectedRobotIdQuietly(nowMs);
+    }
+    if (store.isConfigsAlreadyApplied(cfgHash, connectedId)) {
+      if (!Boolean.TRUE.equals(store.hadActiveConfigsByRobot.get(connectedId))) {
+        store.hadActiveConfigsByRobot.put(connectedId, Boolean.TRUE);
+        store.persist();
       }
-    } else if (hasAnyActivePackage()) {
-      pendingPackageHash = null;
-      stablePackagePolls = 0;
-      boolean connectedRobotNeverHadPackage =
-          connectedRobotId != null
-              && !Boolean.TRUE.equals(hadActivePackageByRobot.get(connectedRobotId));
-      if (!connectedRobotNeverHadPackage) {
-        if (emptyCodeSinceMs < 0L) {
-          emptyCodeSinceMs = nowMs;
-        }
-        emptyPackagePolls++;
-        long elapsedEmptyMs = nowMs - emptyCodeSinceMs;
-        if (emptyPackagePolls >= REQUIRED_STABLE_POLLS
-            && elapsedEmptyMs >= emptyCodeRollbackDelayMs) {
-          if (lockout.isEnabled() || lockout.isFmsAttached()) {
-            return new PollOutcome(
-                ActionType.DEFERRED_LOCKOUT, "Deferred Restore STABLE while Enabled/FMS", null);
-          }
-          if (!checkRobotReachableWithBackoff(nowMs)) {
-            return new PollOutcome(ActionType.NONE, "Robot unreachable for Restore STABLE", null);
-          }
-          String robotId = resolveConnectedRobotId(nowMs);
-          if (robotId == null) {
-            return new PollOutcome(ActionType.NONE, "Robot unreachable for Restore STABLE", null);
-          }
-          if (Boolean.TRUE.equals(hadActivePackageByRobot.get(robotId))) {
-            String opKey = "restore:" + robotId;
-            if (isBackedOffForOperation(opKey, nowMs)) {
-              return new PollOutcome(
-                  ActionType.NONE, "Backing off failed Restore STABLE for " + robotId, null);
-            }
-            transferBusyCallback.accept(true);
-            try {
-              CompletedRunBundle preLogs = pullPendingLogsBestEffort(nowMs, "Restore STABLE");
-              if (robot.remoteFileExists("jars/prev_stable.jar")) {
-                deployer.restoreStable(robot);
-                hadActivePackageByRobot.remove(robotId);
-                appliedPackageHashByRobot.remove(robotId);
-                lastAppliedPackageHash =
-                    appliedPackageHashByRobot.isEmpty() ? null : lastAppliedPackageHash;
-                emptyPackagePolls = 0;
-                emptyCodeSinceMs = -1L;
-                clearOperationFailureState();
-                persistStateQuietly();
-                String msg =
-                    "code/ emptied — restored prev_stable.jar on "
-                        + robotId
-                        + " and restarted robot.";
-                notifications.notify("INFO", "FluxTray Restored STABLE", msg);
-                return new PollOutcome(ActionType.RESTORED_STABLE, msg, preLogs);
-              }
-              hadActivePackageByRobot.remove(robotId);
-              appliedPackageHashByRobot.remove(robotId);
-              lastAppliedPackageHash =
-                  appliedPackageHashByRobot.isEmpty() ? null : lastAppliedPackageHash;
-              emptyPackagePolls = 0;
-              emptyCodeSinceMs = -1L;
-              clearOperationFailureState();
-              persistStateQuietly();
-            } catch (IllegalStateException stateEx) {
-              if (isSafetyLockoutError(stateEx)) {
-                recordOperationFailure(nowMs, opKey, "FluxTray Safety Lockout", stateEx);
-                throw stateEx;
-              }
-              recordOperationFailure(nowMs, opKey, "FluxTray Restore STABLE Failed", stateEx);
-              return new PollOutcome(
-                  ActionType.NONE,
-                  "Restore STABLE failed (backing off): " + stateEx.getMessage(),
-                  null);
-            } catch (IOException | RuntimeException restoreEx) {
-              recordOperationFailure(nowMs, opKey, "FluxTray Restore STABLE Failed", restoreEx);
-              return new PollOutcome(
-                  ActionType.NONE,
-                  "Restore STABLE failed (backing off): " + restoreEx.getMessage(),
-                  null);
-            } finally {
-              transferBusyCallback.accept(false);
-            }
-          }
-        }
+      return null;
+    }
+    String rejectionScope = DriveWatcherStateStore.configRejectionScope(connectedId, platform);
+    if (cfgHash.equals(store.rejectedConfigsHashByRobot.get(rejectionScope))) {
+      return null;
+    }
+
+    if (cfgHash.equals(pendingConfigsHash)) {
+      stableConfigsPolls++;
+    } else {
+      pendingConfigsHash = cfgHash;
+      stableConfigsPolls = 1;
+    }
+    if (stableConfigsPolls < REQUIRED_STABLE_POLLS) {
+      return null;
+    }
+
+    if (connectedId == null) {
+      connectedId = applyStep.tryResolveConnectedRobotIdQuietly(nowMs);
+      rejectionScope = DriveWatcherStateStore.configRejectionScope(connectedId, platform);
+      if (cfgHash.equals(store.rejectedConfigsHashByRobot.get(rejectionScope))) {
+        pendingConfigsHash = null;
+        stableConfigsPolls = 0;
+        return null;
       }
     }
 
-    Path configsDir = codeDir.resolve("configs");
-    if (Files.isDirectory(configsDir) && hasAnyCsvFile(configsDir)) {
-      String cfgHash = resolveConfigsHashCached(configsDir);
-      if (!isConfigsAlreadyAppliedToConnectedRobot(cfgHash)
-          && !cfgHash.equals(lastRejectedConfigsHash)) {
-        if (cfgHash.equals(pendingConfigsHash)) {
-          stableConfigsPolls++;
-        } else {
-          pendingConfigsHash = cfgHash;
-          stableConfigsPolls = 1;
+    if (!cfgHash.equals(lastValidatedConfigsHash)
+        || !rejectionScope.equals(lastValidatedConfigsScope)) {
+      if (!Files.isRegularFile(configsDir.resolve("parameters.csv"))) {
+        store.rejectedConfigsHashByRobot.put(rejectionScope, cfgHash);
+        pendingConfigsHash = null;
+        stableConfigsPolls = 0;
+        store.persist();
+        notifications.notify(
+            "ERROR", "FluxFig Config Folder Incomplete", PARTIAL_CONFIGS_ERROR_MESSAGE);
+        return new PollOutcome(
+            ActionType.REJECTED_INVALID_CONFIG, PARTIAL_CONFIGS_ERROR_MESSAGE, null);
+      }
+      List<String> violations;
+      try {
+        FluxFig localCheck = new FluxFig(configsDir);
+        if (connectedId != null) {
+          localCheck.setActiveProfile(connectedId);
         }
-        if (stableConfigsPolls >= REQUIRED_STABLE_POLLS) {
-          if (!cfgHash.equals(lastValidatedConfigsHash)) {
-            if (!Files.isRegularFile(configsDir.resolve("parameters.csv"))) {
-              lastRejectedConfigsHash = cfgHash;
-              pendingConfigsHash = null;
-              stableConfigsPolls = 0;
-              persistStateQuietly();
-              notifications.notify(
-                  "ERROR", "FluxFig Config Folder Incomplete", PARTIAL_CONFIGS_ERROR_MESSAGE);
-              return new PollOutcome(
-                  ActionType.REJECTED_INVALID_CONFIG, PARTIAL_CONFIGS_ERROR_MESSAGE, null);
-            }
-            List<String> violations;
-            try {
-              FluxFig localCheck = new FluxFig(configsDir);
-              violations = localCheck.validateStrict();
-            } catch (RuntimeException parseEx) {
-              lastRejectedConfigsHash = cfgHash;
-              pendingConfigsHash = null;
-              stableConfigsPolls = 0;
-              persistStateQuietly();
-              String msg = "Blocked malformed code/configs/*.csv push: " + parseEx.getMessage();
-              notifications.notify("ERROR", "FluxFig Validation Blocked", msg);
-              return new PollOutcome(ActionType.REJECTED_INVALID_CONFIG, msg, null);
-            }
-            if (!violations.isEmpty()) {
-              lastRejectedConfigsHash = cfgHash;
-              pendingConfigsHash = null;
-              stableConfigsPolls = 0;
-              persistStateQuietly();
-              String msg = "Blocked unsafe code/configs/*.csv push: " + violations.get(0);
-              notifications.notify("ERROR", "FluxFig Validation Blocked", msg);
-              return new PollOutcome(ActionType.REJECTED_INVALID_CONFIG, msg, null);
-            }
-            lastValidatedConfigsHash = cfgHash;
-          }
-          if (lockout.isEnabled() || lockout.isFmsAttached()) {
-            return new PollOutcome(
-                ActionType.DEFERRED_LOCKOUT, "Deferred config push while Enabled/FMS", null);
-          }
-          if (!checkRobotReachableWithBackoff(nowMs)) {
-            return new PollOutcome(ActionType.NONE, "Robot unreachable for config push", null);
-          }
-          String robotId = resolveConnectedRobotId(nowMs);
-          if (robotId == null) {
-            return new PollOutcome(
-                ActionType.NONE, "Robot unreachable or identity unknown for config push", null);
-          }
-          if (cfgHash.equals(appliedConfigsHashByRobot.get(robotId))) {
-            pendingConfigsHash = null;
-            stableConfigsPolls = 0;
-          } else {
-            String opKey = "cfg:" + robotId + ":" + cfgHash;
-            if (isBackedOffForOperation(opKey, nowMs)) {
-              return new PollOutcome(
-                  ActionType.NONE, "Backing off failed config push for " + robotId, null);
-            }
-            transferBusyCallback.accept(true);
-            try {
-              CompletedRunBundle preLogs = pullPendingLogsBestEffort(nowMs, "config push");
+        violations = localCheck.validateStrict();
+      } catch (RuntimeException parseEx) {
+        store.rejectedConfigsHashByRobot.put(rejectionScope, cfgHash);
+        pendingConfigsHash = null;
+        stableConfigsPolls = 0;
+        store.persist();
+        String msg = "Blocked malformed code/configs/*.csv push: " + parseEx.getMessage();
+        notifications.notify("ERROR", "FluxFig Validation Blocked", msg);
+        return new PollOutcome(ActionType.REJECTED_INVALID_CONFIG, msg, null);
+      }
+      if (!violations.isEmpty()) {
+        store.rejectedConfigsHashByRobot.put(rejectionScope, cfgHash);
+        pendingConfigsHash = null;
+        stableConfigsPolls = 0;
+        store.persist();
+        String msg = "Blocked unsafe code/configs/*.csv push: " + violations.get(0);
+        notifications.notify("ERROR", "FluxFig Validation Blocked", msg);
+        return new PollOutcome(ActionType.REJECTED_INVALID_CONFIG, msg, null);
+      }
+      lastValidatedConfigsHash = cfgHash;
+      lastValidatedConfigsScope = rejectionScope;
+    }
+
+    PollOutcome result =
+        applyStep.runGuarded(
+            nowMs,
+            "config push",
+            "FluxTray Config Push Failed",
+            robotId -> "cfg:" + robotId + ":" + cfgHash,
+            robotId -> {
+              if (cfgHash.equals(store.appliedConfigsHashByRobot.get(robotId))) {
+                pendingConfigsHash = null;
+                stableConfigsPolls = 0;
+                if (!BOOTSTRAP_ROBOT_KEY.equals(robotId)
+                    && !Boolean.TRUE.equals(store.hadActiveConfigsByRobot.get(robotId))) {
+                  store.hadActiveConfigsByRobot.put(robotId, Boolean.TRUE);
+                  store.persist();
+                }
+                return new PollOutcome(ActionType.NONE, "Already applied to " + robotId, null);
+              }
+              if (cfgHash.equals(store.rejectedConfigsHashByRobot.get(robotId))) {
+                return new PollOutcome(ActionType.NONE, "Already rejected for " + robotId, null);
+              }
+              return null;
+            },
+            (robotId, preLogs) -> {
               String deployedSha =
                   configSwitcher.pushFluxFigConfigs(
                       configsDir, null, FluxFig.Mode.PRODUCTION, robot);
-              appliedConfigsHashByRobot.put(robotId, cfgHash);
+              store.appliedConfigsHashByRobot.put(robotId, cfgHash);
+              store.rejectedConfigsHashByRobot.remove(robotId);
+              store.rejectedConfigsHashByRobot.remove(
+                  DriveWatcherStateStore.platformScopeKey(platform));
               if (!BOOTSTRAP_ROBOT_KEY.equals(robotId)) {
-                lastAppliedConfigsHash = cfgHash;
-                lastRejectedConfigsHash = null;
-                persistStateQuietly();
-              } else {
-                lastRejectedConfigsHash = null;
+                store.hadActiveConfigsByRobot.put(robotId, Boolean.TRUE);
+                store.persist();
               }
               pendingConfigsHash = null;
               stableConfigsPolls = 0;
-              clearOperationFailureState();
               String msg =
                   "Pushed code/configs/*.csv to "
                       + robotId
@@ -675,177 +499,166 @@ public final class DriveWatcher {
                       + ") and restarted robot.";
               notifications.notify("INFO", "FluxTray Configs Pushed", msg);
               return new PollOutcome(ActionType.PUSHED_CONFIGS, msg, preLogs);
-            } catch (IllegalStateException stateEx) {
-              if (isSafetyLockoutError(stateEx)) {
-                recordOperationFailure(nowMs, opKey, "FluxTray Safety Lockout", stateEx);
-                throw stateEx;
-              }
-              recordOperationFailure(nowMs, opKey, "FluxTray Config Push Failed", stateEx);
-              return new PollOutcome(
-                  ActionType.NONE,
-                  "Config push failed (backing off): " + stateEx.getMessage(),
-                  null);
-            } catch (IOException | RuntimeException pushEx) {
-              recordOperationFailure(nowMs, opKey, "FluxTray Config Push Failed", pushEx);
-              return new PollOutcome(
-                  ActionType.NONE,
-                  "Config push failed (backing off): " + pushEx.getMessage(),
-                  null);
-            } finally {
-              transferBusyCallback.accept(false);
-            }
-          }
-        }
-      }
-    }
-
-    return new PollOutcome(ActionType.NONE, "Idle", null);
+            });
+    return result.action() == ActionType.NONE && result.summary().startsWith("Already ")
+        ? null
+        : result;
   }
 
-  private CompletedRunBundle pullPendingLogsBestEffort(long nowMs, String actionLabel) {
-    try {
-      return pullPendingLogsBeforeMutating(nowMs);
-    } catch (IllegalStateException lockoutEx) {
-      if (isSafetyLockoutError(lockoutEx)) {
-        throw lockoutEx;
-      }
-      notifications.notify(
-          "WARN",
-          "FluxTray Pre-Deploy Log Pull Skipped",
-          "Continuing " + actionLabel + " after pre-pull error: " + lockoutEx.getMessage());
-      return null;
-    } catch (IOException | RuntimeException ex) {
-      notifications.notify(
-          "WARN",
-          "FluxTray Pre-Deploy Log Pull Skipped",
-          "Continuing " + actionLabel + " after pre-pull error: " + ex.getMessage());
+  private PollOutcome processEmptyCodeRollback(long nowMs) {
+    pendingPackageHash = null;
+    stablePackagePolls = 0;
+    pendingConfigsHash = null;
+    stableConfigsPolls = 0;
+
+    String connectedId = applyStep.connectedRobotId();
+    boolean connectedRobotNeverHadDrop =
+        connectedId != null
+            && !Boolean.TRUE.equals(store.hadActivePackageByRobot.get(connectedId))
+            && !Boolean.TRUE.equals(store.hadActiveConfigsByRobot.get(connectedId));
+    if (connectedRobotNeverHadDrop) {
       return null;
     }
-  }
 
-  private boolean isSafetyLockoutError(IllegalStateException ex) {
-    if (lockout.isEnabled() || lockout.isFmsAttached()) {
-      return true;
+    if (emptyCodeSinceMs < 0L) {
+      emptyCodeSinceMs = nowMs;
     }
-    String msg = ex.getMessage();
-    return msg != null && msg.toUpperCase(Locale.ROOT).contains("LOCKOUT");
-  }
+    emptyCodePolls++;
+    long elapsedEmptyMs = nowMs - emptyCodeSinceMs;
+    if (emptyCodePolls < REQUIRED_STABLE_POLLS || elapsedEmptyMs < emptyCodeRollbackDelayMs) {
+      return null;
+    }
 
-  private CompletedRunBundle pullPendingLogsBeforeMutating(long nowMs) throws IOException {
-    return runManager.pullDriveSafeRunZip(
-        "predeploy_" + nowMs,
-        null,
-        robot,
-        localDsLogDir,
-        logsDir,
+    return applyStep.runGuarded(
         nowMs,
-        false,
-        true,
-        true);
+        "Restore STABLE",
+        "FluxTray Restore STABLE Failed",
+        robotId -> "restore:" + robotId,
+        robotId -> {
+          boolean hadPkg = Boolean.TRUE.equals(store.hadActivePackageByRobot.get(robotId));
+          boolean hadCfg = Boolean.TRUE.equals(store.hadActiveConfigsByRobot.get(robotId));
+          if (!hadPkg && !hadCfg) {
+            return new PollOutcome(ActionType.NONE, "No active drop for " + robotId, null);
+          }
+          if (restoreUnavailableNotifiedRobots.contains(robotId)) {
+            return new PollOutcome(
+                ActionType.RESTORE_UNAVAILABLE,
+                "Restore STABLE unavailable on " + robotId + " (already notified)",
+                null);
+          }
+          return null;
+        },
+        (robotId, preLogs) -> {
+          boolean hadPkg = Boolean.TRUE.equals(store.hadActivePackageByRobot.get(robotId));
+          if (hadPkg) {
+            if (robot.remoteFileExists("jars/prev_stable.jar")) {
+              deployer.restoreStable(robot);
+              store.hadActivePackageByRobot.remove(robotId);
+              store.hadActiveConfigsByRobot.remove(robotId);
+              store.appliedPackageHashByRobot.remove(robotId);
+              store.appliedConfigsHashByRobot.remove(robotId);
+              emptyCodePolls = 0;
+              emptyCodeSinceMs = -1L;
+              store.persist();
+              String msg =
+                  "code/ emptied — restored prev_stable.jar on "
+                      + robotId
+                      + " and restarted robot.";
+              notifications.notify("INFO", "FluxTray Restored STABLE", msg);
+              return new PollOutcome(ActionType.RESTORED_STABLE, msg, preLogs);
+            }
+            return handleRestoreUnavailable(robotId, "jars/prev_stable.jar", preLogs);
+          }
+
+          boolean hasStableConfigBase =
+              robot.remoteFileExists("jars/prev_stable_deploy/configs/parameters.csv")
+                  || robot.remoteFileExists(ConfigSwitcher.PRE_PRESET_BASE_DIR + "/parameters.csv");
+          if (hasStableConfigBase) {
+            configSwitcher.switchToStableConfig(robot);
+            store.hadActiveConfigsByRobot.remove(robotId);
+            store.appliedConfigsHashByRobot.remove(robotId);
+            emptyCodePolls = 0;
+            emptyCodeSinceMs = -1L;
+            store.persist();
+            String msg =
+                "code/configs/ emptied — restored STABLE configs on "
+                    + robotId
+                    + " and restarted robot.";
+            notifications.notify("INFO", "FluxTray Restored STABLE", msg);
+            return new PollOutcome(ActionType.RESTORED_STABLE, msg, preLogs);
+          }
+          return handleRestoreUnavailable(robotId, "locked STABLE config base", preLogs);
+        });
   }
 
-  private void loadPersistedState() {
-    if (stateFile == null || !Files.isRegularFile(stateFile)) {
-      return;
+  private PollOutcome handleRestoreUnavailable(
+      String robotId, String missingArtifact, CompletedRunBundle preLogs) throws IOException {
+    String runningLabel = resolveRunningPackageLabel();
+    String msg =
+        "code/ is empty for "
+            + robotId
+            + " (still running '"
+            + runningLabel
+            + "'), but "
+            + missingArtifact
+            + " is absent on robot — keeping active state unchanged.";
+    if (restoreUnavailableNotifiedRobots.add(robotId)) {
+      notifications.notify("ERROR", "FluxTray Restore STABLE Unavailable", msg);
     }
-    try {
-      Map<String, String> m =
-          PackageDeployer.parseFlatJson(Files.readString(stateFile, StandardCharsets.UTF_8));
-      lastAppliedPackageHash = blankToNull(m.get("lastAppliedPackageHash"));
-      lastAppliedConfigsHash = blankToNull(m.get("lastAppliedConfigsHash"));
-      lastRejectedPackageHash = blankToNull(m.get("lastRejectedPackageHash"));
-      lastRejectedConfigsHash = blankToNull(m.get("lastRejectedConfigsHash"));
-
-      for (Map.Entry<String, String> entry : m.entrySet()) {
-        String key = entry.getKey();
-        if (key.startsWith(ROBOT_PKG_KEY_PREFIX)) {
-          String robotKey = normalizeRobotKey(key.substring(ROBOT_PKG_KEY_PREFIX.length()));
-          String val = blankToNull(entry.getValue());
-          if (robotKey != null && !BOOTSTRAP_ROBOT_KEY.equals(robotKey) && val != null) {
-            appliedPackageHashByRobot.put(robotKey, val);
-          }
-        } else if (key.startsWith(ROBOT_CFG_KEY_PREFIX)) {
-          String robotKey = normalizeRobotKey(key.substring(ROBOT_CFG_KEY_PREFIX.length()));
-          String val = blankToNull(entry.getValue());
-          if (robotKey != null && !BOOTSTRAP_ROBOT_KEY.equals(robotKey) && val != null) {
-            appliedConfigsHashByRobot.put(robotKey, val);
-          }
-        } else if (key.startsWith(ROBOT_ACTIVE_KEY_PREFIX)) {
-          String robotKey = normalizeRobotKey(key.substring(ROBOT_ACTIVE_KEY_PREFIX.length()));
-          if (robotKey != null
-              && !BOOTSTRAP_ROBOT_KEY.equals(robotKey)
-              && "true".equalsIgnoreCase(entry.getValue())) {
-            hadActivePackageByRobot.put(robotKey, Boolean.TRUE);
-          }
-        }
-      }
-      for (String robotKey : appliedPackageHashByRobot.keySet()) {
-        hadActivePackageByRobot.putIfAbsent(robotKey, Boolean.TRUE);
-      }
-    } catch (IOException ignored) {
-    }
+    return new PollOutcome(ActionType.RESTORE_UNAVAILABLE, msg, preLogs);
   }
 
-  private void persistStateQuietly() {
-    if (stateFile == null) {
-      return;
+  private String resolveRunningPackageLabel() throws IOException {
+    PackageDeployer.DeployStamp stamp =
+        PackageDeployer.DeployStamp.fromJson(
+            robot.readRemoteText("deploy/" + FluxContracts.DEPLOY_STAMP_FILENAME));
+    if (stamp != null && !stamp.packageName().isBlank()) {
+      return stamp.packageName();
     }
-    try {
-      if (stateFile.getParent() != null) {
-        Files.createDirectories(stateFile.getParent());
+    return robot.resolveActiveJarRemotePath();
+  }
+
+  private String resolvePackageHashCached(Path latestPkg, String platform) throws IOException {
+    long size = Files.size(latestPkg);
+    long mtime = DriveWatcherStateStore.lastModifiedSafe(latestPkg);
+    String connectedId = applyStep.connectedRobotId();
+    if (cachedPkgFingerprint != null
+        && cachedPkgFingerprint.path().equals(latestPkg)
+        && cachedPkgFingerprint.sizeBytes() == size
+        && cachedPkgFingerprint.lastModifiedMs() == mtime) {
+      String cachedHash = cachedPkgFingerprint.sha256();
+      boolean settled =
+          store.isPackageAlreadyApplied(cachedHash, connectedId)
+              || store.isPackageRejectedForScope(cachedHash, platform, connectedId)
+              || (cachedHash.equals(pendingPackageHash)
+                  && stablePackagePolls >= REQUIRED_STABLE_POLLS);
+      if (settled) {
+        return cachedHash;
       }
-      StringBuilder sb = new StringBuilder(512);
-      sb.append("{\n");
-      sb.append("  \"lastAppliedPackageHash\": \"").append(esc(lastAppliedPackageHash)).append("\",\n");
-      sb.append("  \"lastAppliedConfigsHash\": \"").append(esc(lastAppliedConfigsHash)).append("\",\n");
-      sb.append("  \"lastRejectedPackageHash\": \"").append(esc(lastRejectedPackageHash)).append("\",\n");
-      sb.append("  \"lastRejectedConfigsHash\": \"").append(esc(lastRejectedConfigsHash)).append("\",\n");
-      sb.append("  \"hadActivePackage\": ").append(hasAnyActivePackage());
-      TreeSet<String> allRobots = new TreeSet<>();
-      allRobots.addAll(appliedPackageHashByRobot.keySet());
-      allRobots.addAll(appliedConfigsHashByRobot.keySet());
-      allRobots.addAll(hadActivePackageByRobot.keySet());
-      for (String robotKey : allRobots) {
-        if (BOOTSTRAP_ROBOT_KEY.equals(robotKey) || RobotTransport.isUnknownRobotIdentity(robotKey)) {
-          continue;
-        }
-        String pkg = appliedPackageHashByRobot.get(robotKey);
-        if (pkg != null) {
-          sb.append(",\n  \"")
-              .append(ROBOT_PKG_KEY_PREFIX)
-              .append(esc(robotKey))
-              .append("\": \"")
-              .append(esc(pkg))
-              .append("\"");
-        }
-        String cfg = appliedConfigsHashByRobot.get(robotKey);
-        if (cfg != null) {
-          sb.append(",\n  \"")
-              .append(ROBOT_CFG_KEY_PREFIX)
-              .append(esc(robotKey))
-              .append("\": \"")
-              .append(esc(cfg))
-              .append("\"");
-        }
-        if (Boolean.TRUE.equals(hadActivePackageByRobot.get(robotKey))) {
-          sb.append(",\n  \"")
-              .append(ROBOT_ACTIVE_KEY_PREFIX)
-              .append(esc(robotKey))
-              .append("\": true");
-        }
-      }
-      sb.append("\n}\n");
-      String json = sb.toString();
-      Path tmp = stateFile.resolveSibling(stateFile.getFileName().toString() + ".tmp");
-      Files.writeString(tmp, json, StandardCharsets.UTF_8);
-      try {
-        Files.move(
-            tmp, stateFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-      } catch (AtomicMoveNotSupportedException e) {
-        Files.move(tmp, stateFile, StandardCopyOption.REPLACE_EXISTING);
-      }
-    } catch (IOException ignored) {
     }
+    String computed = DriveWatcherStateStore.sha256File(latestPkg);
+    cachedPkgFingerprint = new CachedFileFingerprint(latestPkg, size, mtime, computed);
+    return computed;
+  }
+
+  private String resolveConfigsHashCached(Path configsDir, String platform) throws IOException {
+    String metaSig = DriveWatcherStateStore.csvDirectoryMetadataSignature(configsDir);
+    String connectedId = applyStep.connectedRobotId();
+    String rejectionScope = DriveWatcherStateStore.configRejectionScope(connectedId, platform);
+    if (metaSig.equals(cachedConfigsMetadataSignature) && cachedConfigsHash != null) {
+      boolean settled =
+          store.isConfigsAlreadyApplied(cachedConfigsHash, connectedId)
+              || cachedConfigsHash.equals(store.rejectedConfigsHashByRobot.get(rejectionScope))
+              || (cachedConfigsHash.equals(pendingConfigsHash)
+                  && stableConfigsPolls >= REQUIRED_STABLE_POLLS);
+      if (settled) {
+        return cachedConfigsHash;
+      }
+    }
+    String computed = DriveWatcherStateStore.sha256CsvDirectory(configsDir);
+    cachedConfigsMetadataSignature = metaSig;
+    cachedConfigsHash = computed;
+    return computed;
   }
 
   private static boolean hasAnyCsvFile(Path dir) throws IOException {
@@ -855,101 +668,36 @@ public final class DriveWatcher {
     }
   }
 
-  private static Path findNewestFluxPkg(Path dir) throws IOException {
+  private static Path findNewestFluxPkg(Path dir, String targetPlatform) throws IOException {
+    List<Path> candidates;
     try (Stream<Path> s = Files.list(dir)) {
-      return s.filter(Files::isRegularFile)
-          .filter(
-              p -> {
+      candidates =
+          s.filter(Files::isRegularFile)
+              .filter(p -> {
                 String n = p.getFileName().toString().toLowerCase(Locale.ROOT);
                 return !n.startsWith(".")
                     && !n.endsWith(".part")
                     && !n.endsWith(".tmp")
                     && n.endsWith("fluxpkg.zip");
               })
-          .max(Comparator.comparingLong(DriveWatcher::lastModifiedSafe))
-          .orElse(null);
+              .sorted(
+                  Comparator.comparingLong(DriveWatcherStateStore::lastModifiedSafe)
+                      .reversed()
+                      .thenComparing(
+                          Comparator.comparing((Path p) -> p.getFileName().toString()).reversed()))
+              .toList();
     }
-  }
-
-  private static long lastModifiedSafe(Path p) {
-    try {
-      return Files.getLastModifiedTime(p).toMillis();
-    } catch (IOException e) {
-      return 0L;
+    if (candidates.isEmpty()) {
+      return null;
     }
-  }
-
-  static String sha256File(Path file) throws IOException {
-    try {
-      MessageDigest md = MessageDigest.getInstance("SHA-256");
-      byte[] buf = new byte[16 * 1024];
-      try (InputStream in = Files.newInputStream(file)) {
-        int n;
-        while ((n = in.read(buf)) >= 0) {
-          if (n > 0) {
-            md.update(buf, 0, n);
-          }
+    if (targetPlatform != null && !targetPlatform.isBlank()) {
+      for (Path candidate : candidates) {
+        Optional<String> pkgPlatform = PackageDeployer.peekManifestTargetPlatform(candidate);
+        if (pkgPlatform.isEmpty() || targetPlatform.equalsIgnoreCase(pkgPlatform.get())) {
+          return candidate;
         }
       }
-      return toHex(md.digest());
-    } catch (NoSuchAlgorithmException e) {
-      throw new IllegalStateException(e);
     }
-  }
-
-  private static String csvDirectoryMetadataSignature(Path dir) throws IOException {
-    StringBuilder sb = new StringBuilder(256);
-    try (Stream<Path> s = Files.list(dir)) {
-      for (Path p :
-          s.filter(Files::isRegularFile)
-              .filter(f -> f.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".csv"))
-              .sorted(Comparator.comparing(f -> f.getFileName().toString()))
-              .toList()) {
-        sb.append(p.getFileName().toString())
-            .append('|')
-            .append(Files.size(p))
-            .append('|')
-            .append(lastModifiedSafe(p))
-            .append('\n');
-      }
-    }
-    return sb.toString();
-  }
-
-  static String sha256CsvDirectory(Path dir) throws IOException {
-    try {
-      MessageDigest md = MessageDigest.getInstance("SHA-256");
-      try (Stream<Path> s = Files.list(dir)) {
-        for (Path p :
-            s.filter(Files::isRegularFile)
-                .filter(f -> f.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".csv"))
-                .sorted(Comparator.comparing(f -> f.getFileName().toString()))
-                .toList()) {
-          md.update(p.getFileName().toString().getBytes(StandardCharsets.UTF_8));
-          md.update((byte) 0);
-          md.update(Files.readAllBytes(p));
-          md.update((byte) 0);
-        }
-      }
-      return toHex(md.digest());
-    } catch (NoSuchAlgorithmException e) {
-      throw new IllegalStateException(e);
-    }
-  }
-
-  private static String blankToNull(String s) {
-    return (s == null || s.isBlank()) ? null : s.trim();
-  }
-
-  private static String esc(String s) {
-    return s == null ? "" : s.replace("\\", "\\\\").replace("\"", "\\\"");
-  }
-
-  private static String toHex(byte[] bytes) {
-    StringBuilder sb = new StringBuilder(bytes.length * 2);
-    for (byte b : bytes) {
-      sb.append(String.format(Locale.US, "%02x", b));
-    }
-    return sb.toString();
+    return candidates.get(0);
   }
 }

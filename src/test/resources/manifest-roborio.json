@@ -1,0 +1,9 @@
+{
+  "packageName": "STABLE_v2027.1.0_roborio-2026",
+  "targetPlatform": "roborio-2026",
+  "channel": "STABLE",
+  "gitSha": "9f3a1c2e",
+  "gitDirty": false,
+  "configSha": "6b4bff4d",
+  "authorLaptop": "cloudbuild"
+}

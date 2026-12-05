@@ -1,0 +1,6 @@
+Key,DEFAULT,FUEL
+controllerProfile,ROBORIO_CANIVORE_2026,ROBORIO_CANIVORE_2026
+swerveCanBus,Drivetrain,Drivetrain
+mechCanBus,Mech,Mech
+loopPeriodMs,20,20
+maxLinearSpeedMps,4.5,4.5

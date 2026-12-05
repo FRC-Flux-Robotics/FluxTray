@@ -1,5 +1,6 @@
 package frc.flux.tray;
 
+import frc.lib.fluxfig.FluxJson;
 import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.net.URI;
@@ -11,6 +12,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
@@ -21,8 +23,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * Pure-Java JDK 17 NetworkTables 4 WebSocket client ({@code ws://<host>:5810/nt/FluxTray}) that
@@ -42,11 +42,6 @@ public final class Nt4RobotStateClient implements Closeable {
   public static final int FMS_CONTROL_ESTOP_BIT = 0x08;
   public static final int FMS_CONTROL_FMS_ATTACHED_BIT = 0x10;
   public static final int FMS_CONTROL_DS_ATTACHED_BIT = 0x20;
-
-  private static final Pattern JSON_INT_ID_PATTERN = Pattern.compile("\"id\"\\s*:\\s*(-?\\d+)");
-  private static final Pattern JSON_NAME_PATTERN = Pattern.compile("\"name\"\\s*:\\s*\"([^\"]+)\"");
-  private static final Pattern JSON_METHOD_PATTERN =
-      Pattern.compile("\"method\"\\s*:\\s*\"([^\"]+)\"");
 
   @FunctionalInterface
   public interface RobotStateListener {
@@ -81,14 +76,6 @@ public final class Nt4RobotStateClient implements Closeable {
       List<String> candidateHosts,
       int port,
       RobotSafetyLockout lockout,
-      RobotStateListener listener) {
-    this(candidateHosts, port, lockout, listener, System::currentTimeMillis);
-  }
-
-  public Nt4RobotStateClient(
-      List<String> candidateHosts,
-      int port,
-      RobotSafetyLockout lockout,
       RobotStateListener listener,
       LongSupplier clockMs) {
     this(
@@ -99,7 +86,8 @@ public final class Nt4RobotStateClient implements Closeable {
         clockMs,
         DEFAULT_PING_INTERVAL_MS,
         DEFAULT_IDLE_TIMEOUT_MS,
-        DEFAULT_RECONNECT_BACKOFF_MS);
+        DEFAULT_RECONNECT_BACKOFF_MS,
+        true);
   }
 
   public Nt4RobotStateClient(
@@ -140,7 +128,7 @@ public final class Nt4RobotStateClient implements Closeable {
     this.port = port > 0 ? port : DEFAULT_NT4_PORT;
     this.lockout = lockout;
     this.listener = listener;
-    this.clockMs = clockMs != null ? clockMs : System::currentTimeMillis;
+    this.clockMs = Objects.requireNonNull(clockMs, "clockMs must not be null");
     this.pingIntervalMs = Math.max(50L, pingIntervalMs);
     this.idleTimeoutMs = Math.max(this.pingIntervalMs + 50L, idleTimeoutMs);
     this.reconnectBackoffMs = Math.max(25L, reconnectBackoffMs);
@@ -203,7 +191,8 @@ public final class Nt4RobotStateClient implements Closeable {
         fmsControlTopicId.set(-1);
         announcedTopics.clear();
         URI uri =
-            URI.create("ws://" + host + ":" + port + "/nt/FluxTray-" + ProcessHandle.current().pid());
+            URI.create(
+                "ws://" + host + ":" + port + "/nt/FluxTray-" + ProcessHandle.current().pid());
         WsListener wsListener = new WsListener(host, closedLatch);
         WebSocket ws =
             httpClient
@@ -218,9 +207,9 @@ public final class Nt4RobotStateClient implements Closeable {
         notifyConnectionChanged();
 
         String subscribeJson =
-            "[{\"method\":\"subscribe\",\"params\":{\"topics\":[\""
-                + FMS_CONTROL_DATA_TOPIC
-                + "\"],\"subuid\":1,\"options\":{\"periodic\":0.05,\"all\":false,\"topicsonly\":false,\"prefix\":false}}}]";
+            "[{\"method\":\"subscribe\",\"params\":{\"topics\":["
+                + FluxJson.quote(FMS_CONTROL_DATA_TOPIC)
+                + "],\"subuid\":1,\"options\":{\"periodic\":0.05,\"all\":false,\"topicsonly\":false,\"prefix\":false}}}]";
         ws.sendText(subscribeJson, true).get(2, TimeUnit.SECONDS);
 
         long lastPingNano = System.nanoTime();
@@ -250,7 +239,6 @@ public final class Nt4RobotStateClient implements Closeable {
         Thread.currentThread().interrupt();
         break;
       } catch (Exception ignored) {
-        // Host unavailable or NT4 server restarting; rotate to next candidate after backoff.
       } finally {
         WebSocket old = activeSocket.getAndSet(null);
         if (old != null) {
@@ -362,20 +350,34 @@ public final class Nt4RobotStateClient implements Closeable {
       return;
     }
     for (String obj : splitTopLevelJsonObjects(json)) {
-      Matcher methodMatcher = JSON_METHOD_PATTERN.matcher(obj);
-      if (!methodMatcher.find()) {
+      Map<String, String> parsed;
+      try {
+        parsed = FluxJson.parseFlatObject(obj);
+      } catch (IllegalArgumentException malformed) {
         continue;
       }
-      String method = methodMatcher.group(1);
-      Matcher idMatcher = JSON_INT_ID_PATTERN.matcher(obj);
-      if (!idMatcher.find()) {
+      String method = parsed.get("method");
+      if (method == null || method.isBlank()) {
         continue;
       }
-      int id = Integer.parseInt(idMatcher.group(1));
+      Map<String, String> fields = parsed;
+      String paramsJson = parsed.get("params");
+      if (paramsJson != null && paramsJson.trim().startsWith("{")) {
+        try {
+          fields = FluxJson.parseFlatObject(paramsJson);
+        } catch (IllegalArgumentException malformed) {
+          continue;
+        }
+      }
+      int id;
+      try {
+        id = FluxJson.requireInt(fields, "id");
+      } catch (IllegalArgumentException missingId) {
+        continue;
+      }
       if ("announce".equals(method)) {
-        Matcher nameMatcher = JSON_NAME_PATTERN.matcher(obj);
-        if (nameMatcher.find()) {
-          String name = nameMatcher.group(1);
+        String name = fields.get("name");
+        if (name != null && !name.isBlank()) {
           announcedTopics.put(id, name);
           if (FMS_CONTROL_DATA_TOPIC.equals(name) || "FMSInfo/FMSControlData".equals(name)) {
             fmsControlTopicId.set(id);
@@ -399,7 +401,6 @@ public final class Nt4RobotStateClient implements Closeable {
     try {
       frames = decodeMsgPackFrames(payload);
     } catch (IllegalArgumentException truncatedOrMalformed) {
-      // Fail closed: discard truncated/corrupt MsgPack packets so EOF never flips ENABLED to DISABLED.
       return;
     }
     for (Nt4Frame frame : frames) {
@@ -440,7 +441,7 @@ public final class Nt4RobotStateClient implements Closeable {
     return frames;
   }
 
-  private static List<String> splitTopLevelJsonObjects(String json) {
+  static List<String> splitTopLevelJsonObjects(String json) {
     List<String> objects = new ArrayList<>();
     int depth = 0;
     int start = -1;
@@ -613,7 +614,11 @@ public final class Nt4RobotStateClient implements Closeable {
     private byte[] readBytes(int len) {
       if (len < 0 || len > buf.length - pos) {
         throw new IllegalArgumentException(
-            "Unexpected EOF reading " + len + " MsgPack bytes (remaining=" + (buf.length - pos) + ")");
+            "Unexpected EOF reading "
+                + len
+                + " MsgPack bytes (remaining="
+                + (buf.length - pos)
+                + ")");
       }
       byte[] out = new byte[len];
       System.arraycopy(buf, pos, out, 0, len);
@@ -624,7 +629,11 @@ public final class Nt4RobotStateClient implements Closeable {
     private void skip(int len) {
       if (len < 0 || len > buf.length - pos) {
         throw new IllegalArgumentException(
-            "Unexpected EOF skipping " + len + " MsgPack bytes (remaining=" + (buf.length - pos) + ")");
+            "Unexpected EOF skipping "
+                + len
+                + " MsgPack bytes (remaining="
+                + (buf.length - pos)
+                + ")");
       }
       pos += len;
     }

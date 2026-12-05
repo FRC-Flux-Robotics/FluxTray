@@ -29,11 +29,19 @@ jobs:
 
       - name: Resolve release version
         id: ver
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="${REF_NAME}"
+          fi
           VERSION="${TAG#v}"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Build, test, and stamp FluxTray.jar
         env:
@@ -41,19 +49,19 @@ jobs:
         run: |
           chmod +x scripts/build.sh
           ./scripts/build.sh
-          java -jar dist/FluxTray.jar --self-test
+          java -Djava.awt.headless=true -jar dist/FluxTray.jar --self-test
           sha256sum dist/FluxTray.jar | awk '{print $1 "  FluxTray.jar"}' > dist/FluxTray.jar.sha256
           cat dist/FluxTray.jar.sha256
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.ver.outputs.tag }}
         run: |
-          TAG="${{ steps.ver.outputs.tag }}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/FluxTray.jar dist/FluxTray.jar.sha256 --clobber
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" dist/FluxTray.jar dist/FluxTray.jar.sha256 --clobber
           else
-            gh release create "$TAG" dist/FluxTray.jar dist/FluxTray.jar.sha256 \
-              --title "FluxTray $TAG" \
+            gh release create "${RELEASE_TAG}" dist/FluxTray.jar dist/FluxTray.jar.sha256 \
+              --title "FluxTray ${RELEASE_TAG}" \
               --generate-notes
           fi

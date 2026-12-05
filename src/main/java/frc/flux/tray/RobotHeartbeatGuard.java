@@ -1,0 +1,235 @@
+package frc.flux.tray;
+
+import frc.flux.tray.RobotFileOps.HeartbeatStatus;
+import frc.lib.fluxfig.FluxContracts;
+import frc.lib.fluxfig.FluxContracts.RobotStateHeartbeat;
+import java.io.IOException;
+import java.util.Objects;
+import java.util.function.LongSupplier;
+
+/**
+ * Single canonical robot-side heartbeat lockout guard shared across live SSH and test transports.
+ * Reads {@link FluxContracts#ROBOT_STATE_HEARTBEAT_REMOTE_PATH} alongside remote clock and JVM
+ * process status, evaluates fail-closed lockout rules, and generates the BusyBox-safe inline shell
+ * guard executed immediately before remote mutations.
+ */
+final class RobotHeartbeatGuard {
+
+  static final long HEARTBEAT_MAX_AGE_MS = 5_000L;
+  static final long HEARTBEAT_MAX_AGE_SEC = 5L;
+  static final int LOCKOUT_EXIT_CODE = 42;
+
+  private static final String PROC_JAVA_RUNNING_SNIPPET =
+      "_jvm=0; for _c in /proc/[0-9]*/comm; do [ -r \"$_c\" ] && "
+          + "case \"$(cat \"$_c\" 2>/dev/null)\" in java*) _jvm=1; break;; esac; done";
+
+  @FunctionalInterface
+  interface CheckedCommandRunner {
+    String run(String remoteCommand) throws IOException;
+  }
+
+  private record HeartbeatSample(
+      boolean present, long remoteEpochSec, HeartbeatStatus status, boolean robotJvmRunning) {}
+
+  private final RobotSafetyLockout lockout;
+  private final LongSupplier clockMs;
+  private final boolean allowMissingHeartbeat;
+  private final String heartbeatFilePath;
+  private final CheckedCommandRunner commandRunner;
+
+  RobotHeartbeatGuard(
+      RobotSafetyLockout lockout,
+      LongSupplier clockMs,
+      boolean allowMissingHeartbeat,
+      String heartbeatFilePath,
+      CheckedCommandRunner commandRunner) {
+    this.lockout = lockout;
+    this.clockMs = Objects.requireNonNull(clockMs, "clockMs must not be null");
+    this.allowMissingHeartbeat = allowMissingHeartbeat;
+    this.heartbeatFilePath =
+        (heartbeatFilePath != null && !heartbeatFilePath.isBlank())
+            ? heartbeatFilePath
+            : FluxContracts.ROBOT_STATE_HEARTBEAT_REMOTE_PATH;
+    this.commandRunner = Objects.requireNonNull(commandRunner, "commandRunner must not be null");
+  }
+
+  boolean isAllowMissingHeartbeat() {
+    return allowMissingHeartbeat;
+  }
+
+  String heartbeatFilePath() {
+    return heartbeatFilePath;
+  }
+
+  HeartbeatStatus readStatus() throws IOException {
+    return readSample().status();
+  }
+
+  void assertDisabledForTransfer(String operationName) throws IOException {
+    if (lockout != null) {
+      lockout.assertSafeForTransfer(operationName);
+    }
+    HeartbeatSample sample = readSample();
+    if (!sample.present()) {
+      if (allowMissingHeartbeat || !sample.robotJvmRunning()) {
+        return;
+      }
+      throw new IllegalStateException(
+          "LOCKOUT ["
+              + heartbeatFilePath
+              + "]: Heartbeat file is ABSENT while robot JVM is running (fail-closed; pass"
+              + " --allow-missing-heartbeat only for initial bootstrap); blocked "
+              + operationName);
+    }
+    HeartbeatStatus status = sample.status();
+    if (!status.valid()) {
+      if (!sample.robotJvmRunning()) {
+        return;
+      }
+      throw new IllegalStateException(
+          "LOCKOUT ["
+              + heartbeatFilePath
+              + "]: Heartbeat file is CORRUPT ("
+              + status.parseError()
+              + "); blocked "
+              + operationName);
+    }
+    if (status.enabled() || status.fmsAttached()) {
+      if (!sample.robotJvmRunning()
+          && sample.remoteEpochSec() > 0L
+          && status.isStale(sample.remoteEpochSec() * 1_000L, HEARTBEAT_MAX_AGE_MS)) {
+        return;
+      }
+      if (lockout != null) {
+        lockout.updateState(status.enabled(), status.fmsAttached(), clockMs.getAsLong());
+      }
+      String reason = status.fmsAttached() ? "FMS-attached" : "ENABLED";
+      throw new IllegalStateException(
+          "LOCKOUT [" + heartbeatFilePath + "]: Robot is " + reason + "; blocked " + operationName);
+    }
+    if (sample.remoteEpochSec() <= 0L) {
+      throw new IllegalStateException(
+          "LOCKOUT ["
+              + heartbeatFilePath
+              + "]: Unable to read remote clock for staleness check; blocked "
+              + operationName);
+    }
+    long remoteNowMs = sample.remoteEpochSec() * 1_000L;
+    if (status.isStale(remoteNowMs, HEARTBEAT_MAX_AGE_MS)) {
+      if (!sample.robotJvmRunning()) {
+        return;
+      }
+      long ageMs = remoteNowMs - status.epochMs();
+      throw new IllegalStateException(
+          "LOCKOUT ["
+              + heartbeatFilePath
+              + "]: Heartbeat is STALE (age="
+              + ageMs
+              + " ms, max="
+              + HEARTBEAT_MAX_AGE_MS
+              + " ms); blocked "
+              + operationName);
+    }
+  }
+
+  /**
+   * Builds a BusyBox-safe POSIX shell guard checking the robot heartbeat atomically right before a
+   * remote mutation. Uses {@code ${_ep%???}} to avoid 32-bit shell overflow on ARMv7 roboRIO 2.0.
+   */
+  String buildInlineShellGuard() {
+    String quotedHb = RobotFileOps.shQuote(heartbeatFilePath);
+    String verifyBody =
+        "_st=''; _en=''; _fm=''; _ep=''; "
+            + "while IFS='=' read -r _k _v || [ -n \"$_k\" ]; do "
+            + "case \"$_k\" in "
+            + "STATE) _st=\"$_v\";; "
+            + "ENABLED) _en=\"$_v\";; "
+            + "FMS) _fm=\"$_v\";; "
+            + "EPOCH_MS) _ep=\"$_v\";; "
+            + "esac; done < "
+            + quotedHb
+            + "; "
+            + "_hb_valid=1; _hb_stale=0; "
+            + "case \"$_ep\" in ''|0*|*[!0-9]*) _hb_valid=0 ;; esac; "
+            + "if [ \"$_hb_valid\" -eq 1 ]; then "
+            + "_hb=${_ep%???}; [ -n \"$_hb\" ] || _hb=0; _now=$(date +%s); _age=$((_now - _hb)); "
+            + "if [ \"$_age\" -gt "
+            + HEARTBEAT_MAX_AGE_SEC
+            + " ] || [ \"$_age\" -lt -"
+            + HEARTBEAT_MAX_AGE_SEC
+            + " ]; then _hb_stale=1; fi; "
+            + "fi; "
+            + "if [ \"$_hb_valid\" -eq 0 ]; then "
+            + PROC_JAVA_RUNNING_SNIPPET
+            + "; [ \"$_jvm\" -eq 0 ] || { echo 'LOCKOUT: corrupt EPOCH_MS' >&2; exit "
+            + LOCKOUT_EXIT_CODE
+            + "; }; "
+            + "elif [ \"$_hb_stale\" -eq 1 ]; then "
+            + PROC_JAVA_RUNNING_SNIPPET
+            + "; [ \"$_jvm\" -eq 0 ] || { echo \"LOCKOUT: stale heartbeat age=${_age}s\" >&2; exit "
+            + LOCKOUT_EXIT_CODE
+            + "; }; "
+            + "else "
+            + "[ \"$_st\" = 'DISABLED' ] && [ \"$_en\" = 'false' ] && [ \"$_fm\" = 'false' ] "
+            + "|| { echo \"LOCKOUT: state=$_st enabled=$_en fms=$_fm\" >&2; exit "
+            + LOCKOUT_EXIT_CODE
+            + "; }; "
+            + "fi";
+    if (allowMissingHeartbeat) {
+      return "( if [ -f " + quotedHb + " ]; then " + verifyBody + "; fi )";
+    }
+    return "( if [ ! -f "
+        + quotedHb
+        + " ]; then "
+        + PROC_JAVA_RUNNING_SNIPPET
+        + "; [ \"$_jvm\" -eq 0 ] || { echo 'LOCKOUT: heartbeat file absent' >&2; exit "
+        + LOCKOUT_EXIT_CODE
+        + "; }; "
+        + "else "
+        + verifyBody
+        + "; fi )";
+  }
+
+  private HeartbeatSample readSample() throws IOException {
+    String quotedHb = RobotFileOps.shQuote(heartbeatFilePath);
+    String cmd =
+        "printf 'REMOTE_EPOCH_SEC=%s\\n' \"$(date +%s)\" && "
+            + PROC_JAVA_RUNNING_SNIPPET
+            + "; printf 'ROBOT_JVM_RUNNING=%s\\n' \"$_jvm\" && "
+            + "if [ -f "
+            + quotedHb
+            + " ]; then printf 'HEARTBEAT_PRESENT=1\\n'; cat "
+            + quotedHb
+            + "; "
+            + "else printf 'HEARTBEAT_PRESENT=0\\n'; fi";
+    String out = commandRunner.run(cmd);
+    long remoteEpochSec = -1L;
+    boolean present = false;
+    boolean robotJvmRunning = true;
+    StringBuilder body = new StringBuilder();
+    for (String line : out.split("\\R")) {
+      if (line.startsWith("REMOTE_EPOCH_SEC=")) {
+        remoteEpochSec =
+            RemoteDiagnosticsParser.parseLongSafe(
+                line.substring("REMOTE_EPOCH_SEC=".length()), -1L);
+      } else if (line.startsWith("ROBOT_JVM_RUNNING=")) {
+        robotJvmRunning = !"0".equals(line.substring("ROBOT_JVM_RUNNING=".length()).trim());
+      } else if (line.startsWith("HEARTBEAT_PRESENT=")) {
+        present = "1".equals(line.substring("HEARTBEAT_PRESENT=".length()).trim());
+      } else {
+        body.append(line).append('\n');
+      }
+    }
+    if (!present) {
+      return new HeartbeatSample(false, remoteEpochSec, HeartbeatStatus.absent(), robotJvmRunning);
+    }
+    try {
+      RobotStateHeartbeat parsed = RobotStateHeartbeat.parse(body.toString());
+      return new HeartbeatSample(
+          true, remoteEpochSec, HeartbeatStatus.valid(parsed), robotJvmRunning);
+    } catch (IllegalArgumentException corrupt) {
+      return new HeartbeatSample(
+          true, remoteEpochSec, HeartbeatStatus.corrupt(corrupt.getMessage()), robotJvmRunning);
+    }
+  }
+}

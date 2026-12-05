@@ -1,9 +1,11 @@
 package frc.flux.tray;
 
-import frc.flux.tray.BatteryAndRunManager.CompletedRunBundle;
 import frc.flux.tray.DriveWatcher.ActionType;
 import frc.flux.tray.DriveWatcher.PollOutcome;
-import frc.flux.tray.PackageDeployer.PackageManifest;
+import frc.flux.tray.RunPullPipeline.CompletedRunBundle;
+import frc.flux.tray.RunPullPipeline.PullOptions;
+import frc.lib.fluxfig.FluxContracts;
+import frc.lib.fluxfig.FluxContracts.PackageManifest;
 import frc.lib.fluxfig.FluxFig;
 import frc.lib.fluxfig.FluxSystemSnapshot;
 import frc.lib.fluxfig.FluxSystemSnapshot.CanInterfaceStats;
@@ -51,6 +53,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongSupplier;
 import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -59,10 +62,13 @@ import javax.sound.sampled.LineUnavailableException;
 import javax.sound.sampled.TargetDataLine;
 
 /**
- * Comprehensive verification suite for {@code FluxTray.jar} covering M1.6–M1.10 plus existing
- * rollback, tuning, FMS pit sync, scouting QR, and 14 watch metrics contracts.
+ * Comprehensive verification suite for {@code FluxTray.jar} covering M1.6–M4.1 contracts: safety
+ * lockout, Ports/Adapters/Contracts SSH transport, rollback, tuning, FMS pit sync, headless tray
+ * controller, DriveWatcher durability, CLI parsing, and 14 watch metrics.
  */
 public final class FluxTrayTest {
+
+  private static final LongSupplier CLOCK = System::currentTimeMillis;
 
   private static final List<Path> TEMP_DIRS = new ArrayList<>();
 
@@ -77,13 +83,12 @@ public final class FluxTrayTest {
       if (dir != null && Files.exists(dir)) {
         try (Stream<Path> walk = Files.walk(dir)) {
           walk.sorted(Comparator.reverseOrder())
-              .forEach(
-                  p -> {
-                    try {
-                      Files.deleteIfExists(p);
-                    } catch (IOException ignored) {
-                    }
-                  });
+              .forEach(p -> {
+                try {
+                  Files.deleteIfExists(p);
+                } catch (IOException ignored) {
+                }
+              });
         } catch (IOException ignored) {
         }
       }
@@ -99,7 +104,6 @@ public final class FluxTrayTest {
               FluxTrayTest::testPracticeAndFmsCaptureSyncWorkflow,
               FluxTrayTest::testHealthyAndAnomalousSystemSnapshots,
               FluxTrayTest::testFluxFigTuningModeSwitchAndVersionPromotion,
-              FluxTrayTest::testScoutingPwaAndSignedQrScanner,
               FluxTrayTest::testNt4WebSocketLiveLockoutAndOncePerDisableAutoPull,
               FluxTrayTest::testRoboRioRobotCommandAtomicDeployRestartAndRobotStateLockout,
               FluxTrayTest::testDriveWatcherIncrementalLedgerDsLogFilterAtomicZipAndRealWavAudio,
@@ -132,13 +136,30 @@ public final class FluxTrayTest {
               FluxTrayTest::testDriveWatcherOfflineSyncAndPerRobotMultiChassisUpdates,
               FluxTrayTest::testFailedDeployBacksOffAndRotatesRollbackRingOnce,
               FluxTrayTest::testUnidentifiedRobotIsNotDeployedUnderGuessedName,
-              FluxTrayTest::testM130SwitchConfigPresetsLiveTuningTunedSnapshotPosixPathAndRestoreStable,
+              FluxTrayTest
+                  ::testM130SwitchConfigPresetsLiveTuningTunedSnapshotPosixPathAndRestoreStable,
               FluxTrayTest::testR1LockoutConcurrencyNt4DisconnectAndSnapshotLockoutRethrow,
-              FluxTrayTest::testR2ConfigSwitcherNoPrevStablePresetToPresetHashParityAndJarShaIntegrity,
-              FluxTrayTest::testR3SshLockoutMutantsCreatedDirsPoisoningOfflineStallAndSystemCoreRestart,
+              FluxTrayTest
+                  ::testR2ConfigSwitcherNoPrevStablePresetToPresetHashParityAndJarShaIntegrity,
+              FluxTrayTest
+                  ::testR3SshLockoutMutantsCreatedDirsPoisoningOfflineStallAndSystemCoreRestart,
               FluxTrayTest::testSwitchConfigKeepsPushedCsvConfig,
               FluxTrayTest::testDeployWarnsWhenPackageConfigDiffersFromLive,
-              FluxTrayTest::testSnapshotAuditPrintsNoDataForFailedCapture);
+              FluxTrayTest::testSnapshotAuditPrintsNoDataForFailedCapture,
+              FluxTrayTest::testCliVerbIsPositionIndependent,
+              FluxTrayTest::testSshCommandStringsQuoteSpacesAndInlineGuard,
+              FluxTrayTest::testTrayControllerSerializesPollAndPull,
+              FluxTrayTest::testDeployReadsGradleWrittenManifestFixture,
+              FluxTrayTest::testStableManifestWithZeroHashesIsRejected,
+              FluxTrayTest::testLiveTuningPreservesActiveBehavioralPresetName,
+              FluxTrayTest::testFailedDeployAcrossRestartsPreservesRollbackRingSlots,
+              FluxTrayTest::testConfigSwitchBlockedByStrictValidationAndEnabledHeartbeat,
+              FluxTrayTest::testEmptyCodeWithoutPrevStableNotifiesAndKeepsState,
+              FluxTrayTest::testTransientValidationIoErrorIsRetriedNotLatched,
+              FluxTrayTest::testMultiRobotIdenticalDropAndAlignedEmptyConfigsDebounce,
+              FluxTrayTest::testAudioRecorderFallbackFormatNegotiation,
+              FluxTrayTest::testPipelineCrossVolumePartMoveDedupFmsSyncAndUnmodifiedRobotRunMeta,
+              FluxTrayTest::testStateFileErrorsReportedOnceAndCliMainExecution);
       int ran = 0;
       for (RunnableTest suite : suites) {
         suite.run();
@@ -165,13 +186,17 @@ public final class FluxTrayTest {
     // Observe Enabled -> Disabled transition at t=1_000ms.
     lockout.updateState(true, false, 500L);
     lockout.updateState(false, false, 1_000L);
-    assertTrue(!lockout.isReadyForAutoLogPull(2_500L), "Must wait 3.0s after Disable before log pull");
+    assertTrue(
+        !lockout.isReadyForAutoLogPull(2_500L), "Must wait 3.0s after Disable before log pull");
     assertTrue(lockout.isReadyForAutoLogPull(4_100L), "Ready for log pull after >= 3.0s Disabled");
     assertTrue(lockout.claimAutoLogPull(4_100L), "First auto-pull claim succeeds once");
-    assertTrue(!lockout.claimAutoLogPull(4_200L), "Second auto-pull claim blocked for same disable");
-    assertTrue(!lockout.isReadyForAutoLogPull(5_000L), "Auto-pull not ready again until next Enable");
+    assertTrue(
+        !lockout.claimAutoLogPull(4_200L), "Second auto-pull claim blocked for same disable");
+    assertTrue(
+        !lockout.isReadyForAutoLogPull(5_000L), "Auto-pull not ready again until next Enable");
 
-    // Start a transfer while Disabled, then transition to Enabled -> transfer must abort immediately.
+    // Start a transfer while Disabled, then transition to Enabled -> transfer must abort
+    // immediately.
     lockout.beginTransferOrThrow("deployPackage");
     assertEquals(1, lockout.activeTransferCount(), "1 active transfer");
     lockout.updateState(true, false, 5_000L);
@@ -198,10 +223,11 @@ public final class FluxTrayTest {
 
   private static void testPackageDeployAndRollbackRing() throws IOException {
     Path temp = createTempDir("fluxtray-deploy-test-");
-    MockRobotServer robot = new MockRobotServer(temp.resolve("robot"), "systemcore-2027");
+    MockRobotServer server = new MockRobotServer(temp.resolve("robot"), "systemcore-2027");
     RobotSafetyLockout lockout = new RobotSafetyLockout();
-    PackageDeployer deployerA = new PackageDeployer(lockout, "pit-laptop-A");
-    PackageDeployer deployerB = new PackageDeployer(lockout, "pit-laptop-B");
+    RobotFileOps robot = server.fileOps(lockout, CLOCK);
+    PackageDeployer deployerA = new PackageDeployer(lockout, "pit-laptop-A", CLOCK);
+    PackageDeployer deployerB = new PackageDeployer(lockout, "pit-laptop-B", CLOCK);
 
     Path validConfigs = createSampleFluxFigConfigs(temp.resolve("configs-valid"), "can_s0", 60.0);
     Path pathPlannerDir = validConfigs.resolve("pathplanner/paths");
@@ -231,17 +257,17 @@ public final class FluxTrayTest {
     deployerA.deployPackage(pkgStableV1, robot, false);
     assertEquals(
         "STABLE_JAR_V1_BYTES",
-        readJarMarker(robot.rootDir().resolve("frcUserProgram.jar")),
+        readJarMarker(server.rootDir().resolve("frcUserProgram.jar")),
         "Active JAR is STABLE v1");
     assertEquals(
         "STABLE_JAR_V1_BYTES",
-        readJarMarker(robot.rootDir().resolve("jars/prev_stable.jar")),
+        readJarMarker(server.rootDir().resolve("jars/prev_stable.jar")),
         "prev_stable.jar saved");
     assertEquals(
         "{\"version\":\"2025.0\",\"waypoints\":[]}",
         robot.readRemoteText("deploy/pathplanner/paths/Shop_Center_Shuttle.path"),
         "deploy/pathplanner/** recursively deployed from .fluxpkg.zip");
-    assertEquals(1, robot.restartCount(), "Robot restarted after deploy");
+    assertEquals(1, server.restartCount(), "Robot restarted after deploy");
 
     Path pkgExpV2 =
         PackageDeployer.createFluxPkgZip(
@@ -268,24 +294,24 @@ public final class FluxTrayTest {
     deployerB.deployPackage(pkgExpV2, robot, true);
     assertEquals(
         "EXP_STUDENT_JAR_V2_BYTES",
-        readJarMarker(robot.rootDir().resolve("frcUserProgram.jar")),
+        readJarMarker(server.rootDir().resolve("frcUserProgram.jar")),
         "Active JAR updated to EXPERIMENTAL v2");
     assertEquals(
         "STABLE_JAR_V1_BYTES",
-        readJarMarker(robot.rootDir().resolve("jars/prev_1.jar")),
+        readJarMarker(server.rootDir().resolve("jars/prev_1.jar")),
         "prev_1.jar holds previous STABLE v1");
     assertEquals(
         "STABLE_JAR_V1_BYTES",
-        readJarMarker(robot.rootDir().resolve("jars/prev_stable.jar")),
+        readJarMarker(server.rootDir().resolve("jars/prev_stable.jar")),
         "prev_stable.jar remains untouched by EXPERIMENTAL deploy");
-    assertEquals(2, robot.restartCount(), "Robot restarted after second deploy");
+    assertEquals(2, server.restartCount(), "Robot restarted after second deploy");
 
     deployerB.restoreStable(robot);
     assertEquals(
         "STABLE_JAR_V1_BYTES",
-        readJarMarker(robot.rootDir().resolve("frcUserProgram.jar")),
+        readJarMarker(server.rootDir().resolve("frcUserProgram.jar")),
         "Restore STABLE restored STABLE v1");
-    assertEquals(3, robot.restartCount(), "Robot restarted after Restore STABLE");
+    assertEquals(3, server.restartCount(), "Robot restarted after Restore STABLE");
 
     Path badConfigs = createSampleFluxFigConfigs(temp.resolve("configs-bad"), "can_s1", 120.0);
     ConfigSwitcher switcherA = new ConfigSwitcher(lockout);
@@ -295,62 +321,53 @@ public final class FluxTrayTest {
     } catch (IllegalStateException expected) {
       badConfigBlocked = true;
     }
-    assertTrue(badConfigBlocked, "FluxFig safety gate must block odd CAN port can_s1 and 120A stator");
+    assertTrue(
+        badConfigBlocked, "FluxFig safety gate must block odd CAN port can_s1 and 120A stator");
   }
 
   private static void testPracticeAndFmsCaptureSyncWorkflow() throws IOException {
     Path temp = createTempDir("fluxtray-run-test-");
     Path hubDir = temp.resolve("FLUX-10413-Hub");
-    createSampleFluxFigConfigs(hubDir.resolve("03_FluxFig_Configs"), "can_s0", 60.0);
+    Path stateDir = temp.resolve("state");
+    createSampleFluxFigConfigs(hubDir.resolve("configs"), "can_s0", 60.0);
     Path dsLogDir = temp.resolve("ds-logs");
     Files.createDirectories(dsLogDir);
     Files.writeString(
         dsLogDir.resolve("2027_02_18_16_08_00.dslog"), "DSLOG_BYTES", StandardCharsets.UTF_8);
 
-    MockRobotServer robot = new MockRobotServer(temp.resolve("robot"), "systemcore-2027");
-    robot.seedSimulatedMatchLogs("2027-02-18_16-08-12");
+    MockRobotServer server = new MockRobotServer(temp.resolve("robot"), "systemcore-2027");
+    server.seedSimulatedMatchLogs("2027-02-18_16-08-12");
 
     RobotSafetyLockout lockout = new RobotSafetyLockout();
-    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null);
-    BatteryAndRunManager mgr = new BatteryAndRunManager(hubDir, lockout, audio);
-
-    assertTrue(mgr.checkRobotBootEpoch(robot.currentBootEpochId()), "New boot epoch detected");
-    assertTrue(mgr.isBatteryPromptPending(), "Battery prompt pending after boot");
+    RobotFileOps robot = server.fileOps(lockout, CLOCK);
+    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null, CLOCK);
+    RunPullPipeline pipeline =
+        new RunPullPipeline(hubDir, stateDir, lockout, audio, CLOCK, ZoneId.systemDefault(), null);
 
     lockout.updateState(true, false, 1_000L);
     audio.onRobotStateChanged(true, 1_000L);
-    audio.recordVoiceCue("Coach", 4.2, "We forgot the tray menu, running battery 2026-B07 today");
-    audio.recordVoiceCue("Driver", 42.5, "Slight voltage sag coming out of the corner");
     lockout.updateState(false, false, 150_000L);
     audio.onRobotStateChanged(false, 150_000L);
 
     Path usbMirror = temp.resolve("FLUXLOGS_USB");
     CompletedRunBundle practiceRun =
-        mgr.pullPracticeRunLogs(
-            "2027-02-18_16-08-12_COMP_2027",
-            "COMP_2027",
-            "88b120c",
-            "a1b2c3d4",
-            robot,
-            dsLogDir,
-            usbMirror,
-            165_000L);
+        pipeline.pullRun(
+            new PullOptions(
+                "2027-02-18_16-08-12_COMP_2027",
+                "COMP_2027",
+                "88b120c",
+                "a1b2c3d4",
+                dsLogDir,
+                null,
+                null,
+                usbMirror,
+                165_000L,
+                true,
+                false,
+                false),
+            robot);
 
-    assertEquals("2026-B07", practiceRun.batteryName(), "Spoken battery fallback resolved 2026-B07");
     assertEquals("COMPLETE", practiceRun.syncStatus(), "Practice run is immediately COMPLETE");
-    String practiceMetaJson =
-        Files.readString(practiceRun.runDir().resolve("run-meta.json"), StandardCharsets.UTF_8);
-    assertTrue(
-        practiceMetaJson.contains("\"robotId\": \"COMP_2027\"")
-            && practiceMetaJson.contains("\"profile\": \"COMP_2027\"")
-            && practiceMetaJson.contains("\"batteryName\": \"2026-B07\"")
-            && practiceMetaJson.contains("\"configSha256\": \"a1b2c3d4\"")
-            && practiceMetaJson.contains("\"loopPeriodMs\": 5")
-            && practiceMetaJson.contains("\"bootTimestampIso\": \"2027-02-18T16:08:00Z\""),
-        "Practice run-meta.json preserves unified schema and robot boot metadata");
-    assertTrue(
-        Files.isRegularFile(practiceRun.runDir().resolve("system-snapshot.txt")),
-        "system-snapshot.txt saved in practice run folder");
     assertTrue(
         practiceRun.zipArchive() != null
             && Files.isRegularFile(practiceRun.zipArchive())
@@ -358,31 +375,50 @@ public final class FluxTrayTest {
             && practiceRun.zipArchive().getFileName().toString().endsWith("_COMP_2027.zip")
             && Files.size(practiceRun.zipArchive()) > 200,
         "Default match-logs_<date>_<time>_COMP_2027.zip packaged by default");
+    String robotMetaInZip =
+        readZipEntryText(
+            practiceRun.zipArchive(),
+            "2027-02-18_16-08-12_COMP_2027/" + FluxContracts.RUN_META_FILENAME);
     assertTrue(
-        Files.isRegularFile(
-                usbMirror
-                    .resolve("2027-02-18_16-08-12_COMP_2027")
-                    .resolve(MultiMicAudioRecorder.AUDIO_FILE_NAME))
-            && Files.isRegularFile(
-                usbMirror
-                    .resolve("2027-02-18_16-08-12_COMP_2027")
-                    .resolve(MultiMicAudioRecorder.AUDIO_SYNC_FILE_NAME))
-            && Files.isRegularFile(usbMirror.resolve(practiceRun.zipArchive().getFileName())),
-        "Mirrored run bundle with mentor-audio.wav, audio-sync.json, and default .zip archive");
+        robotMetaInZip.contains("\"gitSha\": \"abcdef12\"")
+            && robotMetaInZip.contains("\"bootTimestampIso\": \"2027-02-18T16:08:00Z\""),
+        "Robot run-meta.json preserved unmodified inside ZIP");
+    String trayMetaInZip =
+        readZipEntryText(
+            practiceRun.zipArchive(),
+            "2027-02-18_16-08-12_COMP_2027/" + FluxContracts.TRAY_RUN_META_FILENAME);
+    FluxContracts.RunMeta parsedContract = FluxContracts.RunMeta.fromJson(trayMetaInZip);
+    assertEquals("COMP_2027", parsedContract.robotId(), "tray-run-meta robotId=COMP_2027");
+    assertEquals("a1b2c3d4", parsedContract.configSha256(), "tray-run-meta configSha256");
+    assertEquals(5, parsedContract.loopPeriodMs(), "tray-run-meta loopPeriodMs=5");
+    assertEquals(FluxContracts.SOURCE_ROBOT, parsedContract.robotIdSource(), "robotIdSource=robot");
+    assertTrue(
+        readZipEntryText(
+                practiceRun.zipArchive(),
+                "2027-02-18_16-08-12_COMP_2027/" + FluxContracts.SYSTEM_SNAPSHOT_FILENAME)
+            .contains("[PLATFORM]"),
+        "system-snapshot.txt saved in practice run ZIP");
+    assertTrue(
+        Files.isRegularFile(usbMirror.resolve(practiceRun.zipArchive().getFileName())),
+        "USB mirror received completed .zip archive");
 
     Path customOutDir = temp.resolve("custom-export-dir");
     CompletedRunBundle customOutRun =
-        mgr.pullPracticeRunLogs(
-            "2027-02-18_16-12-00_COMP_2027",
-            "COMP_2027",
-            "88b120c",
-            "a1b2c3d4",
-            robot,
-            dsLogDir,
-            null,
-            165_000L,
-            customOutDir,
-            "my-custom-bundle.zip");
+        pipeline.pullRun(
+            new PullOptions(
+                "2027-02-18_16-12-00_COMP_2027",
+                "COMP_2027",
+                "88b120c",
+                "a1b2c3d4",
+                dsLogDir,
+                customOutDir,
+                "my-custom-bundle.zip",
+                null,
+                165_000L,
+                false,
+                false,
+                false),
+            robot);
     assertEquals(
         customOutDir.resolve("my-custom-bundle.zip"),
         customOutRun.zipArchive(),
@@ -392,43 +428,36 @@ public final class FluxTrayTest {
             && Files.size(customOutRun.zipArchive()) > 200,
         "Custom zip archive created and non-empty");
 
-    robot.setReachable(false);
+    server.setReachable(false);
     lockout.updateState(true, true, 200_000L);
     audio.onRobotStateChanged(true, 200_000L);
-    mgr.selectBattery("2026-B03");
-    audio.recordVoiceCue("Operator", 88.0, "[Operator] Elevator hit L4 cleanly");
     lockout.updateState(false, false, 350_000L);
     audio.onRobotStateChanged(false, 350_000L);
 
     CompletedRunBundle fieldCapture =
-        mgr.captureFieldSideFmsRun(
+        pipeline.captureFieldSideFmsRun(
             "2027-03-20_Qual-14_COMP_2027", "COMP_2027", "88b120c", "a1b2c3d4", dsLogDir);
     assertEquals(
         "PENDING_ROBOT_LOGS",
         fieldCapture.syncStatus(),
         "Field-side FMS capture marked PENDING_ROBOT_LOGS");
-    assertEquals(
-        0,
-        audio.recordedCues().size(),
-        "recordedCues cleared after run capture so stale cues never leak into next run");
 
-    robot.setReachable(true);
-    robot.seedSimulatedMatchLogs("Qual14");
-    List<CompletedRunBundle> synced = mgr.syncPendingFmsRuns(robot);
+    server.setReachable(true);
+    server.seedSimulatedMatchLogs("Qual14");
+    List<CompletedRunBundle> synced = pipeline.syncPendingFmsRuns(robot);
     assertEquals(1, synced.size(), "Synced 1 pending FMS match run in pit");
     assertEquals("COMPLETE", synced.get(0).syncStatus(), "Pending FMS run upgraded to COMPLETE");
-    assertEquals("2026-B03", synced.get(0).batteryName(), "Synced FMS run retains 2026-B03");
-    String syncedMetaJson =
-        Files.readString(synced.get(0).runDir().resolve("run-meta.json"), StandardCharsets.UTF_8);
+    String syncedTrayMeta =
+        Files.readString(
+            synced.get(0).runDir().resolve(FluxContracts.TRAY_RUN_META_FILENAME),
+            StandardCharsets.UTF_8);
     assertTrue(
-        syncedMetaJson.contains("\"robotId\": \"COMP_2027\"")
-            && syncedMetaJson.contains("\"batteryName\": \"2026-B03\"")
-            && syncedMetaJson.contains("\"loopPeriodMs\": 5")
-            && syncedMetaJson.contains("\"bootTimestampIso\": \"2027-02-18T16:08:00Z\"")
-            && syncedMetaJson.contains("Elevator hit L4 cleanly"),
-        "Pit-synced FMS run-meta.json merges field voiceNotes with robot boot metadata");
+        syncedTrayMeta.contains("\"robotId\": \"COMP_2027\"")
+            && syncedTrayMeta.contains("\"loopPeriodMs\": 5")
+            && syncedTrayMeta.contains("\"bootTimestampIso\": \"2027-02-18T16:08:00Z\""),
+        "Pit-synced FMS tray-run-meta.json merges robot boot metadata");
     assertTrue(
-        Files.isRegularFile(synced.get(0).runDir().resolve("system-snapshot.txt")),
+        Files.isRegularFile(synced.get(0).runDir().resolve(FluxContracts.SYSTEM_SNAPSHOT_FILENAME)),
         "system-snapshot.txt added during pit sync");
     assertTrue(
         synced.get(0).zipArchive() != null
@@ -437,6 +466,7 @@ public final class FluxTrayTest {
             && synced.get(0).zipArchive().getFileName().toString().endsWith("_COMP_2027.zip")
             && Files.size(synced.get(0).zipArchive()) > 200,
         "Pit-synced FMS run also packaged into match-logs_<date>_<time>_COMP_2027.zip");
+    audio.close();
   }
 
   private static void testHealthyAndAnomalousSystemSnapshots() {
@@ -485,8 +515,7 @@ public final class FluxTrayTest {
             List.of(
                 new CanInterfaceStats(
                     "can_s0", 380_000L, 90_000L, 14L, 0L, 6L, 0, 0, "ERROR-ACTIVE"),
-                new CanInterfaceStats(
-                    "can_s1", 1_200L, 400L, 0L, 0L, 0L, 0, 0, "ERROR-ACTIVE"),
+                new CanInterfaceStats("can_s1", 1_200L, 400L, 0L, 0L, 0L, 0, 0, "ERROR-ACTIVE"),
                 new CanInterfaceStats(
                     "can_s2", 140_000L, 45_000L, 0L, 0L, 0L, 19, 1, "ERROR-PASSIVE")));
 
@@ -499,51 +528,61 @@ public final class FluxTrayTest {
   private static void testFluxFigTuningModeSwitchAndVersionPromotion() throws IOException {
     Path temp = createTempDir("fluxtray-tuning-promote-");
     Path hubDir = temp.resolve("FLUX-10413-Hub");
-    Path hubConfigs =
-        createSampleFluxFigConfigs(hubDir.resolve("03_FluxFig_Configs"), "can_s0", 60.0);
+    Path stateDir = temp.resolve("state");
+    Path hubConfigs = createSampleFluxFigConfigs(hubDir.resolve("configs"), "can_s0", 60.0);
     Path dsLogDir = temp.resolve("ds-logs");
     Files.createDirectories(dsLogDir);
 
-    MockRobotServer robot = new MockRobotServer(temp.resolve("robot"), "systemcore-2027");
-    robot.seedSimulatedMatchLogs("2027-02-19_10-00-00");
+    MockRobotServer server = new MockRobotServer(temp.resolve("robot"), "systemcore-2027");
+    server.seedSimulatedMatchLogs("2027-02-19_10-00-00");
     RobotSafetyLockout lockout = new RobotSafetyLockout();
+    RobotFileOps robot = server.fileOps(lockout, CLOCK);
     ConfigSwitcher switcher = new ConfigSwitcher(lockout);
 
     String initialSha =
         switcher.pushFluxFigConfigs(hubConfigs, "COMP_2027", FluxFig.Mode.PRODUCTION, robot);
+    int restartsAfterPush = server.restartCount();
     FluxFig.ActiveProfileDirective tuningDirective =
         switcher.switchActiveMode("COMP_2027", FluxFig.Mode.TUNING, initialSha, robot);
     assertEquals(FluxFig.Mode.TUNING, tuningDirective.mode(), "Switched robot to Mode.TUNING");
     assertEquals("COMP_2027", tuningDirective.profile(), "Retained active profile COMP_2027");
+    assertEquals(restartsAfterPush + 1, server.restartCount(), "switchActiveMode restarts JVM");
 
     FluxFig.InMemoryTuningBackend backend = new FluxFig.InMemoryTuningBackend();
     FluxFig robotFig = FluxFig.loadTuning(hubConfigs, "COMP_2027", backend);
-    robotFig.registerTunableParameters("loopPeriodMs");
+    robotFig.registerTunableParameters("maxLinearSpeedMps");
     robotFig.bindTable("mechanisms", "COMP_2027", FluxFig.MechanismSpec.class);
-    backend.putFromDashboard("/FluxFig/Tuning/parameters/loopPeriodMs", "10.0");
+    backend.putFromDashboard("/FluxFig/Tuning/parameters/maxLinearSpeedMps", "3.25");
     backend.putFromDashboard("/FluxFig/Tuning/mechanisms/Elevator/kP", "3.25");
     int changed = robotFig.pollTuning();
     assertEquals(2, changed, "2 dashboard tunables updated on robot");
     robot.writeRemoteText(
-        FluxFig.DEFAULT_TMP_TUNED_SNAPSHOT_PATH.toString(), robotFig.getEffectiveSnapshot());
+        FluxContracts.TUNED_SNAPSHOT_REMOTE_PATH, robotFig.getEffectiveSnapshot());
 
     lockout.updateState(true, false, 1_000L);
     lockout.updateState(false, false, 1_500L);
-    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null);
-    BatteryAndRunManager mgr = new BatteryAndRunManager(hubDir, lockout, audio);
-    mgr.selectBattery("2026-B03");
+    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null, CLOCK);
+    RunPullPipeline pipeline =
+        new RunPullPipeline(hubDir, stateDir, lockout, audio, CLOCK, ZoneId.systemDefault(), null);
     CompletedRunBundle run =
-        mgr.pullPracticeRunLogs(
-            "2027-02-19_10-00-00_COMP_2027",
-            "COMP_2027",
-            "88b120c",
-            initialSha,
-            robot,
-            dsLogDir,
-            null,
-            5_000L);
+        pipeline.pullRun(
+            new PullOptions(
+                "2027-02-19_10-00-00_COMP_2027",
+                "COMP_2027",
+                "88b120c",
+                initialSha,
+                dsLogDir,
+                null,
+                null,
+                null,
+                5_000L,
+                true,
+                false,
+                false),
+            robot);
     assertTrue(
-        Files.isRegularFile(run.runDir().resolve("tuned-snapshot.txt")),
+        readZipEntryText(run.zipArchive(), "2027-02-19_10-00-00_COMP_2027/tuned-snapshot.txt")
+            .contains("maxLinearSpeedMps"),
         "Post-run auto-pull safety net archived tuned-snapshot.txt");
 
     FluxFig.ReleaseEntry release =
@@ -551,14 +590,14 @@ public final class FluxTrayTest {
             hubConfigs, "student-alex", "Dialed Elevator kP", robot);
     assertEquals("v1", release.version(), "First promoted release is v1");
     assertTrue(
-        !release.configSha256().equals(initialSha),
-        "Promoted release has updated ConfigSHA256");
+        !release.configSha256().equals(initialSha), "Promoted release has updated ConfigSHA256");
     assertTrue(
-        !robot.remoteFileExists(FluxFig.DEFAULT_TMP_TUNED_SNAPSHOT_PATH.toString()),
+        !robot.remoteFileExists(FluxContracts.TUNED_SNAPSHOT_REMOTE_PATH),
         "Remote /tmp/fluxfig-tuned-snapshot.txt deleted after promotion");
 
     FluxFig reloadedHub = FluxFig.load(hubConfigs, "COMP_2027");
-    assertEquals(10.0, reloadedHub.getDouble("loopPeriodMs"), "Promoted loopPeriodMs=10.0 in CSV");
+    assertEquals(
+        3.25, reloadedHub.getDouble("maxLinearSpeedMps"), "Promoted maxLinearSpeedMps=3.25 in CSV");
     assertEquals(
         3.25,
         reloadedHub.getMechanismSpec("COMP_2027", "Elevator").kP(),
@@ -575,101 +614,7 @@ public final class FluxTrayTest {
         release.configSha256(),
         postPromoteDirective.expectedConfigSha256(),
         "Robot active-profile.txt points to promoted v1 ConfigSHA256");
-  }
-
-  private static void testScoutingPwaAndSignedQrScanner() throws IOException {
-    Path temp = createTempDir("fluxtray-scouting-test-");
-    Path hubDir = temp.resolve("FLUX-10413-Hub");
-    Path pwaDir = temp.resolve("scout-pwa");
-    String secret = ScoutingQrManager.DEFAULT_TEAM_SECRET_HEX;
-
-    Path scoutHtml = ScoutingQrManager.exportOfflineScoutingPwa(pwaDir, secret);
-    assertTrue(Files.isRegularFile(scoutHtml), "scout.html generated");
-    assertTrue(Files.isRegularFile(pwaDir.resolve("sw.js")), "sw.js Service Worker generated");
-    assertTrue(
-        Files.isRegularFile(pwaDir.resolve("manifest.webmanifest")),
-        "manifest.webmanifest generated");
-    assertTrue(
-        Files.isRegularFile(pwaDir.resolve("enroll-qr.png")),
-        "One-time enrollment QR PNG generated");
-
-    String decodedEnrollUri = ScoutingQrManager.readVisualMatrixPng(pwaDir.resolve("enroll-qr.png"));
-    assertTrue(
-        decodedEnrollUri.contains("#enroll?student=scouter-1&key=" + secret),
-        "Enrollment 2D matrix PNG decoded to exact enrollment URI");
-
-    String signedPayloadSeq1 =
-        ScoutingQrManager.encodeSignedPayload(
-            "2027NYTR",
-            14,
-            "Blue 3",
-            10413,
-            "scouter-maya",
-            "CENTER",
-            3,
-            11,
-            2,
-            "DEEP_CLIMB",
-            1L,
-            1774022400L,
-            "Fast center lane auto, needs right feeder clear",
-            secret);
-    Path matchQrPng = temp.resolve("match14-qr.png");
-    ScoutingQrManager.writeVisualMatrixPng(signedPayloadSeq1, matchQrPng);
-    String decodedFromPng = ScoutingQrManager.readVisualMatrixPng(matchQrPng);
-    assertEquals(
-        signedPayloadSeq1, decodedFromPng, "2D Finder-Matrix PNG round-trip matches signed payload");
-
-    ScoutingQrManager.ScoutingMatchEntry ingested =
-        ScoutingQrManager.ingestVerifiedPayload(decodedFromPng, hubDir, secret);
-    assertEquals(10413, ingested.teamNumber(), "Ingested team 10413");
-    assertEquals(11, ingested.teleopCycles(), "Ingested 11 teleop cycles");
-    assertEquals(
-        "Fast center lane auto, needs right feeder clear",
-        ingested.queueNotes(),
-        "Ingested queue notes");
-
-    String tamperedPayload = signedPayloadSeq1.replace("|11|", "|99|");
-    boolean tamperBlocked = false;
-    try {
-      ScoutingQrManager.verifyAndDecodePayload(tamperedPayload, secret);
-    } catch (SecurityException expected) {
-      tamperBlocked = true;
-    }
-    assertTrue(tamperBlocked, "HMAC-SHA256 verification must reject tampered cycle count");
-
-    boolean replayBlocked = false;
-    try {
-      ScoutingQrManager.ingestVerifiedPayload(signedPayloadSeq1, hubDir, secret);
-    } catch (SecurityException expected) {
-      replayBlocked = true;
-    }
-    assertTrue(replayBlocked, "Anti-replay check must reject duplicate sequenceNumber=1");
-
-    String signedPayloadSeq2 =
-        ScoutingQrManager.encodeSignedPayload(
-            "2027NYTR",
-            14,
-            "Blue 3",
-            10413,
-            "scouter-maya",
-            "CENTER",
-            3,
-            12,
-            2,
-            "DEEP_CLIMB",
-            2L,
-            1774022460L,
-            "Corrected: 12 teleop cycles",
-            secret);
-    ScoutingQrManager.ScoutingMatchEntry updated =
-        ScoutingQrManager.ingestVerifiedPayload(signedPayloadSeq2, hubDir, secret);
-    assertEquals(12, updated.teleopCycles(), "Updated to 12 teleop cycles with seq=2");
-    List<String> csvLines =
-        Files.readAllLines(
-            hubDir.resolve("04_Practice_And_Match_Logs").resolve("scouting-matches.csv"),
-            StandardCharsets.UTF_8);
-    assertEquals(2, csvLines.size(), "scouting-matches.csv has header + 1 deduplicated match row");
+    audio.close();
   }
 
   private static void testNt4WebSocketLiveLockoutAndOncePerDisableAutoPull() throws Exception {
@@ -740,8 +685,7 @@ public final class FluxTrayTest {
             lockout.isReadyForAutoLogPull(23_100L), "Auto-pull ready at +3.1s after Disable");
         assertTrue(
             lockout.claimAutoLogPull(23_100L), "Auto-pull claims exactly once after Disable");
-        assertTrue(
-            !lockout.claimAutoLogPull(24_000L), "Auto-pull does NOT fire a second time");
+        assertTrue(!lockout.claimAutoLogPull(24_000L), "Auto-pull does NOT fire a second time");
       }
     }
   }
@@ -762,17 +706,19 @@ public final class FluxTrayTest {
 
     String parsedJar =
         PackageDeployer.parseJarPathFromRobotCommand(
-            "exec /usr/local/frc/JRE/bin/java -XX:+UseSerialGC -jar /home/lvuser/Flux-RoboRIO-2027.jar\n");
+            "exec /usr/local/frc/JRE/bin/java -XX:+UseSerialGC -jar"
+                + " /home/lvuser/Flux-RoboRIO-2027.jar\n");
     assertEquals(
         "Flux-RoboRIO-2027.jar", parsedJar, "Parsed exact GradleRIO JAR from robotCommand");
 
     Path temp = createTempDir("fluxtray-roborio-deploy-");
-    MockRobotServer rio = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
-    rio.setRobotIdentityFile("FUEL");
-    rio.setRobotStateFile(false, false, "FUEL");
+    MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setRobotIdentityFile("FUEL");
+    rioServer.setRobotStateFile(false, false, "FUEL");
 
     RobotSafetyLockout lockout = new RobotSafetyLockout();
-    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop");
+    RobotFileOps rio = rioServer.fileOps(lockout, CLOCK);
+    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop", CLOCK);
     ConfigSwitcher switcher = new ConfigSwitcher(lockout);
 
     Path cfgV1 = createSampleFluxFigConfigs(temp.resolve("cfg-v1"), "Drivetrain", 60.0);
@@ -782,26 +728,35 @@ public final class FluxTrayTest {
         PackageDeployer.createFluxPkgZip(
             temp.resolve("STABLE_v1_roborio-2026_fluxpkg.zip"),
             new PackageManifest(
-                "STABLE_v1", "roborio-2026", "STABLE", "aaa1111", false, configShaOf(cfgV1), "boris"),
+                "STABLE_v1",
+                "roborio-2026",
+                "STABLE",
+                "aaa1111",
+                false,
+                configShaOf(cfgV1),
+                "boris"),
             jarV1,
             cfgV1);
 
     deployer.deployPackage(pkgV1, rio, true);
     assertEquals(
         "ROBORIO_STABLE_V1",
-        readJarMarker(rio.rootDir().resolve("Flux-RoboRIO-2027.jar")),
+        readJarMarker(rioServer.rootDir().resolve("Flux-RoboRIO-2027.jar")),
         "Deployed onto exact robotCommand JAR target Flux-RoboRIO-2027.jar");
     assertTrue(
         !rio.remoteFileExists("frcUserProgram.jar"),
-        "Did NOT write mismatched frcUserProgram.jar when robotCommand targets Flux-RoboRIO-2027.jar");
+        "Did NOT write mismatched frcUserProgram.jar when robotCommand targets"
+            + " Flux-RoboRIO-2027.jar");
     assertEquals(
         "DEPLOY_V1_MARKER",
         rio.readRemoteText("jars/prev_stable_deploy/marker.txt"),
         "deploy/ tree saved inside jars/prev_stable_deploy/");
-    assertEquals("Flux-RoboRIO-2027.jar", rio.lastRestartedJar(), "Restarted exact active JAR");
-    assertEquals(1, rio.restartCount(), "Restart executed after deploy");
+    assertEquals(
+        "Flux-RoboRIO-2027.jar", rioServer.lastRestartedJar(), "Restarted exact active JAR");
+    assertEquals(1, rioServer.restartCount(), "Restart executed after deploy");
 
-    // Dirty EXPERIMENTAL package must NOT overwrite prev_stable even if channel mistakenly says STABLE.
+    // Dirty EXPERIMENTAL package must NOT overwrite prev_stable even if channel mistakenly says
+    // STABLE.
     Path cfgV2 = createSampleFluxFigConfigs(temp.resolve("cfg-v2"), "Drivetrain", 60.0);
     Files.writeString(cfgV2.resolve("marker.txt"), "DEPLOY_V2_EXP_MARKER", StandardCharsets.UTF_8);
     Path jarV2 = writeMinimalJar(temp.resolve("fuel-v2-dirty.jar"), "ROBORIO_DIRTY_V2");
@@ -815,11 +770,11 @@ public final class FluxTrayTest {
     deployer.deployPackage(pkgDirty, rio, true);
     assertEquals(
         "ROBORIO_DIRTY_V2",
-        readJarMarker(rio.rootDir().resolve("Flux-RoboRIO-2027.jar")),
+        readJarMarker(rioServer.rootDir().resolve("Flux-RoboRIO-2027.jar")),
         "Live JAR is v2");
     assertEquals(
         "ROBORIO_STABLE_V1",
-        readJarMarker(rio.rootDir().resolve("jars/prev_stable.jar")),
+        readJarMarker(rioServer.rootDir().resolve("jars/prev_stable.jar")),
         "Dirty package did NOT overwrite jars/prev_stable.jar");
     assertEquals(
         "DEPLOY_V1_MARKER",
@@ -830,34 +785,39 @@ public final class FluxTrayTest {
     deployer.restoreStable(rio);
     assertEquals(
         "ROBORIO_STABLE_V1",
-        readJarMarker(rio.rootDir().resolve("Flux-RoboRIO-2027.jar")),
+        readJarMarker(rioServer.rootDir().resolve("Flux-RoboRIO-2027.jar")),
         "Restore STABLE restored exact robotCommand JAR");
     assertEquals(
         "DEPLOY_V1_MARKER",
         rio.readRemoteText("deploy/marker.txt"),
         "Restore STABLE restored matching deploy/ directory");
-    assertEquals(3, rio.restartCount(), "Restart executed after Restore STABLE");
+    assertEquals(3, rioServer.restartCount(), "Restart executed after Restore STABLE");
 
-    // switchActiveMode with null profile must preserve detected robot identity FUEL (not COMP_2027).
+    // switchActiveMode with null profile must preserve detected robot identity FUEL (not
+    // COMP_2027).
     FluxFig.ActiveProfileDirective dir =
         switcher.switchActiveMode(null, FluxFig.Mode.TUNING, configShaOf(cfgV1), rio);
     assertEquals("FUEL", dir.profile(), "switchActiveMode resolved FUEL rather than COMP_2027");
 
-    // Robot-side /tmp/flux-robot-state ENABLED must block both deploy and log pull even if local lockout is idle.
-    rio.setRobotStateFile(true, false, "FUEL");
+    // Robot-side /tmp/flux-robot-state ENABLED must block both deploy and log pull even if local
+    // lockout is idle.
+    rioServer.setRobotStateFile(true, false, "FUEL");
     boolean blockedByStateFile = false;
     try {
       switcher.pushFluxFigConfigs(cfgV1, null, rio);
     } catch (IllegalStateException expected) {
-      blockedByStateFile = expected.getMessage().contains("/tmp/flux-robot-state");
+      blockedByStateFile =
+          expected.getMessage().contains(FluxContracts.ROBOT_STATE_HEARTBEAT_REMOTE_PATH);
     }
     assertTrue(blockedByStateFile, "Robot-side /tmp/flux-robot-state ENABLED blocks mutating push");
 
+    lockout.updateState(false, false, CLOCK.getAsLong());
     boolean pullBlockedByStateFile = false;
     try {
       rio.downloadAllLogs(temp.resolve("blocked-pull"));
     } catch (IllegalStateException expected) {
-      pullBlockedByStateFile = expected.getMessage().contains("/tmp/flux-robot-state");
+      pullBlockedByStateFile =
+          expected.getMessage().contains(FluxContracts.ROBOT_STATE_HEARTBEAT_REMOTE_PATH);
     }
     assertTrue(pullBlockedByStateFile, "Robot-side /tmp/flux-robot-state ENABLED blocks log pull");
   }
@@ -868,8 +828,9 @@ public final class FluxTrayTest {
     Path codeDir = temp.resolve("drive/code");
     Path logsDir = temp.resolve("drive/logs");
     Path dsLogDir = temp.resolve("ds-logs");
-    Path ledgerFile = temp.resolve("state/synced-remote-files.json");
-    Path trayLogFile = temp.resolve("state/fluxtray.log");
+    Path stateDir = temp.resolve("state");
+    Path ledgerFile = stateDir.resolve(SyncedLedger.LEDGER_FILE_NAME);
+    Path trayLogFile = stateDir.resolve("fluxtray.log");
     Files.createDirectories(codeDir);
     Files.createDirectories(logsDir);
     Files.createDirectories(dsLogDir);
@@ -885,13 +846,19 @@ public final class FluxTrayTest {
     Files.setLastModifiedTime(recentDs, FileTime.fromMillis(nowMs - 60_000L));
     Files.setLastModifiedTime(oldDs, FileTime.fromMillis(nowMs - 3L * 3600_000L));
 
-    MockRobotServer rio = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
-    rio.setRobotIdentityFile("FUEL");
-    rio.setRobotStateFile(false, false, "FUEL");
-    rio.seedSimulatedMatchLogs("2026-11-20_17-59-30", "FUEL", "cafebabe");
+    MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setRobotIdentityFile("FUEL");
+    rioServer.setRobotStateFile(false, false, "FUEL");
+    rioServer.seedSimulatedMatchLogs("2026-11-20_17-59-30", "FUEL", "cafebabe");
     String rawRioSnap =
-        "[PLATFORM]\ncontrollerType=ROBORIO\nhostname=roboRIO-10413-FRC\n[CPU_AND_IRQ]\ntotalCpuPct=27.5\n[STORAGE]\nfreeStorageMb=410.0\n";
-    rio.setNextSnapshotRaw(rawRioSnap);
+        "[PLATFORM]\n"
+            + "controllerType=ROBORIO\n"
+            + "hostname=roboRIO-10413-FRC\n"
+            + "[CPU_AND_IRQ]\n"
+            + "totalCpuPct=27.5\n"
+            + "[STORAGE]\n"
+            + "freeStorageMb=410.0\n";
+    rioServer.setNextSnapshotRaw(rawRioSnap);
 
     // Real 16 kHz 16-bit mono PCM sine wave through PcmCapturePort.
     byte[] syntheticPcm = generateSinePcm16kHz(0.25, 440.0);
@@ -915,15 +882,18 @@ public final class FluxTrayTest {
                 @Override
                 public void close() {}
               };
-            });
+            },
+            CLOCK);
     audio.onRobotStateChanged(true, nowMs - 20_000L);
     Thread.sleep(60L);
     audio.onRobotStateChanged(false, nowMs - 5_000L);
 
     RobotSafetyLockout lockout = new RobotSafetyLockout();
-    BatteryAndRunManager runMgr =
-        new BatteryAndRunManager(temp.resolve("hub"), ledgerFile, lockout, audio);
-    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop");
+    RobotFileOps rio = rioServer.fileOps(lockout, CLOCK);
+    RunPullPipeline runMgr =
+        new RunPullPipeline(
+            temp.resolve("hub"), stateDir, lockout, audio, CLOCK, ZoneId.systemDefault(), null);
+    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop", CLOCK);
     List<String> toasts = new ArrayList<>();
     DriveWatcher watcher =
         new DriveWatcher(
@@ -934,7 +904,10 @@ public final class FluxTrayTest {
             deployer,
             runMgr,
             lockout,
-            (lvl, title, msg) -> toasts.add(lvl + ":" + title + ":" + msg));
+            (lvl, title, msg) -> toasts.add(lvl + ":" + title + ":" + msg),
+            stateDir,
+            DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
+            null);
 
     // Seed a valid STABLE roboRIO package into code/.
     Path cfgDir = createSampleFluxFigConfigs(temp.resolve("pkg-cfg"), "Drivetrain", 60.0);
@@ -942,14 +915,20 @@ public final class FluxTrayTest {
     PackageDeployer.createFluxPkgZip(
         codeDir.resolve("STABLE_v2027.2.0_roborio-2026_fluxpkg.zip"),
         new PackageManifest(
-            "STABLE_v2027.2.0", "roborio-2026", "STABLE", "abc1234", false, configShaOf(cfgDir), "boris"),
+            "STABLE_v2027.2.0",
+            "roborio-2026",
+            "STABLE",
+            "abc1234",
+            false,
+            configShaOf(cfgDir),
+            "boris"),
         jarFile,
         cfgDir);
 
     // Poll 1: stabilizing only -> no deploy yet.
     PollOutcome poll1 = watcher.pollOnce(nowMs);
     assertEquals(ActionType.NONE, poll1.action(), "Poll 1 must wait for 2-poll stabilization");
-    assertEquals(0, rio.restartCount(), "No deploy/restart on poll 1");
+    assertEquals(0, rioServer.restartCount(), "No deploy/restart on poll 1");
 
     // Poll 2: stabilized -> pulls pending logs FIRST, then deploys + restarts.
     PollOutcome poll2 = watcher.pollOnce(nowMs + 1_000L);
@@ -959,13 +938,13 @@ public final class FluxTrayTest {
         "Pre-deploy log pull produced atomic ZIP");
 
     // Verify pull happened strictly BEFORE uploadAtomic and restart in robot operation log.
-    List<String> ops = rio.operationLog();
-    int pullIdx = indexOfPrefix(ops, "downloadSelectedLogs:");
+    List<String> ops = rioServer.operationLog();
+    int pullIdx = indexOfPrefix(ops, "get:");
     int uploadIdx = indexOfPrefix(ops, "uploadAtomic:Flux-RoboRIO-2027.jar");
     int restartIdx = indexOfPrefix(ops, "restart:Flux-RoboRIO-2027.jar");
     assertTrue(
         pullIdx >= 0 && uploadIdx > pullIdx && restartIdx > uploadIdx,
-        "Expected downloadSelectedLogs -> uploadAtomic -> restart order, got " + ops);
+        "Expected log get -> uploadAtomic -> restart order, got " + ops);
 
     // Verify logs/ contains ONLY the single atomic .zip (no raw run folder, no .part file).
     List<Path> logsDirChildren;
@@ -979,7 +958,8 @@ public final class FluxTrayTest {
             && !producedZip.getFileName().toString().endsWith(".part"),
         "Final atomic ZIP named for FUEL without .part suffix: " + producedZip.getFileName());
 
-    // Inspect ZIP contents: mentor-audio.wav (real RIFF/WAVE), audio-sync.json, raw snapshot, windowed dslog.
+    // Inspect ZIP contents: mentor-audio.wav (real RIFF/WAVE), audio-sync.json, raw snapshot,
+    // windowed dslog.
     Set<String> entryNames = new TreeSet<>();
     try (ZipFile zf = new ZipFile(producedZip.toFile())) {
       var en = zf.entries();
@@ -988,19 +968,22 @@ public final class FluxTrayTest {
         entryNames.add(ze.getName());
         if (ze.getName().endsWith("/" + MultiMicAudioRecorder.AUDIO_FILE_NAME)) {
           byte[] wavBytes = zf.getInputStream(ze).readAllBytes();
-          assertTrue(wavBytes.length > 44, "mentor-audio.wav contains PCM payload beyond 44B header");
+          assertTrue(
+              wavBytes.length > 44, "mentor-audio.wav contains PCM payload beyond 44B header");
           assertEquals("RIFF", new String(wavBytes, 0, 4, StandardCharsets.US_ASCII), "RIFF magic");
           assertEquals("WAVE", new String(wavBytes, 8, 4, StandardCharsets.US_ASCII), "WAVE magic");
           int sampleRate = ByteBuffer.wrap(wavBytes, 24, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
           assertEquals(16_000, sampleRate, "WAV sample rate is 16000 Hz");
         } else if (ze.getName().endsWith("/" + MultiMicAudioRecorder.AUDIO_SYNC_FILE_NAME)) {
-          String syncText = new String(zf.getInputStream(ze).readAllBytes(), StandardCharsets.UTF_8);
+          String syncText =
+              new String(zf.getInputStream(ze).readAllBytes(), StandardCharsets.UTF_8);
           assertTrue(
               syncText.contains("\"enableEpochMs\": " + (nowMs - 20_000L))
                   && syncText.contains("\"disableEpochMs\": " + (nowMs - 5_000L)),
               "audio-sync.json contains exact enable/disable epochs: " + syncText);
-        } else if (ze.getName().endsWith("/system-snapshot.txt")) {
-          String snapText = new String(zf.getInputStream(ze).readAllBytes(), StandardCharsets.UTF_8);
+        } else if (ze.getName().endsWith("/" + FluxContracts.SYSTEM_SNAPSHOT_FILENAME)) {
+          String snapText =
+              new String(zf.getInputStream(ze).readAllBytes(), StandardCharsets.UTF_8);
           assertEquals(
               rawRioSnap,
               snapText,
@@ -1021,22 +1004,26 @@ public final class FluxTrayTest {
     // Incremental ledger: calling findUnsyncedRemoteLogs again returns 0 files.
     assertTrue(Files.isRegularFile(ledgerFile), "synced-remote-files.json persisted");
     assertEquals(
-        0, runMgr.findUnsyncedRemoteLogs(rio).size(), "Incremental ledger skips already-synced files");
+        0,
+        runMgr.findUnsyncedRemoteLogs(rio).size(),
+        "Incremental ledger skips already-synced files");
 
     // Dropping invalid code/configs/*.csv must be rejected locally without touching the robot.
     Path badConfigsDir = codeDir.resolve("configs");
     createSampleFluxFigConfigs(badConfigsDir, "can_s1", 120.0);
-    int restartsBeforeBadCfg = rio.restartCount();
+    int restartsBeforeBadCfg = rioServer.restartCount();
     watcher.pollOnce(nowMs + 2_000L);
     PollOutcome badCfgOutcome = watcher.pollOnce(nowMs + 3_000L);
     assertEquals(
         ActionType.REJECTED_INVALID_CONFIG,
         badCfgOutcome.action(),
         "Invalid code/configs/*.csv blocked locally by FluxFig.validateStrict()");
-    assertEquals(restartsBeforeBadCfg, rio.restartCount(), "Robot untouched on invalid config");
+    assertEquals(
+        restartsBeforeBadCfg, rioServer.restartCount(), "Robot untouched on invalid config");
 
-    // Emptying code/ (.fluxpkg.zip removed) waits >= 25 s debounce before Restore STABLE.
+    // Emptying code/ (both .fluxpkg.zip and code/configs/*.csv removed) waits >= 25 s debounce.
     Files.delete(codeDir.resolve("STABLE_v2027.2.0_roborio-2026_fluxpkg.zip"));
+    deleteCsvsInDir(badConfigsDir);
     assertEquals(ActionType.NONE, watcher.pollOnce(nowMs + 4_000L).action(), "Empty poll 1 waits");
     assertEquals(
         ActionType.NONE,
@@ -1047,17 +1034,22 @@ public final class FluxTrayTest {
         ActionType.RESTORED_STABLE,
         restoreOutcome.action(),
         "Emptying code/ restores prev_stable after >= 25s debounce and restarts robot");
-    assertEquals(restartsBeforeBadCfg + 1, rio.restartCount(), "Robot restarted on empty-code restore");
+    assertEquals(
+        restartsBeforeBadCfg + 1,
+        rioServer.restartCount(),
+        "Robot restarted on empty-code restore");
 
     // Tray icon colors & persistent fluxtray.log check.
-    BufferedImage green = FluxTrayMain.createStatusIcon(FluxTrayMain.TrayStatus.READY);
-    BufferedImage red = FluxTrayMain.createStatusIcon(FluxTrayMain.TrayStatus.ENABLED);
-    assertTrue(green.getRGB(3, 8) != red.getRGB(3, 8), "READY and ENABLED tray icons differ in color");
+    BufferedImage green = TrayUi.createStatusIcon(TrayController.TrayStatus.READY);
+    BufferedImage red = TrayUi.createStatusIcon(TrayController.TrayStatus.ENABLED);
+    assertTrue(
+        green.getRGB(3, 8) != red.getRGB(3, 8), "READY and ENABLED tray icons differ in color");
     FluxTrayMain.appendTrayLog(trayLogFile, "INFO", "Smoke test log entry");
     assertTrue(
         Files.readString(trayLogFile, StandardCharsets.UTF_8).contains("Smoke test log entry"),
         "Persistent fluxtray.log written");
     assertTrue(!toasts.isEmpty(), "Toast notifications emitted");
+    audio.close();
   }
 
   private static void testSshTransportBlocksOnEnabledHeartbeatAndQuotesRemotePaths()
@@ -1067,7 +1059,9 @@ public final class FluxTrayTest {
     Path pathsDir = deployDir.resolve("pathplanner/paths");
     Files.createDirectories(pathsDir);
     Files.writeString(
-        pathsDir.resolve("Hub to Depot.path"), "{\"name\":\"Hub to Depot\"}", StandardCharsets.UTF_8);
+        pathsDir.resolve("Hub to Depot.path"),
+        "{\"name\":\"Hub to Depot\"}",
+        StandardCharsets.UTF_8);
     Files.writeString(
         pathsDir.resolve("Left to Depot.path"),
         "{\"name\":\"Left to Depot\"}",
@@ -1082,7 +1076,13 @@ public final class FluxTrayTest {
         new AtomicReference<>(
             "REMOTE_EPOCH_SEC="
                 + remoteNowSec
-                + "\nHEARTBEAT_PRESENT=1\nSTATE=DISABLED\nENABLED=false\nFMS=false\nEPOCH_MS="
+                + "\n"
+                + "ROBOT_JVM_RUNNING=1\n"
+                + "HEARTBEAT_PRESENT=1\n"
+                + "STATE=DISABLED\n"
+                + "ENABLED=false\n"
+                + "FMS=false\n"
+                + "EPOCH_MS="
                 + (remoteNowSec * 1_000L - 500L)
                 + "\nROBOT_ID=FUEL\nPID=4321\n");
 
@@ -1099,8 +1099,8 @@ public final class FluxTrayTest {
         };
 
     RobotSafetyLockout lockout = new RobotSafetyLockout();
-    SshRobotTransport ssh =
-        new SshRobotTransport(List.of("10.104.13.2"), false, lockout, false, runner);
+    SshRobotTransport sshTransport = new SshRobotTransport(List.of("10.104.13.2"), false, runner);
+    RobotFileOps ssh = new RobotFileOps(sshTransport, lockout, CLOCK, false);
 
     // Space-named PathPlanner files stream as one USTAR tar over ssh stdin (zero scp calls).
     ssh.replaceRemoteDirectoryAtomic(deployDir, "deploy");
@@ -1131,14 +1131,15 @@ public final class FluxTrayTest {
     RecordedCall swapCall = recorded.get(recorded.size() - 1);
     String swapCmd = swapCall.argv().get(swapCall.argv().size() - 1);
     assertTrue(
-        swapCmd.contains("/tmp/flux-robot-state") && swapCmd.contains("mv "),
+        swapCmd.contains(FluxContracts.ROBOT_STATE_HEARTBEAT_REMOTE_PATH)
+            && swapCmd.contains("mv "),
         "Atomic directory swap must inline /tmp/flux-robot-state guard inside the same ssh call");
 
     // downloadSelectedLogs must stream over ssh (zero scp calls) with POSIX-quoted space paths.
     recorded.clear();
-    List<RobotTransport.RemoteLogEntry> spaceLogs =
+    List<RobotFileOps.RemoteLogEntry> spaceLogs =
         List.of(
-            new RobotTransport.RemoteLogEntry(
+            new RobotFileOps.RemoteLogEntry(
                 "/U/logs/Hub to Depot.wpilog", "usb_U/Hub to Depot.wpilog", 512L, remoteNowSec));
     ssh.downloadSelectedLogs(spaceLogs, temp.resolve("dl"));
     assertTrue(
@@ -1146,23 +1147,29 @@ public final class FluxTrayTest {
         "downloadSelectedLogs must stream over ssh instead of OpenSSH scp: " + recorded);
     RecordedCall catCall =
         recorded.stream()
-            .filter(
-                c ->
-                    "ssh".equals(c.argv().get(0))
-                        && c.argv().get(c.argv().size() - 1).contains("cat '/U/logs/Hub to Depot.wpilog'"))
+            .filter(c ->
+                "ssh".equals(c.argv().get(0))
+                    && c.argv()
+                        .get(c.argv().size() - 1)
+                        .contains("cat '/U/logs/Hub to Depot.wpilog'"))
             .findFirst()
             .orElseThrow(() -> new AssertionError("Expected ssh cat download call"));
     String catCmd = catCall.argv().get(catCall.argv().size() - 1);
     assertTrue(
-        catCmd.contains("/tmp/flux-robot-state") && catCmd.contains("${_ep%???}"),
+        catCmd.contains(FluxContracts.ROBOT_STATE_HEARTBEAT_REMOTE_PATH)
+            && catCmd.contains("${_ep%???}"),
         "ssh download must inline BusyBox-safe /tmp/flux-robot-state guard: " + catCmd);
 
     // restartRobotCode must inline /tmp/flux-robot-state guard right before frcKillRobot.sh.
     recorded.clear();
     ssh.restartRobotCode();
-    String restartCmd = recorded.get(recorded.size() - 1).argv().get(recorded.get(recorded.size() - 1).argv().size() - 1);
+    String restartCmd =
+        recorded
+            .get(recorded.size() - 1)
+            .argv()
+            .get(recorded.get(recorded.size() - 1).argv().size() - 1);
     assertTrue(
-        restartCmd.contains("/tmp/flux-robot-state")
+        restartCmd.contains(FluxContracts.ROBOT_STATE_HEARTBEAT_REMOTE_PATH)
             && restartCmd.contains("/usr/local/frc/bin/frcKillRobot.sh -t -r"),
         "restartRobotCode must inline /tmp/flux-robot-state guard before frcKillRobot.sh");
 
@@ -1170,47 +1177,82 @@ public final class FluxTrayTest {
     heartbeatOutput.set(
         "REMOTE_EPOCH_SEC="
             + remoteNowSec
-            + "\nHEARTBEAT_PRESENT=1\nSTATE=ENABLED\nENABLED=true\nFMS=false\nEPOCH_MS="
+            + "\n"
+            + "ROBOT_JVM_RUNNING=1\n"
+            + "HEARTBEAT_PRESENT=1\n"
+            + "STATE=ENABLED\n"
+            + "ENABLED=true\n"
+            + "FMS=false\n"
+            + "EPOCH_MS="
             + (remoteNowSec * 1_000L)
             + "\nROBOT_ID=FUEL\nPID=4321\n");
     assertThrowsIllegalState(
         () -> ssh.listRemoteLogEntries(), "ENABLED heartbeat must block listRemoteLogEntries");
-    // Reset local lockout back to disabled before testing remaining robot-side heartbeat states.
-    lockout.updateState(false, false, System.currentTimeMillis());
+    lockout.updateState(false, false, CLOCK.getAsLong());
 
     heartbeatOutput.set(
         "REMOTE_EPOCH_SEC="
             + remoteNowSec
-            + "\nHEARTBEAT_PRESENT=1\nSTATE=DISABLED\nENABLED=false\nFMS=false\nEPOCH_MS="
+            + "\n"
+            + "ROBOT_JVM_RUNNING=1\n"
+            + "HEARTBEAT_PRESENT=1\n"
+            + "STATE=FMS\n"
+            + "ENABLED=false\n"
+            + "FMS=true\n"
+            + "EPOCH_MS="
+            + (remoteNowSec * 1_000L)
+            + "\nROBOT_ID=FUEL\nPID=4321\n");
+    assertThrowsIllegalState(
+        () -> ssh.assertRobotDisabledForTransfer("fmsTest"), "FMS heartbeat must block transfers");
+    lockout.updateState(false, false, CLOCK.getAsLong());
+
+    heartbeatOutput.set(
+        "REMOTE_EPOCH_SEC="
+            + remoteNowSec
+            + "\n"
+            + "ROBOT_JVM_RUNNING=1\n"
+            + "HEARTBEAT_PRESENT=1\n"
+            + "STATE=DISABLED\n"
+            + "ENABLED=false\n"
+            + "FMS=false\n"
+            + "EPOCH_MS="
             + (remoteNowSec * 1_000L - 10_000L)
             + "\nROBOT_ID=FUEL\nPID=4321\n");
     assertThrowsIllegalState(
-        () -> ssh.captureSystemSnapshotRaw(), "Stale (>5s) heartbeat must block captureSystemSnapshotRaw");
+        () -> ssh.captureSystemSnapshotRaw(),
+        "Stale (>5s) heartbeat must block captureSystemSnapshotRaw");
 
     heartbeatOutput.set(
-        "REMOTE_EPOCH_SEC=" + remoteNowSec + "\nHEARTBEAT_PRESENT=1\nCORRUPT_GARBAGE_LINE\n");
+        "REMOTE_EPOCH_SEC="
+            + remoteNowSec
+            + "\nROBOT_JVM_RUNNING=1\nHEARTBEAT_PRESENT=1\nCORRUPT_GARBAGE_LINE\n");
     assertThrowsIllegalState(
         () -> ssh.assertRobotDisabledForTransfer("corruptTest"),
         "Corrupt heartbeat must fail closed");
 
-    heartbeatOutput.set("REMOTE_EPOCH_SEC=" + remoteNowSec + "\nHEARTBEAT_PRESENT=0\n");
+    heartbeatOutput.set(
+        "REMOTE_EPOCH_SEC=" + remoteNowSec + "\nROBOT_JVM_RUNNING=1\nHEARTBEAT_PRESENT=0\n");
     assertThrowsIllegalState(
         () -> ssh.assertRobotDisabledForTransfer("absentTest"),
         "Absent heartbeat must fail closed by default");
 
     // Explicit bootstrap opt-in allows ONLY absent heartbeat, never corrupt heartbeat.
-    SshRobotTransport bootstrapSsh =
-        new SshRobotTransport(List.of("10.104.13.2"), false, lockout, true, runner);
+    RobotFileOps bootstrapSsh = new RobotFileOps(sshTransport, lockout, CLOCK, true);
     bootstrapSsh.assertRobotDisabledForTransfer("bootstrapAbsentAllowed");
     heartbeatOutput.set(
-        "REMOTE_EPOCH_SEC=" + remoteNowSec + "\nHEARTBEAT_PRESENT=1\nENABLED=notabool\n");
+        "REMOTE_EPOCH_SEC="
+            + remoteNowSec
+            + "\nROBOT_JVM_RUNNING=1\nHEARTBEAT_PRESENT=1\nENABLED=notabool\n");
     assertThrowsIllegalState(
         () -> bootstrapSsh.assertRobotDisabledForTransfer("bootstrapCorruptBlocked"),
         "Corrupt heartbeat must stay fail-closed even with --allow-missing-heartbeat");
 
-    // PackageDeployer must roll back the live JAR from prev_1.jar if replaceRemoteDirectoryAtomic fails.
-    MockRobotServer mockRio = new MockRobotServer(temp.resolve("rollback-rio"), "roborio-2026");
-    mockRio.setRobotIdentityFile("FUEL");
+    // PackageDeployer must roll back the live JAR from prev_1.jar if replaceRemoteDirectoryAtomic
+    // fails.
+    MockRobotServer mockRioServer =
+        new MockRobotServer(temp.resolve("rollback-rio"), "roborio-2026");
+    mockRioServer.setRobotIdentityFile("FUEL");
+    RobotFileOps mockRio = mockRioServer.fileOps(lockout, CLOCK);
     Path cfgValid = createSampleFluxFigConfigs(temp.resolve("rb-cfg"), "Drivetrain", 60.0);
     String cfgValidSha = configShaOf(cfgValid);
     Path jarV1 = writeMinimalJar(temp.resolve("v1.jar"), "LIVE_STABLE_JAR_V1");
@@ -1229,27 +1271,31 @@ public final class FluxTrayTest {
                 "EXP_v2", "roborio-2026", "EXPERIMENTAL", "2222222", true, cfgValidSha, "boris"),
             jarV2,
             cfgValid);
-    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop");
+    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop", CLOCK);
     deployer.deployPackage(pkgV1, mockRio, true);
 
     RobotTransport failingDeployTransport =
-        new DelegatingRobotTransport(mockRio) {
+        new DelegatingRobotTransport(mockRioServer) {
           @Override
-          public void replaceRemoteDirectoryAtomic(Path localDir, String remoteRelativeDir)
+          public ExecResult exec(String remoteCommand, byte[] stdin, Duration timeout)
               throws IOException {
-            throw new IOException("Simulated deploy/ upload failure");
+            if (remoteCommand != null && remoteCommand.contains("tar -xf - -C ")) {
+              throw new IOException("Simulated deploy/ upload failure");
+            }
+            return super.exec(remoteCommand, stdin, timeout);
           }
         };
+    RobotFileOps failingDeployOps = new RobotFileOps(failingDeployTransport, lockout, CLOCK, false);
     boolean deployFailed = false;
     try {
-      deployer.deployPackage(pkgV2, failingDeployTransport, true);
+      deployer.deployPackage(pkgV2, failingDeployOps, true);
     } catch (IOException expected) {
       deployFailed = true;
     }
     assertTrue(deployFailed, "deployPackage must propagate deploy/ failure");
     assertEquals(
         "LIVE_STABLE_JAR_V1",
-        readJarMarker(mockRio.rootDir().resolve("Flux-RoboRIO-2027.jar")),
+        readJarMarker(mockRioServer.rootDir().resolve("Flux-RoboRIO-2027.jar")),
         "Live JAR must roll back to prev_1.jar when replaceRemoteDirectoryAtomic fails");
   }
 
@@ -1278,21 +1324,19 @@ public final class FluxTrayTest {
           ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
           ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
           Thread outReader =
-              new Thread(
-                  () -> {
-                    try {
-                      p.getInputStream().transferTo(outBuf);
-                    } catch (IOException ignored) {
-                    }
-                  });
+              new Thread(() -> {
+                try {
+                  p.getInputStream().transferTo(outBuf);
+                } catch (IOException ignored) {
+                }
+              });
           Thread errReader =
-              new Thread(
-                  () -> {
-                    try {
-                      p.getErrorStream().transferTo(errBuf);
-                    } catch (IOException ignored) {
-                    }
-                  });
+              new Thread(() -> {
+                try {
+                  p.getErrorStream().transferTo(errBuf);
+                } catch (IOException ignored) {
+                }
+              });
           outReader.start();
           errReader.start();
           try (OutputStream procIn = p.getOutputStream()) {
@@ -1318,15 +1362,16 @@ public final class FluxTrayTest {
         };
 
     RobotSafetyLockout lockout = new RobotSafetyLockout();
-    SshRobotTransport ssh =
-        new SshRobotTransport(
-            List.of("127.0.0.1"), false, lockout, false, hbFile.toString(), realShellRunner);
+    SshRobotTransport sshTransport =
+        new SshRobotTransport(List.of("127.0.0.1"), false, realShellRunner);
+    RobotFileOps ssh = new RobotFileOps(sshTransport, lockout, CLOCK, false, hbFile.toString());
 
     String guard = ssh.buildInlineHeartbeatGuard();
     assertTrue(!guard.contains("_ep / 1000"), "Inline guard must not use 41-bit division");
     assertTrue(guard.contains("${_ep%???}"), "Inline guard must strip ms with POSIX expansion");
 
-    // Binary payload with all 256 byte values + invalid UTF-8 sequences to prove lossless streaming.
+    // Binary payload with all 256 byte values + invalid UTF-8 sequences to prove lossless
+    // streaming.
     byte[] binaryPayload = new byte[1024];
     for (int i = 0; i < binaryPayload.length; i++) {
       binaryPayload[i] = (byte) (i & 0xFF);
@@ -1342,7 +1387,7 @@ public final class FluxTrayTest {
         java.util.Arrays.equals(binaryPayload, Files.readAllBytes(remoteJar)),
         "Uploaded binary bytes match input byte-for-byte");
 
-    // Refresh mock heartbeat like a live 250 ms roboRIO loop before download so loaded CI runs never age past 5 s.
+    // Refresh mock heartbeat like a live 250 ms roboRIO loop before download.
     Files.writeString(
         hbFile,
         "STATE=DISABLED\nENABLED=false\nFMS=false\nEPOCH_MS="
@@ -1359,7 +1404,7 @@ public final class FluxTrayTest {
     Map<String, Path> downloaded =
         ssh.downloadSelectedLogs(
             List.of(
-                new RobotTransport.RemoteLogEntry(
+                new RobotFileOps.RemoteLogEntry(
                     remoteLog.toAbsolutePath().toString(),
                     "usb_U/Hub to Depot's 2026.wpilog",
                     binaryPayload.length,
@@ -1381,12 +1426,14 @@ public final class FluxTrayTest {
     // Real /bin/sh execution of buildInlineHeartbeatGuard: ENABLED, STALE, and CORRUPT fail closed.
     Files.writeString(
         hbFile,
-        "STATE=ENABLED\nENABLED=true\nFMS=false\nEPOCH_MS=" + System.currentTimeMillis() + "\n",
+        "STATE=ENABLED\nENABLED=true\nFMS=false\nEPOCH_MS="
+            + System.currentTimeMillis()
+            + "\nROBOT_ID=FUEL\n",
         StandardCharsets.UTF_8);
     SshRobotTransport.ProcessResult enabledRes =
-        realShellRunner.run(List.of("ssh", "lvuser@127.0.0.1", guard), null, java.time.Duration.ofSeconds(5));
+        realShellRunner.run(List.of("ssh", "lvuser@127.0.0.1", guard), null, Duration.ofSeconds(5));
     assertEquals(
-        SshRobotTransport.LOCKOUT_EXIT_CODE,
+        RobotFileOps.LOCKOUT_EXIT_CODE,
         enabledRes.exitCode(),
         "Inline guard must exit 42 on ENABLED");
 
@@ -1394,36 +1441,39 @@ public final class FluxTrayTest {
         hbFile,
         "STATE=DISABLED\nENABLED=false\nFMS=false\nEPOCH_MS="
             + (System.currentTimeMillis() - 12_000L)
-            + "\n",
+            + "\nROBOT_ID=FUEL\n",
         StandardCharsets.UTF_8);
     SshRobotTransport.ProcessResult staleRes =
-        realShellRunner.run(List.of("ssh", "lvuser@127.0.0.1", guard), null, java.time.Duration.ofSeconds(5));
+        realShellRunner.run(List.of("ssh", "lvuser@127.0.0.1", guard), null, Duration.ofSeconds(5));
     assertEquals(
-        SshRobotTransport.LOCKOUT_EXIT_CODE,
+        RobotFileOps.LOCKOUT_EXIT_CODE,
         staleRes.exitCode(),
         "Inline guard must exit 42 on stale (>5s) heartbeat");
 
     Files.writeString(
         hbFile,
-        "STATE=DISABLED\nENABLED=false\nFMS=false\nEPOCH_MS=01795000000123\n",
+        "STATE=DISABLED\nENABLED=false\nFMS=false\nEPOCH_MS=01795000000123\nROBOT_ID=FUEL\n",
         StandardCharsets.UTF_8);
     SshRobotTransport.ProcessResult leadingZeroRes =
-        realShellRunner.run(List.of("ssh", "lvuser@127.0.0.1", guard), null, java.time.Duration.ofSeconds(5));
+        realShellRunner.run(List.of("ssh", "lvuser@127.0.0.1", guard), null, Duration.ofSeconds(5));
     assertEquals(
-        SshRobotTransport.LOCKOUT_EXIT_CODE,
+        RobotFileOps.LOCKOUT_EXIT_CODE,
         leadingZeroRes.exitCode(),
         "Inline guard must exit 42 on leading-zero corrupt EPOCH_MS");
 
     // Fresh 41-bit EPOCH_MS passes real /bin/sh guard with zero 41-bit math.
     Files.writeString(
         hbFile,
-        "STATE=DISABLED\nENABLED=false\nFMS=false\nEPOCH_MS=" + System.currentTimeMillis() + "\n",
+        "STATE=DISABLED\nENABLED=false\nFMS=false\nEPOCH_MS="
+            + System.currentTimeMillis()
+            + "\nROBOT_ID=FUEL\n",
         StandardCharsets.UTF_8);
     SshRobotTransport.ProcessResult okRes =
-        realShellRunner.run(List.of("ssh", "lvuser@127.0.0.1", guard), null, java.time.Duration.ofSeconds(5));
+        realShellRunner.run(List.of("ssh", "lvuser@127.0.0.1", guard), null, Duration.ofSeconds(5));
     assertEquals(0, okRes.exitCode(), "Fresh 41-bit EPOCH_MS must pass real /bin/sh guard");
 
-    // Verify restartRobotCode redirects stdio and replaceRemoteDirectoryAtomic inlines the heartbeat guard.
+    // Verify restartRobotCode redirects stdio and replaceRemoteDirectoryAtomic inlines the
+    // heartbeat guard.
     List<String> capturedCmds = new ArrayList<>();
     SshRobotTransport.ProcessRunner captureRunner =
         (argv, stdin, timeout) -> {
@@ -1434,15 +1484,26 @@ public final class FluxTrayTest {
             String out =
                 "REMOTE_EPOCH_SEC="
                     + sec
-                    + "\nHEARTBEAT_PRESENT=1\nSTATE=DISABLED\nENABLED=false\nFMS=false\nEPOCH_MS="
+                    + "\n"
+                    + "ROBOT_JVM_RUNNING=1\n"
+                    + "HEARTBEAT_PRESENT=1\n"
+                    + "STATE=DISABLED\n"
+                    + "ENABLED=false\n"
+                    + "FMS=false\n"
+                    + "EPOCH_MS="
                     + (sec * 1000L)
                     + "\nROBOT_ID=FUEL\nPID=123\n";
             return new SshRobotTransport.ProcessResult(0, out, "");
           }
           return new SshRobotTransport.ProcessResult(0, "", "");
         };
-    SshRobotTransport sshVerify =
-        new SshRobotTransport(List.of("127.0.0.1"), false, lockout, false, hbFile.toString(), captureRunner);
+    RobotFileOps sshVerify =
+        new RobotFileOps(
+            new SshRobotTransport(List.of("127.0.0.1"), false, captureRunner),
+            lockout,
+            CLOCK,
+            false,
+            hbFile.toString());
     sshVerify.restartRobotCode();
     assertTrue(
         capturedCmds.stream()
@@ -1455,24 +1516,23 @@ public final class FluxTrayTest {
     capturedCmds.clear();
     sshVerify.replaceRemoteDirectoryAtomic(localDeployDir, "deploy");
     assertTrue(
-        capturedCmds.stream()
-            .anyMatch(c -> c.contains("${_ep%???}") && c.contains("tar -xf - -C")),
+        capturedCmds.stream().anyMatch(c -> c.contains("${_ep%???}") && c.contains("tar -xf - -C")),
         "replaceRemoteDirectoryAtomic must inline BusyBox heartbeat guard before tar staging");
   }
 
   private static void testGitHubReleaseUpdaterIntegritySafetyLockoutAndRealPosixSwap()
       throws Exception {
     assertTrue(
-        GitHubReleaseUpdater.isNewerVersion("2027.1.0", "v2027.2.0-ct-handoff"),
+        ReleaseVersionHelper.isNewerVersion("2027.1.0", "v2027.2.0-ct-handoff"),
         "Higher numeric version with tag suffix must be detected as newer");
     assertTrue(
-        !GitHubReleaseUpdater.isNewerVersion("2027.2.0-ct-handoff", "v2027.2.0-ct-handoff"),
+        !ReleaseVersionHelper.isNewerVersion("2027.2.0-ct-handoff", "v2027.2.0-ct-handoff"),
         "Identical suffixed version must not trigger update loop");
     assertTrue(
-        GitHubReleaseUpdater.isNewerVersion("2027.2.0-ct-handoff", "v2027.2.0"),
+        ReleaseVersionHelper.isNewerVersion("2027.2.0-ct-handoff", "v2027.2.0"),
         "Clean release without suffix must be newer than same-core suffixed build");
     assertTrue(
-        !GitHubReleaseUpdater.isNewerVersion("2027.2.1", "v2027.2.0"),
+        !ReleaseVersionHelper.isNewerVersion("2027.2.1", "v2027.2.0"),
         "Older release must never downgrade current version");
 
     Path temp = createTempDir("fluxtray-updater-");
@@ -1483,14 +1543,16 @@ public final class FluxTrayTest {
     Path validNewJar = temp.resolve("release-FluxTray.jar");
     try (ZipOutputStream zos = new ZipOutputStream(Files.newOutputStream(validNewJar))) {
       zos.putNextEntry(new ZipEntry("META-INF/MANIFEST.MF"));
-      zos.write("Manifest-Version: 1.0\nImplementation-Version: 2027.2.0\n".getBytes(StandardCharsets.UTF_8));
+      zos.write(
+          "Manifest-Version: 1.0\nImplementation-Version: 2027.2.0\n"
+              .getBytes(StandardCharsets.UTF_8));
       zos.closeEntry();
       zos.putNextEntry(new ZipEntry("frc/flux/tray/FluxTrayMain.class"));
       zos.write(new byte[] {(byte) 0xCA, (byte) 0xFE, (byte) 0xBA, (byte) 0xBE});
       zos.closeEntry();
     }
     byte[] validJarBytes = Files.readAllBytes(validNewJar);
-    String validSha256 = GitHubReleaseUpdater.sha256Hex(validJarBytes);
+    String validSha256 = ReleaseVersionHelper.sha256Hex(validJarBytes);
 
     // Start a real loopback HTTP server mimicking GitHub Releases API + asset downloads.
     AtomicReference<String> releaseJsonRef = new AtomicReference<>("");
@@ -1547,7 +1609,7 @@ public final class FluxTrayTest {
       httpThread.start();
 
       try {
-        // 1) Refuse missing FluxTray.jar.sha256 asset (fail closed).
+        // Refuse missing FluxTray.jar.sha256 asset (fail closed).
         releaseJsonRef.set(
             "{\"tag_name\":\"v2027.2.0\",\"draft\":false,\"prerelease\":false,\"assets\":["
                 + "{\"name\":\"FluxTray.jar\",\"browser_download_url\":\""
@@ -1570,7 +1632,7 @@ public final class FluxTrayTest {
         }
         assertTrue(missingShaFailed, "Updater must refuse release missing FluxTray.jar.sha256");
 
-        // 2) Refuse SHA-256 mismatch and clean up staged .new file.
+        // Refuse SHA-256 mismatch and clean up staged .new file.
         releaseJsonRef.set(
             "{\"tag_name\":\"v2027.2.0\",\"draft\":false,\"prerelease\":false,\"assets\":["
                 + "{\"name\":\"FluxTray.jar\",\"browser_download_url\":\""
@@ -1604,7 +1666,7 @@ public final class FluxTrayTest {
             badShaUpdater.lastFailedTag(),
             "Failed tag must be latched to avoid repeated downloads");
 
-        // 3) Refuse update when --self-test fails on the staged JAR.
+        // Refuse update when --self-test fails on the staged JAR.
         shaBodyRef.set(validSha256 + "  FluxTray.jar\n");
         GitHubReleaseUpdater badSelfTestUpdater =
             new GitHubReleaseUpdater(
@@ -1623,26 +1685,35 @@ public final class FluxTrayTest {
         }
         assertTrue(selfTestFailed, "Updater must abort if staged JAR fails --self-test");
 
-        // 4) TrayActionCoordinator blocks update checks while robot is Enabled or on FMS.
+        // TrayController blocks update checks while robot is Enabled or on FMS.
         RobotSafetyLockout lockout = new RobotSafetyLockout();
         lockout.updateState(true, false, System.currentTimeMillis());
-        MockRobotServer mockRio = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
-        MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null);
-        BatteryAndRunManager runMgr =
-            new BatteryAndRunManager(temp.resolve("hub"), lockout, audio);
+        MockRobotServer mockRioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+        RobotFileOps mockRio = mockRioServer.fileOps(lockout, CLOCK);
+        MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null, CLOCK);
+        RunPullPipeline runMgr =
+            new RunPullPipeline(
+                temp.resolve("hub"),
+                temp.resolve("state"),
+                lockout,
+                audio,
+                CLOCK,
+                ZoneId.systemDefault(),
+                null);
         AtomicBoolean restarted = new AtomicBoolean(false);
-        try (FluxTrayMain.TrayActionCoordinator coord =
-            new FluxTrayMain.TrayActionCoordinator(
+        try (TrayController coord =
+            new TrayController(
                 mockRio,
-                new PackageDeployer(lockout, "test"),
+                new PackageDeployer(lockout, "test", CLOCK),
                 runMgr,
                 audio,
                 lockout,
                 temp.resolve("ds"),
                 temp.resolve("logs"),
                 temp.resolve("tray.log"),
+                CLOCK,
                 (lvl, title, msg) -> {},
-                busy -> {})) {
+                (status, host) -> {})) {
           GitHubReleaseUpdater liveUpdater =
               new GitHubReleaseUpdater(
                   "FRC-Flux-Robotics/FluxTray",
@@ -1658,14 +1729,15 @@ public final class FluxTrayTest {
           assertTrue(blockedFuture == null, "Update check must be blocked while robot is Enabled");
           assertTrue(!restarted.get(), "Restart callback must never fire while Enabled");
 
-          // 5) Happy path: Disabled + off-FMS downloads, verifies SHA-256, backs up, and runs real POSIX swap script.
+          // Happy path: Disabled + off-FMS downloads, verifies SHA-256, backs up, and runs real
+          // POSIX swap script.
           lockout.updateState(false, false, System.currentTimeMillis());
           Path relaunchMarker = temp.resolve("relaunched.txt");
           Path fakeJava = temp.resolve("fake-java.sh");
           Files.writeString(
               fakeJava,
               "#!/bin/sh\nprintf '%s\\n' \"$@\" > "
-                  + SshRobotTransport.shQuote(relaunchMarker.toString())
+                  + RobotFileOps.shQuote(relaunchMarker.toString())
                   + "\n",
               StandardCharsets.UTF_8);
           fakeJava.toFile().setExecutable(true);
@@ -1679,15 +1751,15 @@ public final class FluxTrayTest {
                   null,
                   (javaExe, staged) -> true,
                   (pid, tgt, stg, bak, javaExe, args) -> {
-                    // Use non-existent PID 99999999 so the real /bin/sh swap script executes immediately.
                     String posixScript =
-                        GitHubReleaseUpdater.buildPosixSwapScript(
+                        UpdateSwapLauncher.buildPosixSwapScript(
                             99_999_999L, tgt, stg, bak, fakeJava, args);
                     Path sh = temp.resolve("swap-test.sh");
                     Files.writeString(sh, posixScript, StandardCharsets.UTF_8);
                     Process p = new ProcessBuilder("/bin/sh", sh.toString()).start();
                     try {
-                      assertTrue(p.waitFor(10, TimeUnit.SECONDS), "POSIX swap script must exit cleanly");
+                      assertTrue(
+                          p.waitFor(10, TimeUnit.SECONDS), "POSIX swap script must exit cleanly");
                     } catch (InterruptedException e) {
                       Thread.currentThread().interrupt();
                       throw new IOException(e);
@@ -1711,7 +1783,6 @@ public final class FluxTrayTest {
               Files.readString(temp.resolve("FluxTray.jar.bak"), StandardCharsets.UTF_8),
               "Previous FluxTray.jar must be preserved in FluxTray.jar.bak");
 
-          // Wait briefly for detached background fake-java.sh to flush relaunched args.
           for (int i = 0; i < 40 && !Files.isRegularFile(relaunchMarker); i++) {
             Thread.sleep(50L);
           }
@@ -1722,19 +1793,26 @@ public final class FluxTrayTest {
                   && relaunchArgsText.contains("G:\\My Drive\\FLUX-10413-Hub\\code"),
               "Relaunched FluxTray must preserve original CLI arguments");
         }
+        audio.close();
 
-        // 6) Verify Windows .cmd swap script uses PS/non-interactive-safe ping wait, move /Y, and backup rollback.
+        // Verify Windows .cmd swap script uses ping wait, move /Y, and backup rollback.
         String winCmd =
-            GitHubReleaseUpdater.buildWindowsSwapScript(
+            UpdateSwapLauncher.buildWindowsSwapScript(
                 4321L,
                 Path.of("C:\\Flux10413\\FluxTray.jar"),
                 Path.of("C:\\Flux10413\\FluxTray.jar.new"),
                 Path.of("C:\\Flux10413\\FluxTray.jar.bak"),
                 Path.of("C:\\Program Files\\Eclipse Adoptium\\jdk-17\\bin\\javaw.exe"),
                 List.of("--tray", "--code-dir", "G:\\My Drive\\FLUX-10413-Hub\\code"));
-        assertTrue(winCmd.contains("ping -n 2 127.0.0.1"), "Windows script must use ping wait (not timeout)");
-        assertTrue(winCmd.contains("move /Y \"%STAGED%\" \"%TARGET%\""), "Windows script must move staged JAR");
-        assertTrue(winCmd.contains("copy /Y \"%BACKUP%\" \"%TARGET%\""), "Windows script must roll back from .bak on failure");
+        assertTrue(
+            winCmd.contains("ping -n 2 127.0.0.1"),
+            "Windows script must use ping wait (not timeout)");
+        assertTrue(
+            winCmd.contains("move /Y \"%STAGED%\" \"%TARGET%\""),
+            "Windows script must move staged JAR");
+        assertTrue(
+            winCmd.contains("copy /Y \"%BACKUP%\" \"%TARGET%\""),
+            "Windows script must roll back from .bak on failure");
         assertTrue(winCmd.contains("javaw.exe"), "Windows script must relaunch javaw.exe");
       } finally {
         serverRunning.set(false);
@@ -1745,20 +1823,20 @@ public final class FluxTrayTest {
   private static void testNt4IdleTimeoutReconnectsAndDisconnectClearsDisplayedStatus()
       throws Exception {
     assertEquals(
-        FluxTrayMain.TrayStatus.DISCONNECTED,
-        FluxTrayMain.computeTrayStatus(false, true, false, false),
+        TrayController.TrayStatus.DISCONNECTED,
+        TrayController.computeTrayStatus(false, true, false, false),
         "Disconnected NT4 must show Gray DISCONNECTED (never stuck Red ENABLED)");
     assertEquals(
-        FluxTrayMain.TrayStatus.DISCONNECTED,
-        FluxTrayMain.computeTrayStatus(false, false, true, false),
+        TrayController.TrayStatus.DISCONNECTED,
+        TrayController.computeTrayStatus(false, false, true, false),
         "Disconnected NT4 must show Gray DISCONNECTED (never stuck Red FMS)");
     assertEquals(
-        FluxTrayMain.TrayStatus.ENABLED,
-        FluxTrayMain.computeTrayStatus(true, true, false, false),
+        TrayController.TrayStatus.ENABLED,
+        TrayController.computeTrayStatus(true, true, false, false),
         "Connected Enabled robot shows Red ENABLED");
     assertEquals(
-        FluxTrayMain.TrayStatus.READY,
-        FluxTrayMain.computeTrayStatus(true, false, false, false),
+        TrayController.TrayStatus.READY,
+        TrayController.computeTrayStatus(true, false, false, false),
         "Connected Disabled idle robot shows Green READY");
 
     RobotSafetyLockout lockout = new RobotSafetyLockout();
@@ -1826,17 +1904,17 @@ public final class FluxTrayTest {
               300L,
               50L)) {
         AtomicBoolean sawConn = new AtomicBoolean(false);
-        ntClient.setConnectionChangeListener(
-            () -> {
-              if (ntClient.isConnected()) {
-                sawConn.set(true);
-              } else if (sawConn.get()) {
-                disconnectedAfterSilence.countDown();
-              }
-            });
+        ntClient.setConnectionChangeListener(() -> {
+          if (ntClient.isConnected()) {
+            sawConn.set(true);
+          } else if (sawConn.get()) {
+            disconnectedAfterSilence.countDown();
+          }
+        });
         ntClient.start();
 
-        assertTrue(firstConnected.await(4, TimeUnit.SECONDS), "Initial NT4 connection received Enabled");
+        assertTrue(
+            firstConnected.await(4, TimeUnit.SECONDS), "Initial NT4 connection received Enabled");
         assertTrue(
             disconnectedAfterSilence.await(4, TimeUnit.SECONDS),
             "Silent half-open NT4 socket must abort after idle timeout");
@@ -1845,7 +1923,8 @@ public final class FluxTrayTest {
             "NT4 client must reconnect cleanly after idle timeout and receive Disabled");
         assertTrue(
             acceptedConnections.get() >= 2,
-            "Expected >= 2 connections after silent socket abort, got " + acceptedConnections.get());
+            "Expected >= 2 connections after silent socket abort, got "
+                + acceptedConnections.get());
       } finally {
         serverStop.set(true);
       }
@@ -1859,21 +1938,19 @@ public final class FluxTrayTest {
     long utcTargetMs = Instant.parse("2026-11-20T18:00:00Z").toEpochMilli();
     assertEquals(
         utcTargetMs,
-        BatteryAndRunManager.parseRobotLogNameEpochMs("akit_26-11-20_18-00-00.wpilog"),
+        DsLogWindow.parseRobotLogNameEpochMs("akit_26-11-20_18-00-00.wpilog"),
         "AdvantageKit robot log filename must parse in UTC regardless of laptop timezone");
     assertEquals(
         utcTargetMs,
-        BatteryAndRunManager.parseDsLogNameEpochMs("2026_11_20_13_00_00.dslog", nyZone),
+        DsLogWindow.parseDsLogNameEpochMs("2026_11_20_13_00_00.dslog", nyZone),
         "NI Driver Station .dslog filename must parse in local timezone");
 
-    // Case A: Test with JVM default timezone (fails under America/New_York if robot names parsed locally).
     Path runDirDefaultTz = temp.resolve("run-default-tz");
     Path dsDirDefaultTz = temp.resolve("ds-default-tz");
     Files.createDirectories(runDirDefaultTz);
     Files.createDirectories(dsDirDefaultTz);
     Path robotWpilog = runDirDefaultTz.resolve("akit_26-11-20_18-00-00.wpilog");
     Files.writeString(robotWpilog, "WPILOG", StandardCharsets.UTF_8);
-    // Give files 2024 mtime so matching depends strictly on parsed filename timestamps.
     FileTime stale2024 = FileTime.from(Instant.parse("2024-12-18T14:08:00Z"));
     Files.setLastModifiedTime(robotWpilog, stale2024);
 
@@ -1889,8 +1966,8 @@ public final class FluxTrayTest {
     Files.setLastModifiedTime(shiftedFiveHoursDs, stale2024);
 
     int copiedDefault =
-        BatteryAndRunManager.copyWindowedLocalDsLogs(
-            dsDirDefaultTz, runDirDefaultTz, 0L, 0L, 0L);
+        DsLogWindow.copyWindowedLocalDsLogs(
+            dsDirDefaultTz, runDirDefaultTz, 0L, 0L, 0L, ZoneId.systemDefault());
     assertEquals(1, copiedDefault, "Exactly 1 local .dslog matches UTC robot log under default TZ");
     assertTrue(
         Files.isRegularFile(runDirDefaultTz.resolve(matchingLocalDs.getFileName())),
@@ -1899,7 +1976,6 @@ public final class FluxTrayTest {
         !Files.isRegularFile(runDirDefaultTz.resolve(shiftedFiveHoursDs.getFileName())),
         "5-hour-shifted .dslog excluded");
 
-    // Explicit America/New_York zone check even when JVM runs in UTC.
     Path runDirNy = temp.resolve("run-ny");
     Path dsDirNy = temp.resolve("ds-ny");
     Files.createDirectories(runDirNy);
@@ -1913,13 +1989,13 @@ public final class FluxTrayTest {
     Files.writeString(ny1800, "EST_1800_WRONG", StandardCharsets.UTF_8);
     Files.setLastModifiedTime(ny1300, stale2024);
     Files.setLastModifiedTime(ny1800, stale2024);
-    int copiedNy =
-        BatteryAndRunManager.copyWindowedLocalDsLogs(dsDirNy, runDirNy, 0L, 0L, 0L, nyZone);
+    int copiedNy = DsLogWindow.copyWindowedLocalDsLogs(dsDirNy, runDirNy, 0L, 0L, 0L, nyZone);
     assertEquals(1, copiedNy, "America/New_York matches 13:00 EST .dslog for 18:00 UTC .wpilog");
-    assertTrue(Files.isRegularFile(runDirNy.resolve("2026_11_20_13_00_00.dslog")), "13:00 EST kept");
-    assertTrue(!Files.isRegularFile(runDirNy.resolve("2026_11_20_18_00_00.dslog")), "18:00 EST excluded");
+    assertTrue(
+        Files.isRegularFile(runDirNy.resolve("2026_11_20_13_00_00.dslog")), "13:00 EST kept");
+    assertTrue(
+        !Files.isRegularFile(runDirNy.resolve("2026_11_20_18_00_00.dslog")), "18:00 EST excluded");
 
-    // Case B: Unsynced 2024 roboRIO log & 2024 mtime must NOT sweep years of old .dslog files.
     Path runDir2024 = temp.resolve("run-unsynced-2024");
     Path dsDir2024 = temp.resolve("ds-unsynced-2024");
     Files.createDirectories(runDir2024);
@@ -1938,19 +2014,27 @@ public final class FluxTrayTest {
     Files.setLastModifiedTime(current2026Ds, FileTime.fromMillis(utcTargetMs));
 
     int copiedFallback =
-        BatteryAndRunManager.copyWindowedLocalDsLogs(
-            dsDir2024, runDir2024, utcTargetMs, 0L, 0L, nyZone);
-    assertEquals(1, copiedFallback, "Guarded mtime falls back to 2026 nowMs without sweeping 2024/2025");
-    assertTrue(Files.isRegularFile(runDir2024.resolve("2026_11_20_13_00_00.dslog")), "Only 2026 .dslog copied");
-    assertTrue(!Files.isRegularFile(runDir2024.resolve("2024_12_18_09_08_00.dslog")), "2024 .dslog excluded");
-    assertTrue(!Files.isRegularFile(runDir2024.resolve("2025_06_01_12_00_00.dslog")), "2025 .dslog excluded");
+        DsLogWindow.copyWindowedLocalDsLogs(dsDir2024, runDir2024, utcTargetMs, 0L, 0L, nyZone);
+    assertEquals(
+        1, copiedFallback, "Guarded mtime falls back to 2026 nowMs without sweeping 2024/2025");
+    assertTrue(
+        Files.isRegularFile(runDir2024.resolve("2026_11_20_13_00_00.dslog")),
+        "Only 2026 .dslog copied");
+    assertTrue(
+        !Files.isRegularFile(runDir2024.resolve("2024_12_18_09_08_00.dslog")),
+        "2024 .dslog excluded");
+    assertTrue(
+        !Files.isRegularFile(runDir2024.resolve("2025_06_01_12_00_00.dslog")),
+        "2025 .dslog excluded");
 
-    // Case C: Local audio timestamps take precedence over skewed robot log timestamps.
     long audioEnable = Instant.parse("2026-11-20T18:00:00Z").toEpochMilli();
     long audioDisable = audioEnable + 15_000L;
     long[] audioWindow =
-        BatteryAndRunManager.resolveRunTimeWindowMs(
-            runDir2024, Instant.parse("2026-11-21T10:00:00Z").toEpochMilli(), audioEnable, audioDisable);
+        DsLogWindow.resolveRunTimeWindowMs(
+            runDir2024,
+            Instant.parse("2026-11-21T10:00:00Z").toEpochMilli(),
+            audioEnable,
+            audioDisable);
     assertEquals(audioEnable, audioWindow[0], "Local audio enable timestamp preferred");
     assertEquals(audioDisable, audioWindow[1], "Local audio disable timestamp preferred");
   }
@@ -1966,20 +2050,21 @@ public final class FluxTrayTest {
     Files.createDirectories(logsDir);
     Files.createDirectories(dsDir);
 
-    MockRobotServer rio = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
-    rio.seedSimulatedMatchLogs("2026-11-20_18-00-00", "FUEL", "11223344");
+    MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.seedSimulatedMatchLogs("2026-11-20_18-00-00", "FUEL", "11223344");
 
     CountDownLatch pullEnteredDownload = new CountDownLatch(1);
     CountDownLatch releasePullDownload = new CountDownLatch(1);
     List<String> timeline = new CopyOnWriteArrayList<>();
 
-    RobotTransport blockingRobot =
-        new DelegatingRobotTransport(rio) {
+    RobotTransport blockingTransport =
+        new DelegatingRobotTransport(rioServer) {
           private final AtomicBoolean blockedOnce = new AtomicBoolean(false);
 
           @Override
-          public Map<String, Path> downloadSelectedLogs(
-              List<RemoteLogEntry> entries, Path localDestinationDir) throws IOException {
+          public ExecResult get(
+              String remotePath, Path localTargetFile, String preCommand, Duration timeout)
+              throws IOException {
             if (blockedOnce.compareAndSet(false, true)) {
               timeline.add("PULL_START");
               pullEnteredDownload.countDown();
@@ -1988,27 +2073,25 @@ public final class FluxTrayTest {
               } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
               }
-              Map<String, Path> res = super.downloadSelectedLogs(entries, localDestinationDir);
+              ExecResult res = super.get(remotePath, localTargetFile, preCommand, timeout);
               timeline.add("PULL_END");
               return res;
             }
-            return super.downloadSelectedLogs(entries, localDestinationDir);
+            return super.get(remotePath, localTargetFile, preCommand, timeout);
           }
         };
 
     RobotSafetyLockout lockout = new RobotSafetyLockout();
-    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null);
-    BatteryAndRunManager runMgr =
-        new BatteryAndRunManager(
-            temp.resolve("hub"),
-            stateDir.resolve(BatteryAndRunManager.SYNCED_LEDGER_FILE_NAME),
-            lockout,
-            audio);
-    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop");
+    RobotFileOps blockingRobot = new RobotFileOps(blockingTransport, lockout, CLOCK, false);
+    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null, CLOCK);
+    RunPullPipeline runMgr =
+        new RunPullPipeline(
+            temp.resolve("hub"), stateDir, lockout, audio, CLOCK, ZoneId.systemDefault(), null);
+    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop", CLOCK);
     List<Boolean> busyTransitions = new CopyOnWriteArrayList<>();
 
-    try (FluxTrayMain.TrayActionCoordinator coordinator =
-        new FluxTrayMain.TrayActionCoordinator(
+    try (TrayController coordinator =
+        new TrayController(
             blockingRobot,
             deployer,
             runMgr,
@@ -2017,8 +2100,9 @@ public final class FluxTrayTest {
             dsDir,
             logsDir,
             stateDir.resolve("fluxtray.log"),
+            CLOCK,
             (lvl, title, msg) -> {},
-            busyTransitions::add)) {
+            (status, host) -> busyTransitions.add(status == TrayController.TrayStatus.SYNCING))) {
 
       DriveWatcher watcher =
           new DriveWatcher(
@@ -2033,52 +2117,40 @@ public final class FluxTrayTest {
               stateDir,
               DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
               coordinator::setBusySyncing);
+      coordinator.setDriveWatcher(watcher);
 
       // Idle Drive poll must NEVER flip busySyncing to true (no Yellow strobe).
-      Future<?> idlePoll =
-          coordinator.submitDrivePollIfIdle(
-              watcher,
-              () -> {
-                timeline.add("IDLE_POLL");
-                return 1_763_650_000_000L;
-              });
+      Future<?> idlePoll = coordinator.submitDrivePollIfIdle(1_763_650_000_000L);
       idlePoll.get(5, TimeUnit.SECONDS);
       assertTrue(
           busyTransitions.isEmpty(),
           "Idle Drive poll must never set busySyncing/Yellow, got " + busyTransitions);
 
-      // Submit manual pull; while it is blocked in downloadSelectedLogs, fire Drive polls.
+      // Submit manual pull; while it is blocked in get(), fire Drive polls.
       Future<?> pullFuture = coordinator.submitManualPull();
       assertTrue(
           pullEnteredDownload.await(5, TimeUnit.SECONDS), "Manual pull entered download phase");
-      Future<?> queuedPoll =
-          coordinator.submitDrivePollIfIdle(
-              watcher,
-              () -> {
-                timeline.add("DRIVE_POLL");
-                return 1_763_650_001_000L;
-              });
-      // A second poll while one is already queued must coalesce cleanly (returns null).
-      Future<?> coalescedPoll =
-          coordinator.submitDrivePollIfIdle(watcher, () -> 1_763_650_002_000L);
+      Future<?> queuedPoll = coordinator.submitDrivePollIfIdle(1_763_650_001_000L);
+      Future<?> coalescedPoll = coordinator.submitDrivePollIfIdle(1_763_650_002_000L);
       assertEquals(null, coalescedPoll, "Duplicate queued Drive poll coalesced");
+      Future<?> markerAfterPoll = coordinator.submit(() -> timeline.add("AFTER_POLL"));
 
-      // Wait briefly to prove DRIVE_POLL does NOT sneak in while PULL is in progress.
       Thread.sleep(150L);
       assertTrue(
-          !timeline.contains("DRIVE_POLL"),
+          !timeline.contains("AFTER_POLL"),
           "Drive poll must NOT execute concurrently between PULL_START and PULL_END: " + timeline);
 
       releasePullDownload.countDown();
       pullFuture.get(5, TimeUnit.SECONDS);
       queuedPoll.get(5, TimeUnit.SECONDS);
+      markerAfterPoll.get(5, TimeUnit.SECONDS);
 
       int startIdx = timeline.indexOf("PULL_START");
       int endIdx = timeline.indexOf("PULL_END");
-      int pollIdx = timeline.indexOf("DRIVE_POLL");
+      int afterIdx = timeline.indexOf("AFTER_POLL");
       assertTrue(
-          startIdx >= 0 && endIdx > startIdx && pollIdx > endIdx,
-          "Expected PULL_START -> PULL_END -> DRIVE_POLL strictly serialized, got " + timeline);
+          startIdx >= 0 && endIdx > startIdx && afterIdx > endIdx,
+          "Expected PULL_START -> PULL_END -> AFTER_POLL strictly serialized, got " + timeline);
 
       // Actual Drive package deploy MUST turn busySyncing true during transfer and false after.
       busyTransitions.clear();
@@ -2087,18 +2159,25 @@ public final class FluxTrayTest {
       PackageDeployer.createFluxPkgZip(
           codeDir.resolve("STABLE_coord_roborio-2026_fluxpkg.zip"),
           new PackageManifest(
-              "STABLE_coord", "roborio-2026", "STABLE", "abc1234", false, configShaOf(cfg), "boris"),
+              "STABLE_coord",
+              "roborio-2026",
+              "STABLE",
+              "abc1234",
+              false,
+              configShaOf(cfg),
+              "boris"),
           jar,
           cfg);
-      coordinator.submitDrivePollIfIdle(watcher, () -> 1_763_650_010_000L).get(5, TimeUnit.SECONDS);
+      coordinator.submitDrivePollIfIdle(1_763_650_010_000L).get(5, TimeUnit.SECONDS);
       assertTrue(
           busyTransitions.isEmpty(), "Stabilizing poll 1 (no transfer) must not set busySyncing");
-      coordinator.submitDrivePollIfIdle(watcher, () -> 1_763_650_011_000L).get(5, TimeUnit.SECONDS);
+      coordinator.submitDrivePollIfIdle(1_763_650_011_000L).get(5, TimeUnit.SECONDS);
       assertEquals(
           List.of(Boolean.TRUE, Boolean.FALSE),
           busyTransitions,
           "Actual Drive deploy must set busySyncing=true during transfer and false afterward");
     }
+    audio.close();
   }
 
   private static void testAudioRecorderReEnableInsideDebriefClosesRun1AndStartsRun2()
@@ -2130,7 +2209,8 @@ public final class FluxTrayTest {
                 @Override
                 public void close() {}
               };
-            });
+            },
+            CLOCK);
     recorder.setSpoolRootDir(spoolRoot);
 
     long t1Enable = 1_763_650_000_000L;
@@ -2141,7 +2221,8 @@ public final class FluxTrayTest {
     recorder.onRobotStateChanged(true, t1Enable);
     Thread.sleep(60L);
     recorder.onRobotStateChanged(false, t2Disable);
-    assertEquals(11_000L, recorder.remainingPostDisableMs(t3ReEnable), "Run 1 still inside debrief");
+    assertEquals(
+        11_000L, recorder.remainingPostDisableMs(t3ReEnable), "Run 1 still inside debrief");
 
     // Re-enable inside 15 s debrief: Run 1 must flush to spool and Run 2 must start fresh.
     recorder.onRobotStateChanged(true, t3ReEnable);
@@ -2192,6 +2273,19 @@ public final class FluxTrayTest {
     Path temp = createTempDir("fluxtray-usb-dedup-");
     long nowSec = 1_763_650_000L;
     AtomicReference<String> probeCommandSeen = new AtomicReference<>("");
+    String usbProbeStdout =
+        "/U/logs|/media/sda1/logs|/media/sda1/logs/akit_26-11-20_18-00-00.wpilog|2048|"
+            + nowSec
+            + "\n"
+            + "/U/logs|/media/sda1/logs|/media/sda1/logs/run-meta.json|220|"
+            + nowSec
+            + "\n"
+            + "/media/sda1|/media/sda1|/media/sda1/logs/akit_26-11-20_18-00-00.wpilog|2048|"
+            + nowSec
+            + "\n"
+            + "/media/sda1|/media/sda1|/media/sda1/logs/run-meta.json|220|"
+            + nowSec
+            + "\n";
     SshRobotTransport.ProcessRunner runner =
         (argv, stdin, timeout) -> {
           String cmd = argv.get(argv.size() - 1);
@@ -2200,98 +2294,120 @@ public final class FluxTrayTest {
                 0,
                 "REMOTE_EPOCH_SEC="
                     + nowSec
-                    + "\nHEARTBEAT_PRESENT=1\nSTATE=DISABLED\nENABLED=false\nFMS=false\nEPOCH_MS="
+                    + "\n"
+                    + "ROBOT_JVM_RUNNING=1\n"
+                    + "HEARTBEAT_PRESENT=1\n"
+                    + "STATE=DISABLED\n"
+                    + "ENABLED=false\n"
+                    + "FMS=false\n"
+                    + "EPOCH_MS="
                     + (nowSec * 1_000L)
                     + "\nROBOT_ID=CORAL\nPID=99\n",
                 "");
           }
           if ("ssh".equals(argv.get(0)) && cmd.contains("readlink -f")) {
             probeCommandSeen.set(cmd);
-            // Simulate /U/logs and /media/sda1 resolving to the same canonical USB files.
-            String stdout =
-                "/U/logs|/media/sda1/logs|/media/sda1/logs/akit_26-11-20_18-00-00.wpilog|2048|"
-                    + nowSec
-                    + "\n"
-                    + "/U/logs|/media/sda1/logs|/media/sda1/logs/run-meta.json|220|"
-                    + nowSec
-                    + "\n"
-                    + "/media/sda1|/media/sda1|/media/sda1/logs/akit_26-11-20_18-00-00.wpilog|2048|"
-                    + nowSec
-                    + "\n"
-                    + "/media/sda1|/media/sda1|/media/sda1/logs/run-meta.json|220|"
-                    + nowSec
-                    + "\n";
-            return new SshRobotTransport.ProcessResult(0, stdout, "");
+            return new SshRobotTransport.ProcessResult(0, usbProbeStdout, "");
           }
           return new SshRobotTransport.ProcessResult(0, "", "");
         };
 
-    SshRobotTransport ssh =
-        new SshRobotTransport(List.of("10.104.13.2"), false, new RobotSafetyLockout(), false, runner);
-    List<RobotTransport.RemoteLogEntry> entries = ssh.listRemoteLogEntries();
+    RobotFileOps ssh =
+        new RobotFileOps(
+            new SshRobotTransport(List.of("10.104.13.2"), false, runner),
+            new RobotSafetyLockout(),
+            CLOCK,
+            false);
+    List<RobotFileOps.RemoteLogEntry> entries = ssh.listRemoteLogEntries();
     assertTrue(
         probeCommandSeen.get().contains("readlink -f"),
         "listRemoteLogEntries must canonicalize roots/files with readlink -f");
     assertEquals(2, entries.size(), "Duplicate /U/logs and /media/sda1 entries deduplicated to 2");
-    assertEquals("usb_U/akit_26-11-20_18-00-00.wpilog", entries.get(0).relativeKey(), "1x USB wpilog");
-    assertEquals("usb_U/run-meta.json", entries.get(1).relativeKey(), "1x USB run-meta.json");
+    assertEquals(
+        "usb_U/akit_26-11-20_18-00-00.wpilog", entries.get(0).relativeKey(), "1x USB wpilog");
+    assertEquals(
+        "usb_U/" + FluxContracts.RUN_META_FILENAME,
+        entries.get(1).relativeKey(),
+        "1x USB run-meta.json");
 
-    // Verify BatteryAndRunManager hydrates root run-meta.json from usb_U/run-meta.json.
+    // Verify RunPullPipeline preserves usb_U/run-meta.json unmodified and hydrates
+    // tray-run-meta.json.
+    String rawUsbMeta =
+        "{\"robotId\":\"CORAL\",\"profile\":\"CORAL\",\"gitSha\":\"7777777\",\"configSha256\":\"deadbeef\",\"batteryName\":\"2026-B09\",\"loopPeriodMs\":20,\"bootTimestampIso\":\"2026-11-20T18:00:00Z\"}\n";
     MockRobotServer baseRio = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    baseRio.setRobotStateFile(false, false, "CORAL");
     RobotTransport usbOnlyTransport =
         new DelegatingRobotTransport(baseRio) {
           @Override
-          public List<RemoteLogEntry> listRemoteLogEntries() {
-            return entries;
+          public ExecResult exec(String remoteCommand, byte[] stdin, Duration timeout)
+              throws IOException {
+            if (remoteCommand != null && remoteCommand.contains("seen_roots='|'")) {
+              return new ExecResult(0, usbProbeStdout, "");
+            }
+            return super.exec(remoteCommand, stdin, timeout);
           }
 
           @Override
-          public Map<String, Path> downloadSelectedLogs(
-              List<RemoteLogEntry> selected, Path localDestinationDir) throws IOException {
-            Map<String, Path> out = new LinkedHashMap<>();
-            Path usbDir = localDestinationDir.resolve("usb_U");
-            Files.createDirectories(usbDir);
-            Path wpilog = usbDir.resolve("akit_26-11-20_18-00-00.wpilog");
-            Files.writeString(wpilog, "USB_WPILOG_BYTES", StandardCharsets.UTF_8);
-            Path usbMeta = usbDir.resolve("run-meta.json");
-            Files.writeString(
-                usbMeta,
-                "{\"robotId\":\"CORAL\",\"profile\":\"CORAL\",\"gitSha\":\"7777777\",\"configSha256\":\"deadbeef\",\"batteryName\":\"2026-B09\",\"loopPeriodMs\":20,\"bootTimestampIso\":\"2026-11-20T18:00:00Z\"}\n",
-                StandardCharsets.UTF_8);
-            out.put("usb_U/akit_26-11-20_18-00-00.wpilog", wpilog);
-            out.put("usb_U/run-meta.json", usbMeta);
-            return out;
+          public ExecResult get(
+              String remotePath, Path localTargetFile, String preCommand, Duration timeout)
+              throws IOException {
+            Files.createDirectories(localTargetFile.getParent());
+            if (remotePath.endsWith(".wpilog")) {
+              Files.writeString(localTargetFile, "USB_WPILOG_BYTES", StandardCharsets.UTF_8);
+            } else if (remotePath.endsWith(FluxContracts.RUN_META_FILENAME)) {
+              Files.writeString(localTargetFile, rawUsbMeta, StandardCharsets.UTF_8);
+            } else {
+              return new ExecResult(1, "", "unexpected file " + remotePath);
+            }
+            return new ExecResult(0, "", "");
           }
         };
 
     RobotSafetyLockout lockout = new RobotSafetyLockout();
-    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null);
-    BatteryAndRunManager runMgr =
-        new BatteryAndRunManager(
-            temp.resolve("hub"), temp.resolve("state/synced.json"), lockout, audio);
+    RobotFileOps usbOnlyOps = new RobotFileOps(usbOnlyTransport, lockout, CLOCK, false);
+    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null, CLOCK);
+    RunPullPipeline runMgr =
+        new RunPullPipeline(
+            temp.resolve("hub"),
+            temp.resolve("state"),
+            lockout,
+            audio,
+            CLOCK,
+            ZoneId.systemDefault(),
+            null);
     Path logsOut = temp.resolve("drive-logs");
     CompletedRunBundle bundle =
-        runMgr.pullDriveSafeRunZip(
-            "usb_run",
-            null,
-            usbOnlyTransport,
-            temp.resolve("empty-ds"),
-            logsOut,
-            nowSec * 1_000L,
-            false,
-            true,
-            false);
+        runMgr.pullRun(
+            new PullOptions(
+                "usb_run",
+                null,
+                "",
+                "",
+                temp.resolve("empty-ds"),
+                logsOut,
+                null,
+                null,
+                nowSec * 1_000L,
+                false,
+                true,
+                false),
+            usbOnlyOps);
     assertTrue(
         bundle.zipArchive().getFileName().toString().endsWith("_CORAL.zip"),
         "ZIP filename hydrated robotId=CORAL from usb_U/run-meta.json: "
             + bundle.zipArchive().getFileName());
-    String rootMeta = readZipEntryText(bundle.zipArchive(), "usb_run/run-meta.json");
+    String preservedUsbMeta =
+        readZipEntryText(bundle.zipArchive(), "usb_run/usb_U/" + FluxContracts.RUN_META_FILENAME);
+    assertEquals(rawUsbMeta, preservedUsbMeta, "Robot usb_U/run-meta.json preserved byte-for-byte");
+    String trayMeta =
+        readZipEntryText(bundle.zipArchive(), "usb_run/" + FluxContracts.TRAY_RUN_META_FILENAME);
     assertTrue(
-        rootMeta.contains("\"robotId\": \"CORAL\"")
-            && rootMeta.contains("\"gitSha\": \"7777777\"")
-            && rootMeta.contains("\"configSha256\": \"deadbeef\"")
-            && rootMeta.contains("\"batteryName\": \"2026-B09\""),
-        "Root run-meta.json hydrated from usb_U/run-meta.json: " + rootMeta);
+        trayMeta.contains("\"robotId\": \"CORAL\"")
+            && trayMeta.contains("\"gitSha\": \"7777777\"")
+            && trayMeta.contains("\"configSha256\": \"deadbeef\"")
+            && trayMeta.contains("\"robotIdSource\": \"robot\""),
+        "tray-run-meta.json hydrated from usb_U/run-meta.json: " + trayMeta);
+    audio.close();
   }
 
   private static void testDriveWatcherStatePersistenceRejectedLatchPartialConfigsAndDebounce()
@@ -2305,17 +2421,15 @@ public final class FluxTrayTest {
     Files.createDirectories(logsDir);
     Files.createDirectories(dsDir);
 
-    MockRobotServer rio = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
-    rio.setRobotIdentityFile("FUEL");
+    MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setRobotIdentityFile("FUEL");
     RobotSafetyLockout lockout = new RobotSafetyLockout();
-    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null);
-    BatteryAndRunManager runMgr =
-        new BatteryAndRunManager(
-            temp.resolve("hub"),
-            stateDir.resolve(BatteryAndRunManager.SYNCED_LEDGER_FILE_NAME),
-            lockout,
-            audio);
-    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop");
+    RobotFileOps rio = rioServer.fileOps(lockout, CLOCK);
+    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null, CLOCK);
+    RunPullPipeline runMgr =
+        new RunPullPipeline(
+            temp.resolve("hub"), stateDir, lockout, audio, CLOCK, ZoneId.systemDefault(), null);
+    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop", CLOCK);
 
     Path cfg = createSampleFluxFigConfigs(temp.resolve("cfg-ok"), "Drivetrain", 60.0);
     Path jar = writeMinimalJar(temp.resolve("ok.jar"), "PERSIST_STABLE_JAR");
@@ -2323,7 +2437,13 @@ public final class FluxTrayTest {
         PackageDeployer.createFluxPkgZip(
             codeDir.resolve("STABLE_persist_roborio-2026_fluxpkg.zip"),
             new PackageManifest(
-                "STABLE_persist", "roborio-2026", "STABLE", "aaa1111", false, configShaOf(cfg), "boris"),
+                "STABLE_persist",
+                "roborio-2026",
+                "STABLE",
+                "aaa1111",
+                false,
+                configShaOf(cfg),
+                "boris"),
             jar,
             cfg);
 
@@ -2339,13 +2459,14 @@ public final class FluxTrayTest {
             lockout,
             (lvl, title, msg) -> toasts1.add(lvl + ":" + title + ":" + msg),
             stateDir,
-            DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS);
+            DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
+            null);
 
     long t = 1_763_650_000_000L;
     assertEquals(ActionType.NONE, watcher1.pollOnce(t).action(), "Poll 1 stabilizes");
     assertEquals(
         ActionType.DEPLOYED_PACKAGE, watcher1.pollOnce(t + 1_000L).action(), "Poll 2 deploys");
-    assertEquals(1, rio.restartCount(), "1 restart after initial deploy");
+    assertEquals(1, rioServer.restartCount(), "1 restart after initial deploy");
     assertTrue(Files.isRegularFile(watcher1.stateFile()), "drive-watcher-state.json persisted");
 
     // Simulate laptop reboot: new DriveWatcher on same code/ and stateDir must NOT redeploy.
@@ -2361,27 +2482,31 @@ public final class FluxTrayTest {
             lockout,
             (lvl, title, msg) -> toasts2.add(lvl + ":" + title + ":" + msg),
             stateDir,
-            DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS);
+            DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
+            null);
     for (int i = 0; i < 4; i++) {
       assertEquals(
           ActionType.NONE,
           watcher2.pollOnce(t + 10_000L + i * 1_000L).action(),
           "New DriveWatcher after reboot must not redeploy same package");
     }
-    assertEquals(1, rio.restartCount(), "Still 1 restart after reboot polls");
+    assertEquals(1, rioServer.restartCount(), "Still 1 restart after reboot polls");
 
     // Corrupt ZIP fires ONE error toast and stays latched across polls and reboots.
     Path corruptPkg = codeDir.resolve("CORRUPT_roborio-2026_fluxpkg.zip");
     Files.writeString(corruptPkg, "NOT_A_VALID_ZIP_ARCHIVE", StandardCharsets.UTF_8);
     Files.setLastModifiedTime(corruptPkg, FileTime.fromMillis(System.currentTimeMillis() + 5_000L));
-    assertEquals(ActionType.NONE, watcher2.pollOnce(t + 20_000L).action(), "Corrupt poll 1 stabilizes");
+    assertEquals(
+        ActionType.NONE, watcher2.pollOnce(t + 20_000L).action(), "Corrupt poll 1 stabilizes");
     assertEquals(
         ActionType.REJECTED_INVALID_PACKAGE,
         watcher2.pollOnce(t + 21_000L).action(),
         "Corrupt ZIP rejected once");
     assertEquals(1, toasts2.size(), "Corrupt ZIP emitted exactly 1 error toast");
-    assertEquals(ActionType.NONE, watcher2.pollOnce(t + 22_000L).action(), "Corrupt ZIP latched poll 3");
-    assertEquals(ActionType.NONE, watcher2.pollOnce(t + 23_000L).action(), "Corrupt ZIP latched poll 4");
+    assertEquals(
+        ActionType.NONE, watcher2.pollOnce(t + 22_000L).action(), "Corrupt ZIP latched poll 3");
+    assertEquals(
+        ActionType.NONE, watcher2.pollOnce(t + 23_000L).action(), "Corrupt ZIP latched poll 4");
     assertEquals(1, toasts2.size(), "No toast spam while corrupt ZIP remains in code/");
 
     List<String> toasts3 = new ArrayList<>();
@@ -2396,10 +2521,12 @@ public final class FluxTrayTest {
             lockout,
             (lvl, title, msg) -> toasts3.add(lvl + ":" + title + ":" + msg),
             stateDir,
-            DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS);
+            DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
+            null);
     watcher3.pollOnce(t + 30_000L);
     watcher3.pollOnce(t + 31_000L);
-    assertTrue(toasts3.isEmpty(), "Rejected corrupt ZIP hash remains latched across reboot");
+    assertTrue(
+        toasts3.isEmpty(), "Rejected corrupt ZIP hash remains latched across reboot: " + toasts3);
 
     // Partial code/configs/ without parameters.csv emits ONE loud error toast and latches.
     Path partialConfigs = codeDir.resolve("configs");
@@ -2408,7 +2535,8 @@ public final class FluxTrayTest {
         partialConfigs.resolve("range_table.csv"),
         "distanceMeters,shooterRps,hoodRotations,timeOfFlightSec\n2.0,35.0,0.15,0.32\n",
         StandardCharsets.UTF_8);
-    assertEquals(ActionType.NONE, watcher3.pollOnce(t + 40_000L).action(), "Partial cfg poll 1 stabilizes");
+    assertEquals(
+        ActionType.NONE, watcher3.pollOnce(t + 40_000L).action(), "Partial cfg poll 1 stabilizes");
     PollOutcome partialOutcome = watcher3.pollOnce(t + 41_000L);
     assertEquals(
         ActionType.REJECTED_INVALID_CONFIG,
@@ -2419,22 +2547,30 @@ public final class FluxTrayTest {
         partialOutcome.summary(),
         "Exact partial code/configs/ toast message");
     assertEquals(1, toasts3.size(), "Partial config emitted exactly 1 error toast");
-    assertEquals(ActionType.NONE, watcher3.pollOnce(t + 42_000L).action(), "Partial config latched");
+    assertEquals(
+        ActionType.NONE, watcher3.pollOnce(t + 42_000L).action(), "Partial config latched");
     assertEquals(1, toasts3.size(), "No toast spam on latched partial config");
 
-    // Emptying code/ waits full >= 25 s debounce before Restore STABLE.
+    // Emptying code/ (both ZIPs and code/configs/*.csv) waits full >= 25 s debounce before Restore
+    // STABLE.
     Files.deleteIfExists(corruptPkg);
     Files.deleteIfExists(validPkg);
-    assertEquals(ActionType.NONE, watcher3.pollOnce(t + 50_000L).action(), "Empty poll at +0s waits");
-    assertEquals(ActionType.NONE, watcher3.pollOnce(t + 52_000L).action(), "Empty poll at +2s waits");
-    assertEquals(ActionType.NONE, watcher3.pollOnce(t + 70_000L).action(), "Empty poll at +20s waits");
-    assertEquals(1, rio.restartCount(), "No accidental Restore STABLE before 25s debounce");
+    deleteCsvsInDir(partialConfigs);
+    assertEquals(
+        ActionType.NONE, watcher3.pollOnce(t + 50_000L).action(), "Empty poll at +0s waits");
+    assertEquals(
+        ActionType.NONE, watcher3.pollOnce(t + 52_000L).action(), "Empty poll at +2s waits");
+    assertEquals(
+        ActionType.NONE, watcher3.pollOnce(t + 70_000L).action(), "Empty poll at +20s waits");
+    assertEquals(1, rioServer.restartCount(), "No accidental Restore STABLE before 25s debounce");
     PollOutcome restored = watcher3.pollOnce(t + 75_000L);
     assertEquals(
         ActionType.RESTORED_STABLE,
         restored.action(),
         "Empty code/ triggers Restore STABLE after >= 25s debounce");
-    assertEquals(2, rio.restartCount(), "Robot restarted after 25s empty-code Restore STABLE");
+    assertEquals(
+        2, rioServer.restartCount(), "Robot restarted after 25s empty-code Restore STABLE");
+    audio.close();
   }
 
   private static void testFailedPullKeepsMentorAudio() throws Exception {
@@ -2445,9 +2581,9 @@ public final class FluxTrayTest {
     Files.createDirectories(logsDir);
     Files.createDirectories(dsDir);
 
-    MockRobotServer rio = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
-    rio.setRobotIdentityFile("FUEL");
-    rio.seedSimulatedMatchLogs("2026-11-20_18-00-00", "FUEL", "cafebabe");
+    MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setRobotIdentityFile("FUEL");
+    rioServer.seedSimulatedMatchLogs("2026-11-20_18-00-00", "FUEL", "cafebabe");
 
     byte[] realPcm = generateSinePcm16kHz(0.30, 520.0);
     MultiMicAudioRecorder audio =
@@ -2470,15 +2606,13 @@ public final class FluxTrayTest {
                 @Override
                 public void close() {}
               };
-            });
+            },
+            CLOCK);
 
     RobotSafetyLockout lockout = new RobotSafetyLockout();
-    BatteryAndRunManager runMgr =
-        new BatteryAndRunManager(
-            temp.resolve("hub"),
-            stateDir.resolve(BatteryAndRunManager.SYNCED_LEDGER_FILE_NAME),
-            lockout,
-            audio);
+    RunPullPipeline runMgr =
+        new RunPullPipeline(
+            temp.resolve("hub"), stateDir, lockout, audio, CLOCK, ZoneId.systemDefault(), null);
 
     long nowMs = Instant.parse("2026-11-20T18:01:00Z").toEpochMilli();
     audio.onRobotStateChanged(true, nowMs - 20_000L);
@@ -2486,27 +2620,35 @@ public final class FluxTrayTest {
     audio.onRobotStateChanged(false, nowMs - 5_000L);
 
     AtomicInteger downloadAttempts = new AtomicInteger(0);
-    RobotTransport flakyRobot =
-        new DelegatingRobotTransport(rio) {
+    RobotTransport flakyTransport =
+        new DelegatingRobotTransport(rioServer) {
           @Override
-          public Map<String, Path> downloadSelectedLogs(
-              List<RemoteLogEntry> entries, Path localDestinationDir) throws IOException {
+          public ExecResult get(
+              String remotePath, Path localTargetFile, String preCommand, Duration timeout)
+              throws IOException {
             if (downloadAttempts.incrementAndGet() == 1) {
-              throw new IOException("Simulated Wi-Fi drop mid-scp");
+              throw new IOException("Simulated Wi-Fi drop mid-ssh-stream");
             }
-            return super.downloadSelectedLogs(entries, localDestinationDir);
+            return super.get(remotePath, localTargetFile, preCommand, timeout);
           }
 
           @Override
-          public String captureSystemSnapshotRaw() throws IOException {
-            throw new IOException("Simulated non-fatal snapshot SSH timeout");
+          public ExecResult exec(String remoteCommand, byte[] stdin, Duration timeout)
+              throws IOException {
+            if (FluxSystemSnapshot.REMOTE_CAPTURE_SH_COMMAND.equals(remoteCommand)) {
+              throw new IOException("Simulated non-fatal snapshot SSH timeout");
+            }
+            return super.exec(remoteCommand, stdin, timeout);
           }
         };
+    RobotFileOps flakyRobot = new RobotFileOps(flakyTransport, lockout, CLOCK, false);
 
     boolean attempt1Failed = false;
     try {
-      runMgr.pullDriveSafeRunZip(
-          "attempt1", null, flakyRobot, dsDir, logsDir, nowMs, false, true, false);
+      runMgr.pullRun(
+          new PullOptions(
+              "attempt1", null, "", "", dsDir, logsDir, null, null, nowMs, false, true, false),
+          flakyRobot);
     } catch (IOException expected) {
       attempt1Failed = true;
     }
@@ -2517,16 +2659,31 @@ public final class FluxTrayTest {
     try (Stream<Path> s = Files.list(runMgr.pendingAudioSpoolDir())) {
       spooledDirs = s.filter(Files::isDirectory).toList();
     }
-    assertEquals(1, spooledDirs.size(), "Durable pending-audio spool kept Run 1 audio after failure");
+    assertEquals(
+        1, spooledDirs.size(), "Durable pending-audio spool kept Run 1 audio after failure");
     Path spooledWav = spooledDirs.get(0).resolve(MultiMicAudioRecorder.AUDIO_FILE_NAME);
     assertTrue(
         Files.isRegularFile(spooledWav) && Files.size(spooledWav) > 44L,
         "Spooled mentor-audio.wav exceeds 44-byte WAV header");
 
-    // Attempt 2 succeeds (even with non-fatal captureSystemSnapshotRaw throwing!) and packages audio.
+    // Attempt 2 succeeds (even with non-fatal captureSystemSnapshotRaw throwing!) and packages
+    // audio.
     CompletedRunBundle retryBundle =
-        runMgr.pullDriveSafeRunZip(
-            "attempt2", null, flakyRobot, dsDir, logsDir, nowMs + 2_000L, false, true, false);
+        runMgr.pullRun(
+            new PullOptions(
+                "attempt2",
+                null,
+                "",
+                "",
+                dsDir,
+                logsDir,
+                null,
+                null,
+                nowMs + 2_000L,
+                false,
+                true,
+                false),
+            flakyRobot);
     assertTrue(
         retryBundle != null && Files.isRegularFile(retryBundle.zipArchive()),
         "Retry pull succeeded even when captureSystemSnapshotRaw threw");
@@ -2536,7 +2693,9 @@ public final class FluxTrayTest {
     assertTrue(
         wavInZip.length > 44,
         "Retry ZIP contains full mentor-audio.wav > 44 bytes (got " + wavInZip.length + " bytes)");
-    String snapInZip = readZipEntryText(retryBundle.zipArchive(), "attempt2/system-snapshot.txt");
+    String snapInZip =
+        readZipEntryText(
+            retryBundle.zipArchive(), "attempt2/" + FluxContracts.SYSTEM_SNAPSHOT_FILENAME);
     assertTrue(
         snapInZip.contains("non-fatal"),
         "Non-fatal snapshot failure logged cleanly in system-snapshot.txt");
@@ -2546,6 +2705,7 @@ public final class FluxTrayTest {
       remainingSpool = s.filter(Files::isDirectory).toList();
     }
     assertEquals(0, remainingSpool.size(), "Spool deleted only after finished ZIP moved to logs/");
+    audio.close();
   }
 
   private static void testManualRestoreStablePullsLogsFirst() throws Exception {
@@ -2556,10 +2716,11 @@ public final class FluxTrayTest {
     Files.createDirectories(logsDir);
     Files.createDirectories(dsDir);
 
-    MockRobotServer rio = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
-    rio.setRobotIdentityFile("FUEL");
+    MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setRobotIdentityFile("FUEL");
     RobotSafetyLockout lockout = new RobotSafetyLockout();
-    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop");
+    RobotFileOps rio = rioServer.fileOps(lockout, CLOCK);
+    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop", CLOCK);
 
     Path cfg = createSampleFluxFigConfigs(temp.resolve("cfg"), "Drivetrain", 60.0);
     Path jar = writeMinimalJar(temp.resolve("stable.jar"), "STABLE_BASELINE_JAR");
@@ -2567,25 +2728,27 @@ public final class FluxTrayTest {
         PackageDeployer.createFluxPkgZip(
             temp.resolve("STABLE_roborio-2026_fluxpkg.zip"),
             new PackageManifest(
-                "STABLE_base", "roborio-2026", "STABLE", "1111111", false, configShaOf(cfg), "boris"),
+                "STABLE_base",
+                "roborio-2026",
+                "STABLE",
+                "1111111",
+                false,
+                configShaOf(cfg),
+                "boris"),
             jar,
             cfg);
     deployer.deployPackage(stablePkg, rio, true);
 
-    // Seed pending robot match logs that must be pulled BEFORE manual Restore STABLE mutates robot.
-    rio.seedSimulatedMatchLogs("2026-11-20_18-05-00", "FUEL", "cfg11111");
-    int opsBeforeRestore = rio.operationLog().size();
+    rioServer.seedSimulatedMatchLogs("2026-11-20_18-05-00", "FUEL", "cfg11111");
+    int opsBeforeRestore = rioServer.operationLog().size();
 
-    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null);
-    BatteryAndRunManager runMgr =
-        new BatteryAndRunManager(
-            temp.resolve("hub"),
-            stateDir.resolve(BatteryAndRunManager.SYNCED_LEDGER_FILE_NAME),
-            lockout,
-            audio);
+    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null, CLOCK);
+    RunPullPipeline runMgr =
+        new RunPullPipeline(
+            temp.resolve("hub"), stateDir, lockout, audio, CLOCK, ZoneId.systemDefault(), null);
 
-    try (FluxTrayMain.TrayActionCoordinator coordinator =
-        new FluxTrayMain.TrayActionCoordinator(
+    try (TrayController coordinator =
+        new TrayController(
             rio,
             deployer,
             runMgr,
@@ -2594,13 +2757,15 @@ public final class FluxTrayTest {
             dsDir,
             logsDir,
             stateDir.resolve("fluxtray.log"),
+            CLOCK,
             (lvl, title, msg) -> {},
-            busy -> {})) {
+            (status, host) -> {})) {
       coordinator.submitManualRestoreStable().get(5, TimeUnit.SECONDS);
     }
 
-    List<String> restoreOps = rio.operationLog().subList(opsBeforeRestore, rio.operationLog().size());
-    int pullIdx = indexOfPrefix(restoreOps, "downloadSelectedLogs:");
+    List<String> restoreOps =
+        rioServer.operationLog().subList(opsBeforeRestore, rioServer.operationLog().size());
+    int pullIdx = indexOfPrefix(restoreOps, "get:");
     int copyStableIdx = indexOfPrefix(restoreOps, "copyFile:jars/prev_stable.jar->");
     int restartIdx = indexOfPrefix(restoreOps, "restart:");
     assertTrue(
@@ -2612,6 +2777,7 @@ public final class FluxTrayTest {
       zips = s.filter(p -> p.getFileName().toString().endsWith(".zip")).toList();
     }
     assertEquals(1, zips.size(), "Manual Restore STABLE saved pending logs ZIP before restoring");
+    audio.close();
   }
 
   private static void testZipBuiltInTempBeforeMoveAndAudioFailureNotifies() throws Exception {
@@ -2622,26 +2788,56 @@ public final class FluxTrayTest {
     Files.createDirectories(logsDir);
     Files.createDirectories(dsDir);
 
-    MockRobotServer rio = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
-    rio.setRobotIdentityFile("FUEL");
-    rio.seedSimulatedMatchLogs("2026-11-20_18-10-00", "FUEL", "12345678");
+    MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setRobotIdentityFile("FUEL");
+    rioServer.seedSimulatedMatchLogs("2026-11-20_18-10-00", "FUEL", "12345678");
 
     RobotSafetyLockout lockout = new RobotSafetyLockout();
-    MultiMicAudioRecorder silentAudio = new MultiMicAudioRecorder(fmt -> null);
-    BatteryAndRunManager runMgr =
-        new BatteryAndRunManager(
+    RobotFileOps rio = rioServer.fileOps(lockout, CLOCK);
+    MultiMicAudioRecorder silentAudio = new MultiMicAudioRecorder(fmt -> null, CLOCK);
+    RunPullPipeline runMgr =
+        new RunPullPipeline(
             temp.resolve("hub"),
-            stateDir.resolve(BatteryAndRunManager.SYNCED_LEDGER_FILE_NAME),
+            stateDir,
             lockout,
-            silentAudio);
+            silentAudio,
+            CLOCK,
+            ZoneId.systemDefault(),
+            null);
 
     long sameSecondMs = Instant.parse("2026-11-20T18:10:05Z").toEpochMilli();
     CompletedRunBundle first =
-        runMgr.pullDriveSafeRunZip(
-            "runA", null, rio, dsDir, logsDir, sameSecondMs, false, false, false);
+        runMgr.pullRun(
+            new PullOptions(
+                "runA",
+                null,
+                "",
+                "",
+                dsDir,
+                logsDir,
+                null,
+                null,
+                sameSecondMs,
+                false,
+                false,
+                false),
+            rio);
     CompletedRunBundle second =
-        runMgr.pullDriveSafeRunZip(
-            "runB", null, rio, dsDir, logsDir, sameSecondMs, false, false, false);
+        runMgr.pullRun(
+            new PullOptions(
+                "runB",
+                null,
+                "",
+                "",
+                dsDir,
+                logsDir,
+                null,
+                null,
+                sameSecondMs,
+                false,
+                false,
+                false),
+            rio);
 
     assertTrue(
         !first.zipArchive().equals(second.zipArchive()),
@@ -2666,10 +2862,12 @@ public final class FluxTrayTest {
         new MultiMicAudioRecorder(
             fmt -> {
               throw new LineUnavailableException("USB headset mic disconnected");
-            });
+            },
+            CLOCK);
     failingAudio.setErrorListener(audioErrors::add);
     failingAudio.onRobotStateChanged(true, sameSecondMs);
-    assertTrue(!failingAudio.isMicAvailable(), "micAvailable is false after LineUnavailableException");
+    assertTrue(
+        !failingAudio.isMicAvailable(), "micAvailable is false after LineUnavailableException");
     assertTrue(
         audioErrors.size() == 1 && audioErrors.get(0).contains("USB headset mic disconnected"),
         "Audio failure listener notified loudly: " + audioErrors);
@@ -2694,22 +2892,27 @@ public final class FluxTrayTest {
 
                   @Override
                   public void close() {}
-                });
+                },
+            CLOCK);
     activeAudio.onRobotStateChanged(true, sameSecondMs);
     assertTrue(startedRead.await(3, TimeUnit.SECONDS), "Capture thread started");
     Path pcmPath = activeAudio.currentTempPcmFile();
-    assertTrue(pcmPath != null && Files.isRegularFile(pcmPath), "Temp .pcm file exists while recording");
+    assertTrue(
+        pcmPath != null && Files.isRegularFile(pcmPath), "Temp .pcm file exists while recording");
     activeAudio.close();
     assertTrue(!Files.exists(pcmPath), "Temp .pcm file deleted on close()/shutdown");
+    silentAudio.close();
+    failingAudio.close();
   }
 
   private static void testMalformedManifestFailsClosedAndRollbackChecksDeployCopy()
       throws Exception {
     Path temp = createTempDir("fluxtray-tray09-");
-    MockRobotServer rio = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
-    rio.setRobotIdentityFile("FUEL");
+    MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setRobotIdentityFile("FUEL");
     RobotSafetyLockout lockout = new RobotSafetyLockout();
-    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop");
+    RobotFileOps rio = rioServer.fileOps(lockout, CLOCK);
+    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop", CLOCK);
 
     Path validCfg = createSampleFluxFigConfigs(temp.resolve("valid-cfg"), "Drivetrain", 60.0);
     String validCfgSha = configShaOf(validCfg);
@@ -2725,7 +2928,6 @@ public final class FluxTrayTest {
             validCfg);
     deployer.deployPackage(stableZip, rio, true);
 
-    // Single-line JSON manifest parses EXPERIMENTAL + gitDirty=true and must NOT overwrite prev_stable.
     String singleLineExpManifest =
         "{\"packageName\":\"EXP_one_line\",\"targetPlatform\":\"roborio-2026\",\"channel\":\"EXPERIMENTAL\",\"gitSha\":\"9999999\",\"gitDirty\":true,\"configSha\":\""
             + validCfgSha
@@ -2737,10 +2939,9 @@ public final class FluxTrayTest {
     assertEquals("EXPERIMENTAL", expStamp.channel(), "Single-line manifest parsed EXPERIMENTAL");
     assertEquals(
         "STABLE_JAR_BASE",
-        readJarMarker(rio.rootDir().resolve("jars/prev_stable.jar")),
+        readJarMarker(rioServer.rootDir().resolve("jars/prev_stable.jar")),
         "Single-line dirty EXPERIMENTAL package must NOT overwrite prev_stable.jar");
 
-    // Malformed manifest missing channel/gitDirty/targetPlatform must fail closed (never default to STABLE).
     Path malformedManifestZip =
         createCustomFluxPkgZip(
             temp.resolve("malformed_manifest_fluxpkg.zip"),
@@ -2750,12 +2951,11 @@ public final class FluxTrayTest {
     boolean malformedBlocked = false;
     try {
       deployer.deployPackage(malformedManifestZip, rio, true);
-    } catch (IOException expected) {
+    } catch (PackageDeployer.PackageValidationException | IOException expected) {
       malformedBlocked = true;
     }
     assertTrue(malformedBlocked, "Malformed manifest missing required fields must fail closed");
 
-    // Package ZIP missing deploy/configs/parameters.csv must fail closed.
     Path noParamsCfg = temp.resolve("no-params-cfg");
     Files.createDirectories(noParamsCfg);
     Files.writeString(
@@ -2768,37 +2968,47 @@ public final class FluxTrayTest {
     boolean missingParamsBlocked = false;
     try {
       deployer.deployPackage(noParamsZip, rio, true);
-    } catch (IOException expected) {
+    } catch (PackageDeployer.PackageValidationException | IOException expected) {
       missingParamsBlocked = expected.getMessage().contains("parameters.csv");
     }
-    assertTrue(missingParamsBlocked, "Package without deploy/configs/parameters.csv must fail closed");
+    assertTrue(
+        missingParamsBlocked, "Package without deploy/configs/parameters.csv must fail closed");
 
-    // restoreStable and rollbackToSlot must fail loudly when copyRemoteDirectory returns false.
-    int restartsBefore = rio.restartCount();
-    RobotTransport failDeployCopyRobot =
-        new DelegatingRobotTransport(rio) {
+    int restartsBefore = rioServer.restartCount();
+    RobotTransport failDeployCopyTransport =
+        new DelegatingRobotTransport(rioServer) {
           @Override
-          public boolean copyRemoteDirectory(String fromRelativeDir, String toRelativeDir) {
-            return false;
+          public ExecResult exec(String remoteCommand, byte[] stdin, Duration timeout)
+              throws IOException {
+            if (remoteCommand != null
+                && remoteCommand.contains("cp -r ")
+                && remoteCommand.contains("echo COPIED")) {
+              return new ExecResult(0, "", "");
+            }
+            return super.exec(remoteCommand, stdin, timeout);
           }
         };
+    RobotFileOps failDeployCopyRobot =
+        new RobotFileOps(failDeployCopyTransport, lockout, CLOCK, false);
     boolean restoreFailed = false;
     try {
       deployer.restoreStable(failDeployCopyRobot);
     } catch (IOException expected) {
       restoreFailed = true;
     }
-    assertTrue(restoreFailed, "restoreStable must fail loudly when copyRemoteDirectory returns false");
+    assertTrue(
+        restoreFailed, "restoreStable must fail loudly when copyRemoteDirectory returns false");
     boolean slotFailed = false;
     try {
       deployer.rollbackToSlot(1, failDeployCopyRobot);
     } catch (IOException expected) {
       slotFailed = true;
     }
-    assertTrue(slotFailed, "rollbackToSlot must fail loudly when copyRemoteDirectory returns false");
+    assertTrue(
+        slotFailed, "rollbackToSlot must fail loudly when copyRemoteDirectory returns false");
     assertEquals(
         restartsBefore,
-        rio.restartCount(),
+        rioServer.restartCount(),
         "Robot must NOT restart when rollback deploy/ copy fails");
   }
 
@@ -2868,7 +3078,9 @@ public final class FluxTrayTest {
           for (Path file : walk.filter(Files::isRegularFile).sorted().toList()) {
             String rel = configDir.relativize(file).toString().replace('\\', '/');
             String entryName =
-                (!rel.contains("/") && rel.endsWith(".csv")) ? "deploy/configs/" + rel : "deploy/" + rel;
+                (!rel.contains("/") && rel.endsWith(".csv"))
+                    ? "deploy/configs/" + rel
+                    : "deploy/" + rel;
             zos.putNextEntry(new ZipEntry(entryName));
             Files.copy(file, zos);
             zos.closeEntry();
@@ -2953,138 +3165,6 @@ public final class FluxTrayTest {
     throw new AssertionError("Assertion failed (" + msg + "): did not throw IllegalStateException");
   }
 
-  private static class DelegatingRobotTransport implements RobotTransport {
-    private final RobotTransport delegate;
-
-    private DelegatingRobotTransport(RobotTransport delegate) {
-      this.delegate = delegate;
-    }
-
-    @Override
-    public String controllerPlatform() {
-      return delegate.controllerPlatform();
-    }
-
-    @Override
-    public String currentBootEpochId() {
-      return delegate.currentBootEpochId();
-    }
-
-    @Override
-    public boolean isReachable() {
-      return delegate.isReachable();
-    }
-
-    @Override
-    public RobotStateHeartbeat readRobotStateHeartbeat() throws IOException {
-      return delegate.readRobotStateHeartbeat();
-    }
-
-    @Override
-    public void assertRobotDisabledForTransfer(String operationName) throws IOException {
-      delegate.assertRobotDisabledForTransfer(operationName);
-    }
-
-    @Override
-    public String detectRobotIdentity() throws IOException {
-      return delegate.detectRobotIdentity();
-    }
-
-    @Override
-    public boolean isBootstrapAllowed() {
-      return delegate.isBootstrapAllowed();
-    }
-
-    @Override
-    public List<String> listRemoteCsvFiles(String remoteRelativeDir) throws IOException {
-      return delegate.listRemoteCsvFiles(remoteRelativeDir);
-    }
-
-    @Override
-    public String resolveActiveJarRemotePath() throws IOException {
-      return delegate.resolveActiveJarRemotePath();
-    }
-
-    @Override
-    public String readRemoteText(String remoteRelativePath) throws IOException {
-      return delegate.readRemoteText(remoteRelativePath);
-    }
-
-    @Override
-    public void writeRemoteText(String remoteRelativePath, String content) throws IOException {
-      delegate.writeRemoteText(remoteRelativePath, content);
-    }
-
-    @Override
-    public void uploadFile(Path localFile, String remoteRelativePath) throws IOException {
-      delegate.uploadFile(localFile, remoteRelativePath);
-    }
-
-    @Override
-    public void uploadFileAtomic(Path localFile, String remoteRelativePath) throws IOException {
-      delegate.uploadFileAtomic(localFile, remoteRelativePath);
-    }
-
-    @Override
-    public void replaceRemoteDirectoryAtomic(Path localDir, String remoteRelativeDir)
-        throws IOException {
-      delegate.replaceRemoteDirectoryAtomic(localDir, remoteRelativeDir);
-    }
-
-    @Override
-    public boolean copyRemoteFile(String fromRelativePath, String toRelativePath)
-        throws IOException {
-      return delegate.copyRemoteFile(fromRelativePath, toRelativePath);
-    }
-
-    @Override
-    public boolean copyRemoteDirectory(String fromRelativeDir, String toRelativeDir)
-        throws IOException {
-      return delegate.copyRemoteDirectory(fromRelativeDir, toRelativeDir);
-    }
-
-    @Override
-    public boolean remoteFileExists(String remoteRelativePath) throws IOException {
-      return delegate.remoteFileExists(remoteRelativePath);
-    }
-
-    @Override
-    public boolean deleteRemoteFile(String remoteRelativePath) throws IOException {
-      return delegate.deleteRemoteFile(remoteRelativePath);
-    }
-
-    @Override
-    public void restartRobotCode() throws IOException {
-      delegate.restartRobotCode();
-    }
-
-    @Override
-    public List<String> listRemoteLogFiles() throws IOException {
-      return delegate.listRemoteLogFiles();
-    }
-
-    @Override
-    public List<RemoteLogEntry> listRemoteLogEntries() throws IOException {
-      return delegate.listRemoteLogEntries();
-    }
-
-    @Override
-    public Map<String, Path> downloadAllLogs(Path localDestinationDir) throws IOException {
-      return delegate.downloadAllLogs(localDestinationDir);
-    }
-
-    @Override
-    public Map<String, Path> downloadSelectedLogs(
-        List<RemoteLogEntry> entries, Path localDestinationDir) throws IOException {
-      return delegate.downloadSelectedLogs(entries, localDestinationDir);
-    }
-
-    @Override
-    public String captureSystemSnapshotRaw() throws IOException {
-      return delegate.captureSystemSnapshotRaw();
-    }
-  }
-
   private static byte[] generateSinePcm16kHz(double seconds, double freqHz) {
     int samples = (int) Math.round(seconds * MultiMicAudioRecorder.SAMPLE_RATE_HZ);
     ByteBuffer buf = ByteBuffer.allocate(samples * 2).order(ByteOrder.LITTLE_ENDIAN);
@@ -3092,7 +3172,9 @@ public final class FluxTrayTest {
       short s =
           (short)
               Math.round(
-                  12_000.0 * Math.sin(2.0 * Math.PI * freqHz * i / MultiMicAudioRecorder.SAMPLE_RATE_HZ));
+                  12_000.0
+                      * Math.sin(
+                          2.0 * Math.PI * freqHz * i / MultiMicAudioRecorder.SAMPLE_RATE_HZ));
       buf.putShort(s);
     }
     return buf.array();
@@ -3109,7 +3191,8 @@ public final class FluxTrayTest {
 
   private static void performWsServerHandshake(Socket client) throws Exception {
     BufferedReader reader =
-        new BufferedReader(new InputStreamReader(client.getInputStream(), StandardCharsets.US_ASCII));
+        new BufferedReader(
+            new InputStreamReader(client.getInputStream(), StandardCharsets.US_ASCII));
     String key = "";
     String protocol = "v4.1.networktables.first.wpi.edu";
     String line;
@@ -3121,7 +3204,8 @@ public final class FluxTrayTest {
       }
     }
     String acceptSeed = key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-    byte[] sha1 = MessageDigest.getInstance("SHA-1").digest(acceptSeed.getBytes(StandardCharsets.US_ASCII));
+    byte[] sha1 =
+        MessageDigest.getInstance("SHA-1").digest(acceptSeed.getBytes(StandardCharsets.US_ASCII));
     String accept = Base64.getEncoder().encodeToString(sha1);
     String response =
         "HTTP/1.1 101 Switching Protocols\r\n"
@@ -3155,20 +3239,20 @@ public final class FluxTrayTest {
 
   private static void testInspectRobotCodeDistinguishesLegacyFromFlux2027() throws Exception {
     Path workDir = createTempDir("fluxtray-inspect-code-");
-    MockRobotServer robot = new MockRobotServer(workDir.resolve("mock-robot"), "roborio-2026");
+    MockRobotServer server = new MockRobotServer(workDir.resolve("mock-robot"), "roborio-2026");
+    RobotSafetyLockout lockout = new RobotSafetyLockout();
+    RobotFileOps robot = server.fileOps(lockout, CLOCK);
 
-    // Unreachable robot.
-    robot.setReachable(false);
+    server.setReachable(false);
     PackageDeployer.RobotCodeStatus unreachable = PackageDeployer.inspectRobotCode(robot);
     assertEquals(
         PackageDeployer.CodeGeneration.UNREACHABLE,
         unreachable.generation(),
         "Unreachable robot must report UNREACHABLE");
 
-    // Legacy / New_Robot: reachable, no /tmp/flux-robot-state, no deploy-stamp.json.
-    robot.setReachable(true);
-    robot.clearRobotStateFile();
-    robot.setRobotCommand("/usr/local/frc/JRE/bin/java -jar /home/lvuser/frcUserProgram.jar\n");
+    server.setReachable(true);
+    server.clearRobotStateFile();
+    server.setRobotCommand("/usr/local/frc/JRE/bin/java -jar /home/lvuser/frcUserProgram.jar\n");
     Path mockLogs = workDir.resolve("mock-robot").resolve("logs");
     Files.createDirectories(mockLogs);
     Files.write(mockLogs.resolve("akit_legacy.wpilog"), new byte[2048]);
@@ -3186,8 +3270,7 @@ public final class FluxTrayTest {
     assertEquals(1, legacy.diagnostics().wpilogCount(), "Legacy .wpilog count");
     assertEquals(1, legacy.diagnostics().hootCount(), "Legacy .hoot count");
 
-    // Unstamped 2027 Gradle deploy: heartbeat present, no deploy-stamp.json.
-    robot.setRobotStateFile(false, false, "FUEL");
+    server.setRobotStateFile(false, false, "FUEL");
     PackageDeployer.RobotCodeStatus unstamped = PackageDeployer.inspectRobotCode(robot);
     assertEquals(
         PackageDeployer.CodeGeneration.FLUX_2027_UNSTAMPED,
@@ -3195,14 +3278,13 @@ public final class FluxTrayTest {
         "Heartbeat present without deploy-stamp must report FLUX_2027_UNSTAMPED");
     assertTrue(!unstamped.isLegacyOrNonFlux(), "Unstamped 2027 code is not legacy");
 
-    // Full .fluxpkg.zip deploy: deploy-stamp.json present.
     Path pkgDir = createTempDir("fluxtray-inspect-pkg-");
-    Path cfgDir = createSampleFluxFigConfigs(pkgDir.resolve("configs"), "FUEL", 50.0);
+    Path cfgDir = createSampleFluxFigConfigs(pkgDir.resolve("configs"), "Drivetrain", 50.0);
     Path fakeJar = writeMinimalJar(pkgDir.resolve("Flux-RoboRIO-2027.jar"), "FAKE_JAR");
     Path pkgZip =
         PackageDeployer.createFluxPkgZip(
             pkgDir.resolve("STABLE_v2027.1.0_roborio-2026_fluxpkg.zip"),
-            new PackageDeployer.PackageManifest(
+            new PackageManifest(
                 "STABLE_v2027.1.0_roborio-2026",
                 "roborio-2026",
                 "STABLE",
@@ -3212,7 +3294,7 @@ public final class FluxTrayTest {
                 "test-laptop"),
             fakeJar,
             cfgDir);
-    PackageDeployer deployer = new PackageDeployer(new RobotSafetyLockout(), "test-laptop");
+    PackageDeployer deployer = new PackageDeployer(lockout, "test-laptop", CLOCK);
     deployer.deployPackage(pkgZip, robot, true);
     PackageDeployer.RobotCodeStatus packaged = PackageDeployer.inspectRobotCode(robot);
     assertEquals(
@@ -3224,42 +3306,52 @@ public final class FluxTrayTest {
   }
 
   private static void testHb08SshAsyncStdinLockoutExit42AndTimeout() throws Exception {
-    SshRobotTransport ssh =
-        new SshRobotTransport(List.of("127.0.0.1"), false, new RobotSafetyLockout(), false, null);
+    SshRobotTransport ssh = new SshRobotTransport(List.of("127.0.0.1"), false);
     byte[] largePayload = new byte[3 * 1024 * 1024];
     for (int i = 0; i < largePayload.length; i++) {
       largePayload[i] = (byte) (i & 0xFF);
     }
 
-    // Large (>2 MB) stdin payload with child exiting 42 early must not hang or mask lockout as Broken pipe.
+    // Large (>2 MB) stdin payload with child exiting 42 early must not hang or mask lockout as
+    // Broken pipe.
     long startMs = System.currentTimeMillis();
     SshRobotTransport.ProcessResult res =
         ssh.runLocalProcess(
-            List.of("/bin/sh", "-c", "echo 'LOCKOUT: state=ENABLED enabled=true fms=false' >&2; exit 42"),
+            List.of(
+                "/bin/sh",
+                "-c",
+                "echo 'LOCKOUT: state=ENABLED enabled=true fms=false' >&2; exit 42"),
             largePayload,
             Duration.ofSeconds(5));
     long elapsedMs = System.currentTimeMillis() - startMs;
     assertTrue(elapsedMs < 4_000L, "Early exit-42 child with 3 MB stdin must finish quickly");
     assertEquals(
-        SshRobotTransport.LOCKOUT_EXIT_CODE,
+        RobotFileOps.LOCKOUT_EXIT_CODE,
         res.exitCode(),
         "Exact exit code 42 preserved despite large unread stdin");
     assertTrue(
-        res.stderr().contains("LOCKOUT:"),
-        "Stderr lockout reason preserved: " + res.stderr());
+        res.stderr().contains("LOCKOUT:"), "Stderr lockout reason preserved: " + res.stderr());
 
+    SshRobotTransport exit42Transport =
+        new SshRobotTransport(
+            List.of("127.0.0.1"),
+            false,
+            (argv, stdin, timeout) ->
+                ssh.runLocalProcess(
+                    List.of("/bin/sh", "-c", "echo 'LOCKOUT: state=ENABLED' >&2; exit 42"),
+                    largePayload,
+                    Duration.ofSeconds(5)));
+    RobotFileOps exit42Ops =
+        new RobotFileOps(exit42Transport, new RobotSafetyLockout(), CLOCK, true);
     boolean threwLockout = false;
     try {
-      ssh.runCheckedResult(
-          List.of("/bin/sh", "-c", "echo 'LOCKOUT: state=ENABLED' >&2; exit 42"),
-          largePayload,
-          5L);
+      exit42Ops.readRemoteText("any.txt");
     } catch (IllegalStateException expected) {
       threwLockout = expected.getMessage().contains("LOCKOUT");
     }
     assertTrue(
         threwLockout,
-        "runCheckedResult must throw IllegalStateException LOCKOUT on exit 42 (never Broken pipe)");
+        "RobotFileOps must throw IllegalStateException LOCKOUT on exit 42 (never Broken pipe)");
 
     // Stalled child that ignores 3 MB stdin must abort promptly at timeout and terminate.
     long timeoutStartMs = System.currentTimeMillis();
@@ -3306,15 +3398,13 @@ public final class FluxTrayTest {
                 @Override
                 public void close() {}
               };
-            });
+            },
+            CLOCK);
 
     RobotSafetyLockout lockout = new RobotSafetyLockout();
-    BatteryAndRunManager runMgr =
-        new BatteryAndRunManager(
-            temp.resolve("hub"),
-            stateDir.resolve(BatteryAndRunManager.SYNCED_LEDGER_FILE_NAME),
-            lockout,
-            audio);
+    RunPullPipeline runMgr =
+        new RunPullPipeline(
+            temp.resolve("hub"), stateDir, lockout, audio, CLOCK, ZoneId.systemDefault(), null);
 
     long nowMs = Instant.parse("2026-11-20T18:30:00Z").toEpochMilli();
     audio.onRobotStateChanged(true, nowMs - 20_000L);
@@ -3323,35 +3413,46 @@ public final class FluxTrayTest {
     assertTrue(audio.isRecording(), "Audio recording active before pull");
 
     MockRobotServer baseRio = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
-    RobotTransport breakerOffRobot =
+    RobotTransport breakerOffTransport =
         new DelegatingRobotTransport(baseRio) {
           @Override
-          public void assertRobotDisabledForTransfer(String operationName) throws IOException {
-            throw new IOException("Robot breaker switched off: connection refused");
+          public ExecResult exec(String remoteCommand, byte[] stdin, Duration timeout)
+              throws IOException {
+            if (remoteCommand != null && remoteCommand.contains("HEARTBEAT_PRESENT=")) {
+              throw new IOException("Robot breaker switched off: connection refused");
+            }
+            return super.exec(remoteCommand, stdin, timeout);
           }
         };
+    RobotFileOps breakerOffRobot = new RobotFileOps(breakerOffTransport, lockout, CLOCK, false);
 
     boolean threwSsh = false;
     try {
-      runMgr.pullDriveSafeRunZip(
-          "breaker_off", null, breakerOffRobot, dsDir, logsDir, nowMs, false, true, false);
+      runMgr.pullRun(
+          new PullOptions(
+              "breaker_off", null, "", "", dsDir, logsDir, null, null, nowMs, false, true, false),
+          breakerOffRobot);
     } catch (IOException expected) {
       threwSsh = true;
     }
-    assertTrue(threwSsh, "pullDriveSafeRunZip must propagate SSH breaker-off failure");
-    assertTrue(!audio.isRecording(), "Capture must stop cleanly even when assertRobotDisabledForTransfer throws");
+    assertTrue(threwSsh, "pullRun must propagate SSH breaker-off failure");
+    assertTrue(
+        !audio.isRecording(),
+        "Capture must stop cleanly even when assertRobotDisabledForTransfer throws");
     List<Path> spooledDirs;
     try (Stream<Path> s = Files.list(runMgr.pendingAudioSpoolDir())) {
       spooledDirs = s.filter(Files::isDirectory).toList();
     }
-    assertEquals(1, spooledDirs.size(), "Durable spool must preserve mentor narration before SSH failure");
+    assertEquals(
+        1, spooledDirs.size(), "Durable spool must preserve mentor narration before SSH failure");
     Path spooledWav = spooledDirs.get(0).resolve(MultiMicAudioRecorder.AUDIO_FILE_NAME);
     assertTrue(
         Files.isRegularFile(spooledWav) && Files.size(spooledWav) > 44L,
         "Spooled mentor-audio.wav must exceed 44-byte WAV header");
     audio.close();
 
-    // Post-disable auto-stop timer must stop recording and spool automatically without any pull call.
+    // Post-disable auto-stop timer must stop recording and spool automatically without any pull
+    // call.
     Path autoSpoolDir = temp.resolve("auto-spool");
     MultiMicAudioRecorder timedAudio =
         new MultiMicAudioRecorder(
@@ -3380,6 +3481,7 @@ public final class FluxTrayTest {
                 public void close() {}
               };
             },
+            CLOCK,
             150L,
             MultiMicAudioRecorder.MAX_RECORDING_BYTES,
             MultiMicAudioRecorder.MAX_RECORDING_DURATION_MS);
@@ -3421,6 +3523,7 @@ public final class FluxTrayTest {
                   @Override
                   public void close() {}
                 },
+            CLOCK,
             15_000L,
             8192L,
             MultiMicAudioRecorder.MAX_RECORDING_DURATION_MS);
@@ -3438,7 +3541,8 @@ public final class FluxTrayTest {
         capSpooled = s.filter(Files::isDirectory).toList();
       }
       assertEquals(1, capSpooled.size(), "Capped recording must spool cleanly");
-      long cappedWavSize = Files.size(capSpooled.get(0).resolve(MultiMicAudioRecorder.AUDIO_FILE_NAME));
+      long cappedWavSize =
+          Files.size(capSpooled.get(0).resolve(MultiMicAudioRecorder.AUDIO_FILE_NAME));
       assertTrue(
           cappedWavSize == 44L + 8192L,
           "Capped WAV size must match header + cap (got " + cappedWavSize + ")");
@@ -3473,7 +3577,8 @@ public final class FluxTrayTest {
 
     List<String> errors = new CopyOnWriteArrayList<>();
     MultiMicAudioRecorder recorder =
-        new MultiMicAudioRecorder(fmt -> MultiMicAudioRecorder.wrapTargetDataLine(zeroReturningLine));
+        new MultiMicAudioRecorder(
+            fmt -> MultiMicAudioRecorder.wrapTargetDataLine(zeroReturningLine), CLOCK);
     recorder.setErrorListener(errors::add);
     try {
       long startMs = System.currentTimeMillis();
@@ -3482,8 +3587,10 @@ public final class FluxTrayTest {
         Thread.sleep(15L);
       }
       long elapsedMs = System.currentTimeMillis() - startMs;
-      assertTrue(!recorder.isCaptureThreadAlive(), "0-byte read spin capture thread must exit cleanly");
-      assertTrue(elapsedMs < 1_000L, "0-byte read spin must abort in < 1 s (got " + elapsedMs + " ms)");
+      assertTrue(
+          !recorder.isCaptureThreadAlive(), "0-byte read spin capture thread must exit cleanly");
+      assertTrue(
+          elapsedMs < 1_000L, "0-byte read spin must abort in < 1 s (got " + elapsedMs + " ms)");
       assertTrue(
           !errors.isEmpty() && errors.get(0).toLowerCase(Locale.ROOT).contains("0-byte"),
           "Error listener must be notified on 0-byte stall: " + errors);
@@ -3498,13 +3605,11 @@ public final class FluxTrayTest {
     Path srcFile = temp.resolve("sample_2560kb.wpilog");
     byte[] binaryData = new byte[2 * 1024 * 1024 + 513];
     for (int i = 0; i < binaryData.length; i++) {
-      // Mix all 256 byte values including invalid UTF-8 lead/continuation bytes (0xFF, 0xFE, 0x80).
       binaryData[i] = (byte) ((i * 31 + 0x80) & 0xFF);
     }
     Files.write(srcFile, binaryData);
 
-    SshRobotTransport ssh =
-        new SshRobotTransport(List.of("127.0.0.1"), false, new RobotSafetyLockout(), false, null);
+    SshRobotTransport ssh = new SshRobotTransport(List.of("127.0.0.1"), false);
     Path dstFile = temp.resolve("streamed.wpilog");
     SshRobotTransport.ProcessResult res =
         ssh.runLocalProcessToFile(
@@ -3514,12 +3619,12 @@ public final class FluxTrayTest {
             Duration.ofSeconds(10));
     assertEquals(0, res.exitCode(), "Streaming binary download must exit 0");
     assertEquals("", res.stdout(), "Streaming download must not decode stdout to UTF-8 String");
-    assertEquals(0, res.stdoutBytes().length, "Streaming download must not buffer stdout in byte[]");
+    assertEquals(
+        0, res.stdoutBytes().length, "Streaming download must not buffer stdout in byte[]");
     assertTrue(
         Arrays.equals(binaryData, Files.readAllBytes(dstFile)),
         "Streamed binary .wpilog must match source byte-for-byte");
 
-    // Non-zero exit (e.g., exit 42 lockout) must delete partial target file.
     Path failedDst = temp.resolve("failed.wpilog");
     SshRobotTransport.ProcessResult failRes =
         ssh.runLocalProcessToFile(
@@ -3528,30 +3633,37 @@ public final class FluxTrayTest {
             failedDst,
             Duration.ofSeconds(5));
     assertEquals(
-        SshRobotTransport.LOCKOUT_EXIT_CODE,
+        RobotFileOps.LOCKOUT_EXIT_CODE,
         failRes.exitCode(),
         "Streaming download must preserve exit 42");
-    assertTrue(
-        !Files.exists(failedDst),
-        "Partial target file must be deleted on non-zero exit");
+    assertTrue(!Files.exists(failedDst), "Partial target file must be deleted on non-zero exit");
   }
 
   private static void testHb12UpdaterOptInTimeoutSemVerTransientRetryAndWindowsQuoting()
       throws Exception {
-    // Auto-update must be OFF by default and strictly opt-in via --auto-update.
     String prevAutoProp = System.getProperty("flux.autoupdate");
     try {
       System.clearProperty("flux.autoupdate");
       assertTrue(
-          !FluxTrayMain.isAutoUpdateEnabled(new String[] {"--tray"}),
-          "Auto-update must be OFF by default for M1");
+          !FluxTrayMain.isAutoUpdateEnabled(FluxTrayCli.parse(new String[] {"--tray"})),
+          "Auto-update must be OFF by default");
       assertTrue(
-          FluxTrayMain.isAutoUpdateEnabled(new String[] {"--tray", "--auto-update"}),
+          FluxTrayMain.isAutoUpdateEnabled(
+              FluxTrayCli.parse(new String[] {"--tray", "--auto-update"})),
           "--auto-update must opt in");
+      System.setProperty("flux.autoupdate", "true");
       assertTrue(
           !FluxTrayMain.isAutoUpdateEnabled(
-              new String[] {"--tray", "--auto-update", "--no-auto-update"}),
-          "--no-auto-update must keep disabling auto-update");
+              FluxTrayCli.parse(new String[] {"--tray", "--no-auto-update"})),
+          "--no-auto-update must override -Dflux.autoupdate=true");
+      boolean conflictingAutoRejected = false;
+      try {
+        FluxTrayCli.parse(new String[] {"--tray", "--auto-update", "--no-auto-update"});
+      } catch (FluxTrayCli.CliUsageException expected) {
+        conflictingAutoRejected = true;
+      }
+      assertTrue(
+          conflictingAutoRejected, "Combining --auto-update and --no-auto-update must fail closed");
     } finally {
       if (prevAutoProp != null) {
         System.setProperty("flux.autoupdate", prevAutoProp);
@@ -3560,46 +3672,43 @@ public final class FluxTrayTest {
       }
     }
 
-    // SemVer suffixed-to-suffixed and +build metadata comparisons.
     assertTrue(
-        GitHubReleaseUpdater.isNewerVersion("2027.2.0-ct-handoff", "v2027.2.0-ct-handoff-2"),
+        ReleaseVersionHelper.isNewerVersion("2027.2.0-ct-handoff", "v2027.2.0-ct-handoff-2"),
         "Suffixed upgrade ct-handoff -> ct-handoff-2 must be detected as newer");
     assertTrue(
-        !GitHubReleaseUpdater.isNewerVersion("2027.2.0-ct-handoff-2", "v2027.2.0-ct-handoff"),
+        !ReleaseVersionHelper.isNewerVersion("2027.2.0-ct-handoff-2", "v2027.2.0-ct-handoff"),
         "Reverse suffixed downgrade must return false");
     assertTrue(
-        GitHubReleaseUpdater.isNewerVersion("2027.2.0-ct-handoff-2", "v2027.2.0-ct-handoff-10"),
+        ReleaseVersionHelper.isNewerVersion("2027.2.0-ct-handoff-2", "v2027.2.0-ct-handoff-10"),
         "Numeric prerelease token comparison must treat 10 > 2");
     assertTrue(
-        !GitHubReleaseUpdater.isNewerVersion("2027.2.0+build.1", "v2027.2.0+build.2"),
+        !ReleaseVersionHelper.isNewerVersion("2027.2.0+build.1", "v2027.2.0+build.2"),
         "+build metadata must be ignored for SemVer precedence");
     assertTrue(
-        !GitHubReleaseUpdater.isNewerVersion("2027.2.0", "v2027.2.0+build.99"),
+        !ReleaseVersionHelper.isNewerVersion("2027.2.0", "v2027.2.0+build.99"),
         "+build metadata must never trigger false upgrade on same core");
     assertTrue(
-        GitHubReleaseUpdater.isNewerVersion("2027.2.0+build.1", "v2027.2.1"),
+        ReleaseVersionHelper.isNewerVersion("2027.2.0+build.1", "v2027.2.1"),
         "Higher patch after stripping +build must be newer");
 
-    // extractArrayObjects must ignore "assets" inside JSON string values like release "body".
     String trickyJson =
-        "{\"tag_name\":\"v2027.3.0\",\"body\":\"Notes: \\\"assets\\\": [{\\\"name\\\":\\\"FluxTray.jar\\\",\\\"browser_download_url\\\":\\\"https://evil.invalid/bad.jar\\\"}]\",\"draft\":false,\"prerelease\":false,"
+        "{\"tag_name\":\"v2027.3.0\",\"body\":\"Notes: \\\"assets\\\":"
+            + " [{\\\"name\\\":\\\"FluxTray.jar\\\",\\\"browser_download_url\\\":\\\"https://evil.invalid/bad.jar\\\"}]\",\"draft\":false,\"prerelease\":false,"
             + "\"assets\":[{\"name\":\"FluxTray.jar\",\"browser_download_url\":\"https://good.invalid/FluxTray.jar\"},"
             + "{\"name\":\"FluxTray.jar.sha256\",\"browser_download_url\":\"https://good.invalid/FluxTray.jar.sha256\"}]}";
-    var parsed = GitHubReleaseUpdater.parseLatestReleaseJson(trickyJson);
+    var parsed = ReleaseVersionHelper.parseLatestReleaseJson(trickyJson);
     assertTrue(parsed.isPresent(), "Tricky release JSON must parse");
     assertEquals(
         "https://good.invalid/FluxTray.jar",
         parsed.get().jarDownloadUrl(),
         "Real top-level assets array must win over \"assets\" inside body string");
 
-    // Cross-origin redirect must NOT forward Authorization header.
     assertTrue(
         !GitHubReleaseUpdater.isSameOrigin(
             URI.create("https://api.github.com/repos/a/b"),
             URI.create("https://objects.githubusercontent.com/file")),
         "Different host must not be same origin");
 
-    // Real-process runJarSelfTest must enforce timeout without deadlocking on stdout read.
     Path temp = createTempDir("fluxtray-hb12-");
     Path hangingJava = temp.resolve("hanging-java.sh");
     Files.writeString(
@@ -3611,14 +3720,13 @@ public final class FluxTrayTest {
     Files.writeString(dummyJar, "DUMMY", StandardCharsets.UTF_8);
     long stStart = System.currentTimeMillis();
     boolean stPassed =
-        GitHubReleaseUpdater.runJarSelfTest(hangingJava, dummyJar, Duration.ofMillis(400));
+        UpdateSwapLauncher.runJarSelfTest(hangingJava, dummyJar, Duration.ofMillis(400));
     long stElapsed = System.currentTimeMillis() - stStart;
     assertTrue(!stPassed, "Hanging --self-test process must fail closed");
     assertTrue(
         stElapsed < 3_500L,
         "Hanging --self-test must time out promptly (elapsed=" + stElapsed + " ms)");
 
-    // Transient download IOException must NOT permanently latch lastFailedTag.
     Path oldJar = temp.resolve("FluxTray.jar");
     Files.writeString(oldJar, "OLD_JAR", StandardCharsets.UTF_8);
     Path validNewJar = temp.resolve("valid.jar");
@@ -3631,7 +3739,7 @@ public final class FluxTrayTest {
       zos.closeEntry();
     }
     byte[] jarBytes = Files.readAllBytes(validNewJar);
-    String sha = GitHubReleaseUpdater.sha256Hex(jarBytes);
+    String sha = ReleaseVersionHelper.sha256Hex(jarBytes);
     AtomicInteger jarDownloadAttempts = new AtomicInteger(0);
     GitHubReleaseUpdater.HttpGetPort flakyHttp =
         (url, accept, token, timeout) -> {
@@ -3639,8 +3747,8 @@ public final class FluxTrayTest {
             return new GitHubReleaseUpdater.HttpResult(
                 200,
                 ("{\"tag_name\":\"v2027.2.0-ct-handoff-2\",\"draft\":false,\"prerelease\":false,\"assets\":["
-                        + "{\"name\":\"FluxTray.jar\",\"browser_download_url\":\"https://api.example/jar\"},"
-                        + "{\"name\":\"FluxTray.jar.sha256\",\"browser_download_url\":\"https://api.example/sha\"}]}")
+                     + "{\"name\":\"FluxTray.jar\",\"browser_download_url\":\"https://api.example/jar\"},"
+                     + "{\"name\":\"FluxTray.jar.sha256\",\"browser_download_url\":\"https://api.example/sha\"}]}")
                     .getBytes(StandardCharsets.UTF_8));
           }
           if (url.endsWith("/sha")) {
@@ -3678,9 +3786,8 @@ public final class FluxTrayTest {
         retryOutcome.stagedForRestart(),
         "Subsequent update attempt after transient error must retry and succeed");
 
-    // Windows .cmd quoting with spaces, %, trailing backslash, -Dflux.* preservation, and self-clean.
     String winCmd =
-        GitHubReleaseUpdater.buildWindowsSwapScript(
+        UpdateSwapLauncher.buildWindowsSwapScript(
             4321L,
             Path.of("C:\\Users\\Jane 100% Doe\\FluxTray.jar"),
             Path.of("C:\\Users\\Jane 100% Doe\\FluxTray.jar.new"),
@@ -3692,8 +3799,7 @@ public final class FluxTrayTest {
         winCmd.contains("setlocal DisableDelayedExpansion"),
         "Windows swap script must disable delayed expansion");
     assertTrue(
-        winCmd.contains("Jane 100%% Doe"),
-        "Windows swap script must double % to %% in paths");
+        winCmd.contains("Jane 100%% Doe"), "Windows swap script must double % to %% in paths");
     assertTrue(
         winCmd.contains("\"G:\\My Drive\\100%% Team\\code\\\\\""),
         "Windows arg quoting must escape % and trailing backslash safely: " + winCmd);
@@ -3704,31 +3810,30 @@ public final class FluxTrayTest {
         winCmd.contains("del /F /Q \"%~f0\""),
         "Windows swap script must self-clean temp .cmd file");
     List<String> winLaunchCmd =
-        GitHubReleaseUpdater.buildWindowsHelperLaunchCommand(
+        UpdateSwapLauncher.buildWindowsHelperLaunchCommand(
             Path.of("C:\\Users\\Jane Doe\\AppData\\Local\\Temp\\fluxtray-apply.cmd"));
     assertTrue(
         winLaunchCmd.stream().noneMatch(a -> "start".equalsIgnoreCase(a)),
         "Windows helper launcher must not use cmd /c start /B");
 
-    // Upgraded offline --self-test must pass cleanly.
-    FluxTrayMain.runSelfTest();
+    FluxTrayMain.runSelfTest(CLOCK);
   }
 
   private static void testHb13SingleInstanceLockContentionAndRelease() throws Exception {
     Path temp = createTempDir("fluxtray-hb13-");
-    Path lockFile = temp.resolve(FluxTrayMain.SingleInstanceLock.LOCK_FILE_NAME);
+    Path lockFile = temp.resolve(TrayUi.SingleInstanceLock.LOCK_FILE_NAME);
 
-    var firstOpt = FluxTrayMain.SingleInstanceLock.tryAcquire(lockFile);
+    var firstOpt = TrayUi.SingleInstanceLock.tryAcquire(lockFile);
     assertTrue(firstOpt.isPresent(), "First single-instance lock acquisition must succeed");
-    try (FluxTrayMain.SingleInstanceLock first = firstOpt.get()) {
+    try (TrayUi.SingleInstanceLock first = firstOpt.get()) {
       assertEquals(lockFile, first.lockFile(), "Lock file path matches requested stateDir lock");
-      var secondOpt = FluxTrayMain.SingleInstanceLock.tryAcquire(lockFile);
+      var secondOpt = TrayUi.SingleInstanceLock.tryAcquire(lockFile);
       assertTrue(
           secondOpt.isEmpty(),
           "Second single-instance lock acquisition on same lock file must fail cleanly");
     }
 
-    var thirdOpt = FluxTrayMain.SingleInstanceLock.tryAcquire(lockFile);
+    var thirdOpt = TrayUi.SingleInstanceLock.tryAcquire(lockFile);
     assertTrue(thirdOpt.isPresent(), "Lock must be re-acquirable after clean release");
     thirdOpt.get().close();
   }
@@ -3741,9 +3846,9 @@ public final class FluxTrayTest {
     Files.createDirectories(logsDir);
     Files.createDirectories(dsDir);
 
-    MockRobotServer rio = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
-    rio.setRobotIdentityFile("FUEL");
-    rio.seedSimulatedMatchLogs("2026-11-20_19-00-00", "FUEL", "feedface");
+    MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setRobotIdentityFile("FUEL");
+    rioServer.seedSimulatedMatchLogs("2026-11-20_19-00-00", "FUEL", "feedface");
 
     byte[] realPcm = generateSinePcm16kHz(0.20, 440.0);
     MultiMicAudioRecorder audio =
@@ -3766,7 +3871,8 @@ public final class FluxTrayTest {
                 @Override
                 public void close() {}
               };
-            });
+            },
+            CLOCK);
 
     long nowMs = Instant.parse("2026-11-20T19:00:30Z").toEpochMilli();
     audio.onRobotStateChanged(true, nowMs - 20_000L);
@@ -3785,24 +3891,26 @@ public final class FluxTrayTest {
       assertTrue(!Files.isReadable(lockedDs), "Locked .dslog must be unreadable in test");
 
       RobotSafetyLockout lockout = new RobotSafetyLockout();
-      BatteryAndRunManager runMgr =
-          new BatteryAndRunManager(
-              temp.resolve("hub"),
-              stateDir.resolve(BatteryAndRunManager.SYNCED_LEDGER_FILE_NAME),
-              lockout,
-              audio);
+      RobotFileOps rio = rioServer.fileOps(lockout, CLOCK);
+      RunPullPipeline runMgr =
+          new RunPullPipeline(
+              temp.resolve("hub"), stateDir, lockout, audio, CLOCK, ZoneId.systemDefault(), null);
       CompletedRunBundle bundle =
-          runMgr.pullDriveSafeRunZip(
-              "hb14_run", null, rio, dsDir, logsDir, nowMs, false, true, false);
+          runMgr.pullRun(
+              new PullOptions(
+                  "hb14_run", null, "", "", dsDir, logsDir, null, null, nowMs, false, true, false),
+              rio);
       assertTrue(
           bundle != null && Files.isRegularFile(bundle.zipArchive()),
           "Pull must succeed despite locked active .dslog");
       byte[] wavBytes =
-          readZipEntryBytes(bundle.zipArchive(), "hb14_run/" + MultiMicAudioRecorder.AUDIO_FILE_NAME);
+          readZipEntryBytes(
+              bundle.zipArchive(), "hb14_run/" + MultiMicAudioRecorder.AUDIO_FILE_NAME);
       assertTrue(wavBytes.length > 44, "Audio preserved when locked .dslog is skipped");
       String wpilog =
           readZipEntryText(bundle.zipArchive(), "hb14_run/akit_2026-11-20_19-00-00.wpilog");
-      assertTrue(wpilog.contains("WPILOG_SIMULATED"), ".wpilog intact when locked .dslog is skipped");
+      assertTrue(
+          wpilog.contains("WPILOG_SIMULATED"), ".wpilog intact when locked .dslog is skipped");
       String unlockedContent =
           readZipEntryText(bundle.zipArchive(), "hb14_run/2026_11_20_19_00_00.dslog");
       assertEquals("UNLOCKED_DSLOG", unlockedContent, "Unlocked .dslog still bundled");
@@ -3814,8 +3922,7 @@ public final class FluxTrayTest {
       }
     } finally {
       Files.setPosixFilePermissions(
-          lockedDs,
-          Set.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
+          lockedDs, Set.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
       audio.close();
     }
   }
@@ -3831,13 +3938,13 @@ public final class FluxTrayTest {
     Files.createDirectories(logsDir);
     Files.createDirectories(dsDir);
 
-    MockRobotServer rio = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
-    rio.setRobotIdentityFile("FUEL");
-    rio.setReachable(false);
+    MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setRobotIdentityFile("FUEL");
+    rioServer.setReachable(false);
 
     AtomicInteger reachableProbes = new AtomicInteger(0);
-    RobotTransport countingRobot =
-        new DelegatingRobotTransport(rio) {
+    RobotTransport countingTransport =
+        new DelegatingRobotTransport(rioServer) {
           @Override
           public boolean isReachable() {
             reachableProbes.incrementAndGet();
@@ -3855,14 +3962,12 @@ public final class FluxTrayTest {
         cfg);
 
     RobotSafetyLockout lockout = new RobotSafetyLockout();
-    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null);
-    BatteryAndRunManager runMgr =
-        new BatteryAndRunManager(
-            temp.resolve("hub"),
-            stateDir.resolve(BatteryAndRunManager.SYNCED_LEDGER_FILE_NAME),
-            lockout,
-            audio);
-    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop");
+    RobotFileOps countingRobot = new RobotFileOps(countingTransport, lockout, CLOCK, false);
+    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null, CLOCK);
+    RunPullPipeline runMgr =
+        new RunPullPipeline(
+            temp.resolve("hub"), stateDir, lockout, audio, CLOCK, ZoneId.systemDefault(), null);
+    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop", CLOCK);
     DriveWatcher watcher =
         new DriveWatcher(
             codeDir,
@@ -3874,7 +3979,8 @@ public final class FluxTrayTest {
             lockout,
             (lvl, title, msg) -> {},
             stateDir,
-            DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS);
+            DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
+            null);
 
     long baseMs = 1_763_660_000_000L;
     for (int i = 0; i < 20; i++) {
@@ -3887,13 +3993,15 @@ public final class FluxTrayTest {
         "20 unreachable polls must extract pending ZIP at most once");
     assertTrue(
         reachableProbes.get() <= 5,
-        "Exponential backoff must bound unreachable probes over 20s (got " + reachableProbes.get() + ")");
+        "Exponential backoff must bound unreachable probes over 20s (got "
+            + reachableProbes.get()
+            + ")");
 
-    // Once robot reconnects and backoff resets, next poll deploys without re-extracting for validation.
-    rio.setReachable(true);
+    rioServer.setReachable(true);
     watcher.resetUnreachableBackoff();
     PollOutcome deployed = watcher.pollOnce(baseMs + 21_000L);
-    assertEquals(ActionType.DEPLOYED_PACKAGE, deployed.action(), "Package deploys once robot returns");
+    assertEquals(
+        ActionType.DEPLOYED_PACKAGE, deployed.action(), "Package deploys once robot returns");
     assertEquals(
         1,
         watcher.packageValidationExtractCount(),
@@ -3914,25 +4022,32 @@ public final class FluxTrayTest {
           return new SshRobotTransport.ProcessResult(0, "OK\n", "");
         };
     RobotSafetyLockout lockout = new RobotSafetyLockout();
-    SshRobotTransport transport =
-        new SshRobotTransport(
-            List.of("10.104.13.2"), false, lockout, false, "/tmp/flux-robot-state", stubRunner);
+    SshRobotTransport sshTransport =
+        new SshRobotTransport(List.of("10.104.13.2"), false, stubRunner);
+    RobotFileOps transport =
+        new RobotFileOps(
+            sshTransport, lockout, CLOCK, false, FluxContracts.ROBOT_STATE_HEARTBEAT_REMOTE_PATH);
 
-    // Absent heartbeat + ROBOT_JVM_RUNNING=0 (crash-booted robot): recovery transfer MUST proceed.
-    probeResponse.set("REMOTE_EPOCH_SEC=" + remoteNowSec + "\nROBOT_JVM_RUNNING=0\nHEARTBEAT_PRESENT=0\n");
+    probeResponse.set(
+        "REMOTE_EPOCH_SEC=" + remoteNowSec + "\nROBOT_JVM_RUNNING=0\nHEARTBEAT_PRESENT=0\n");
     transport.assertRobotDisabledForTransfer("crashRecoveryAbsent");
 
-    // Stale heartbeat + ROBOT_JVM_RUNNING=0: recovery transfer MUST proceed.
     probeResponse.set(
         "REMOTE_EPOCH_SEC="
             + remoteNowSec
-            + "\nROBOT_JVM_RUNNING=0\nHEARTBEAT_PRESENT=1\nSTATE=DISABLED\nENABLED=false\nFMS=false\nEPOCH_MS="
+            + "\n"
+            + "ROBOT_JVM_RUNNING=0\n"
+            + "HEARTBEAT_PRESENT=1\n"
+            + "STATE=DISABLED\n"
+            + "ENABLED=false\n"
+            + "FMS=false\n"
+            + "EPOCH_MS="
             + ((remoteNowSec - 30L) * 1_000L)
-            + "\n");
+            + "\nROBOT_ID=FUEL\n");
     transport.assertRobotDisabledForTransfer("crashRecoveryStale");
 
-    // Absent heartbeat + ROBOT_JVM_RUNNING=1 (live non-Flux JVM): MUST still fail closed.
-    probeResponse.set("REMOTE_EPOCH_SEC=" + remoteNowSec + "\nROBOT_JVM_RUNNING=1\nHEARTBEAT_PRESENT=0\n");
+    probeResponse.set(
+        "REMOTE_EPOCH_SEC=" + remoteNowSec + "\nROBOT_JVM_RUNNING=1\nHEARTBEAT_PRESENT=0\n");
     boolean blockedLiveAbsent = false;
     try {
       transport.assertRobotDisabledForTransfer("liveJvmAbsent");
@@ -3941,13 +4056,18 @@ public final class FluxTrayTest {
     }
     assertTrue(blockedLiveAbsent, "Absent heartbeat with live robot JVM must still fail closed");
 
-    // Stale heartbeat + ROBOT_JVM_RUNNING=1: MUST still fail closed.
     probeResponse.set(
         "REMOTE_EPOCH_SEC="
             + remoteNowSec
-            + "\nROBOT_JVM_RUNNING=1\nHEARTBEAT_PRESENT=1\nSTATE=DISABLED\nENABLED=false\nFMS=false\nEPOCH_MS="
+            + "\n"
+            + "ROBOT_JVM_RUNNING=1\n"
+            + "HEARTBEAT_PRESENT=1\n"
+            + "STATE=DISABLED\n"
+            + "ENABLED=false\n"
+            + "FMS=false\n"
+            + "EPOCH_MS="
             + ((remoteNowSec - 30L) * 1_000L)
-            + "\n");
+            + "\nROBOT_ID=FUEL\n");
     boolean blockedLiveStale = false;
     try {
       transport.assertRobotDisabledForTransfer("liveJvmStale");
@@ -3956,13 +4076,18 @@ public final class FluxTrayTest {
     }
     assertTrue(blockedLiveStale, "Stale heartbeat with live robot JVM must still fail closed");
 
-    // Fresh ENABLED heartbeat: ALWAYS blocked even if ROBOT_JVM_RUNNING=0 were somehow spoofed.
     probeResponse.set(
         "REMOTE_EPOCH_SEC="
             + remoteNowSec
-            + "\nROBOT_JVM_RUNNING=0\nHEARTBEAT_PRESENT=1\nSTATE=ENABLED\nENABLED=true\nFMS=false\nEPOCH_MS="
+            + "\n"
+            + "ROBOT_JVM_RUNNING=0\n"
+            + "HEARTBEAT_PRESENT=1\n"
+            + "STATE=ENABLED\n"
+            + "ENABLED=true\n"
+            + "FMS=false\n"
+            + "EPOCH_MS="
             + (remoteNowSec * 1_000L)
-            + "\n");
+            + "\nROBOT_ID=FUEL\n");
     boolean blockedFreshEnabled = false;
     try {
       transport.assertRobotDisabledForTransfer("freshEnabled");
@@ -3971,17 +4096,17 @@ public final class FluxTrayTest {
     }
     assertTrue(blockedFreshEnabled, "Fresh ENABLED heartbeat must always block transfers");
 
-    // Inline guard script must contain the /proc/[0-9]*/comm crash-recovery check and stay valid POSIX sh.
     String inlineGuard = transport.buildInlineHeartbeatGuard();
     assertTrue(
         inlineGuard.contains("/proc/[0-9]*/comm") && inlineGuard.contains("_jvm"),
         "Inline guard must check /proc/[0-9]*/comm for running Java processes");
     SshRobotTransport.ProcessResult syntaxCheck =
-        transport.runLocalProcess(
+        sshTransport.runLocalProcess(
             List.of("/bin/sh", "-n", "-c", inlineGuard + " && echo OK"),
             null,
             Duration.ofSeconds(5));
-    assertEquals(0, syntaxCheck.exitCode(), "Inline heartbeat guard must pass POSIX sh -n syntax check");
+    assertEquals(
+        0, syntaxCheck.exitCode(), "Inline heartbeat guard must pass POSIX sh -n syntax check");
   }
 
   private static void testPreDeployAndPreRestoreLogPullFailureIsNonFatalExceptLockout()
@@ -3995,30 +4120,33 @@ public final class FluxTrayTest {
     Files.createDirectories(logsDir);
     Files.createDirectories(dsDir);
 
-    MockRobotServer rio = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
-    rio.setRobotIdentityFile("FUEL");
-    rio.seedSimulatedMatchLogs("2026-11-21_12-00-00", "FUEL", "cafebabe");
+    MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setRobotIdentityFile("FUEL");
+    rioServer.seedSimulatedMatchLogs("2026-11-21_12-00-00", "FUEL", "cafebabe");
 
     AtomicBoolean failDownloadIo = new AtomicBoolean(true);
     AtomicBoolean failListLockout = new AtomicBoolean(false);
-    RobotTransport flakyLogRobot =
-        new DelegatingRobotTransport(rio) {
+    RobotTransport flakyLogTransport =
+        new DelegatingRobotTransport(rioServer) {
           @Override
-          public List<RobotTransport.RemoteLogEntry> listRemoteLogEntries() throws IOException {
-            if (failListLockout.get()) {
+          public ExecResult exec(String remoteCommand, byte[] stdin, Duration timeout)
+              throws IOException {
+            if (failListLockout.get()
+                && remoteCommand != null
+                && remoteCommand.contains("seen_roots='|'")) {
               throw new IllegalStateException("LOCKOUT [/tmp/flux-robot-state]: Robot is ENABLED");
             }
-            return super.listRemoteLogEntries();
+            return super.exec(remoteCommand, stdin, timeout);
           }
 
           @Override
-          public Map<String, Path> downloadSelectedLogs(
-              List<RobotTransport.RemoteLogEntry> entries, Path localDestinationDir)
+          public ExecResult get(
+              String remotePath, Path localTargetFile, String preCommand, Duration timeout)
               throws IOException {
             if (failDownloadIo.get()) {
               throw new IOException("Simulated Drive/SSH log download failure");
             }
-            return super.downloadSelectedLogs(entries, localDestinationDir);
+            return super.get(remotePath, localTargetFile, preCommand, timeout);
           }
         };
 
@@ -4033,14 +4161,12 @@ public final class FluxTrayTest {
         cfg);
 
     RobotSafetyLockout lockout = new RobotSafetyLockout();
-    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null);
-    BatteryAndRunManager runMgr =
-        new BatteryAndRunManager(
-            temp.resolve("hub"),
-            stateDir.resolve(BatteryAndRunManager.SYNCED_LEDGER_FILE_NAME),
-            lockout,
-            audio);
-    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop");
+    RobotFileOps flakyLogRobot = new RobotFileOps(flakyLogTransport, lockout, CLOCK, false);
+    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null, CLOCK);
+    RunPullPipeline runMgr =
+        new RunPullPipeline(
+            temp.resolve("hub"), stateDir, lockout, audio, CLOCK, ZoneId.systemDefault(), null);
+    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop", CLOCK);
     List<String> notifications = new CopyOnWriteArrayList<>();
     DriveWatcher watcher =
         new DriveWatcher(
@@ -4053,7 +4179,8 @@ public final class FluxTrayTest {
             lockout,
             (lvl, title, msg) -> notifications.add(lvl + ":" + title + ":" + msg),
             stateDir,
-            DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS);
+            DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
+            null);
 
     long baseMs = 1_763_660_100_000L;
     watcher.pollOnce(baseMs);
@@ -4066,10 +4193,9 @@ public final class FluxTrayTest {
         notifications.stream().anyMatch(n -> n.contains("Pre-Deploy Log Pull Skipped")),
         "Warning toast must be emitted when pre-deploy log pull is skipped");
 
-    // Manual Restore STABLE must also succeed when pre-restore log pull throws IOException.
-    int restartsBeforeRestore = rio.restartCount();
-    try (FluxTrayMain.TrayActionCoordinator coord =
-        new FluxTrayMain.TrayActionCoordinator(
+    int restartsBeforeRestore = rioServer.restartCount();
+    try (TrayController coord =
+        new TrayController(
             flakyLogRobot,
             deployer,
             runMgr,
@@ -4078,19 +4204,20 @@ public final class FluxTrayTest {
             dsDir,
             logsDir,
             stateDir.resolve("fluxtray.log"),
+            CLOCK,
             (lvl, title, msg) -> notifications.add(lvl + ":" + title + ":" + msg),
-            busy -> {})) {
+            (status, host) -> {})) {
       coord.submitManualRestoreStable().get(5, TimeUnit.SECONDS);
     }
     assertEquals(
         restartsBeforeRestore + 1,
-        rio.restartCount(),
-        "Manual Restore STABLE must still restore prev_stable and restart despite log pull IOException");
+        rioServer.restartCount(),
+        "Manual Restore STABLE must still restore prev_stable and restart despite log pull"
+            + " IOException");
     assertTrue(
         notifications.stream().anyMatch(n -> n.contains("Pre-Restore Log Pull Skipped")),
         "Warning toast must be emitted when pre-restore log pull is skipped");
 
-    // Safety LOCKOUT during pre-deploy log pull MUST still abort the deploy.
     failDownloadIo.set(false);
     failListLockout.set(true);
     writeMinimalJar(jar, "LOCKOUT_TEST_JAR");
@@ -4118,23 +4245,22 @@ public final class FluxTrayTest {
           String script = argv.get(argv.size() - 1);
           capturedScript.set(script);
           return new SshRobotTransport.ProcessResult(
-              0, "INT=285|450\nUSB=1|14800|15200\nWPI=3|4096\nHOOT=0|0\nPID=4321\nUP=up 5 min\n", "");
+              0,
+              "INT=285|450\nUSB=1|14800|15200\nWPI=3|4096\nHOOT=0|0\nPID=4321\nUP=up 5 min\n",
+              "");
         };
-    SshRobotTransport transport =
-        new SshRobotTransport(List.of("10.104.13.2"), false, null, false, runner);
-    RobotTransport.RobotDiagnostics diag = transport.readDiagnostics();
+    SshRobotTransport sshTransport = new SshRobotTransport(List.of("10.104.13.2"), false, runner);
+    RobotFileOps ops = new RobotFileOps(sshTransport, null, CLOCK, false);
+    RobotFileOps.RobotDiagnostics diag = ops.readDiagnostics();
     assertTrue(
-        !capturedScript.get().contains("df -Pm"),
-        "readDiagnostics must not use GNU-only df -Pm");
+        !capturedScript.get().contains("df -Pm"), "readDiagnostics must not use GNU-only df -Pm");
     assertTrue(
-        capturedScript.get().contains("df -k "),
-        "readDiagnostics must use BusyBox-safe df -k");
+        capturedScript.get().contains("df -k "), "readDiagnostics must use BusyBox-safe df -k");
     assertEquals(285L, diag.internalFreeMb(), "Parsed internal free MB");
     assertEquals(450L, diag.internalTotalMb(), "Parsed internal total MB");
     assertTrue(diag.usbMounted(), "Parsed USB mounted flag");
     assertEquals(14800L, diag.usbFreeMb(), "Parsed USB free MB");
 
-    // Verify wrapped 2-line BusyBox df -k output executes cleanly under real /bin/sh + awk.
     String awkTest =
         "printf 'Filesystem 1K-blocks Used Available Use%% Mounted on\\n"
             + "/dev/ubi0_0\\n"
@@ -4143,7 +4269,8 @@ public final class FluxTrayTest {
             + "{if(dev==\"\"){dev=$1}; avail=int($(NF-2)/1024); tot=int($(NF-4)/1024); "
             + "printf \"%s|%d|%d\\n\", dev, avail, tot; exit}'";
     SshRobotTransport.ProcessResult awkRes =
-        transport.runLocalProcess(List.of("/bin/sh", "-c", awkTest), null, Duration.ofSeconds(5));
+        sshTransport.runLocalProcess(
+            List.of("/bin/sh", "-c", awkTest), null, Duration.ofSeconds(5));
     assertEquals(0, awkRes.exitCode(), "Wrapped BusyBox df -k awk parser exits 0");
     assertEquals("/dev/ubi0_0|400|500", awkRes.stdout().trim(), "Wrapped BusyBox df -k parses MB");
   }
@@ -4174,129 +4301,32 @@ public final class FluxTrayTest {
     chassis3.setReachable(true);
 
     AtomicReference<MockRobotServer> activeRobot = new AtomicReference<>(fuel);
-    RobotTransport switchableRobot =
-        new RobotTransport() {
-          @Override
-          public String controllerPlatform() {
-            return activeRobot.get().controllerPlatform();
-          }
+    RobotTransport switchableTransport = new DelegatingRobotTransport(activeRobot::get);
 
-          @Override
-          public String currentBootEpochId() {
-            return activeRobot.get().currentBootEpochId();
-          }
-
-          @Override
-          public boolean isReachable() {
-            return activeRobot.get().isReachable();
-          }
-
-          @Override
-          public void assertRobotDisabledForTransfer(String operationName) throws IOException {
-            activeRobot.get().assertRobotDisabledForTransfer(operationName);
-          }
-
-          @Override
-          public String readRemoteText(String remoteRelativePath) throws IOException {
-            return activeRobot.get().readRemoteText(remoteRelativePath);
-          }
-
-          @Override
-          public void writeRemoteText(String remoteRelativePath, String content) throws IOException {
-            activeRobot.get().writeRemoteText(remoteRelativePath, content);
-          }
-
-          @Override
-          public void uploadFile(Path localFile, String remoteRelativePath) throws IOException {
-            activeRobot.get().uploadFile(localFile, remoteRelativePath);
-          }
-
-          @Override
-          public void uploadFileAtomic(Path localFile, String remoteRelativePath) throws IOException {
-            activeRobot.get().uploadFileAtomic(localFile, remoteRelativePath);
-          }
-
-          @Override
-          public void replaceRemoteDirectoryAtomic(Path localDir, String remoteRelativeDir)
-              throws IOException {
-            activeRobot.get().replaceRemoteDirectoryAtomic(localDir, remoteRelativeDir);
-          }
-
-          @Override
-          public boolean copyRemoteFile(String fromRelativePath, String toRelativePath)
-              throws IOException {
-            return activeRobot.get().copyRemoteFile(fromRelativePath, toRelativePath);
-          }
-
-          @Override
-          public boolean copyRemoteDirectory(String fromRelativeDir, String toRelativeDir)
-              throws IOException {
-            return activeRobot.get().copyRemoteDirectory(fromRelativeDir, toRelativeDir);
-          }
-
-          @Override
-          public boolean remoteFileExists(String remoteRelativePath) throws IOException {
-            return activeRobot.get().remoteFileExists(remoteRelativePath);
-          }
-
-          @Override
-          public boolean deleteRemoteFile(String remoteRelativePath) throws IOException {
-            return activeRobot.get().deleteRemoteFile(remoteRelativePath);
-          }
-
-          @Override
-          public void restartRobotCode() throws IOException {
-            activeRobot.get().restartRobotCode();
-          }
-
-          @Override
-          public List<String> listRemoteLogFiles() throws IOException {
-            return activeRobot.get().listRemoteLogFiles();
-          }
-
-          @Override
-          public List<RemoteLogEntry> listRemoteLogEntries() throws IOException {
-            return activeRobot.get().listRemoteLogEntries();
-          }
-
-          @Override
-          public Map<String, Path> downloadAllLogs(Path localDestinationDir) throws IOException {
-            return activeRobot.get().downloadAllLogs(localDestinationDir);
-          }
-
-          @Override
-          public Map<String, Path> downloadSelectedLogs(
-              List<RemoteLogEntry> entries, Path localDestinationDir) throws IOException {
-            return activeRobot.get().downloadSelectedLogs(entries, localDestinationDir);
-          }
-
-          @Override
-          public String captureSystemSnapshotRaw() throws IOException {
-            return activeRobot.get().captureSystemSnapshotRaw();
-          }
-        };
-
-    // Stage both a new package and config overlay offline while disconnected from every robot.
     Path pkgCfg = createSampleFluxFigConfigs(temp.resolve("pkg-cfg"), "Drivetrain", 60.0);
     Path jar = writeMinimalJar(temp.resolve("v2.jar"), "V2_OFFLINE_SYNC_JAR");
     Path pkgZip =
         PackageDeployer.createFluxPkgZip(
             codeDir.resolve("STABLE_v2_roborio-2026_fluxpkg.zip"),
             new PackageManifest(
-                "STABLE_v2", "roborio-2026", "STABLE", "abc2222", false, configShaOf(pkgCfg), "boris"),
+                "STABLE_v2",
+                "roborio-2026",
+                "STABLE",
+                "abc2222",
+                false,
+                configShaOf(pkgCfg),
+                "boris"),
             jar,
             pkgCfg);
     createSampleFluxFigConfigs(codeDir.resolve("configs"), "Drivetrain", 55.0);
 
     RobotSafetyLockout lockout = new RobotSafetyLockout();
-    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null);
-    BatteryAndRunManager runMgr =
-        new BatteryAndRunManager(
-            temp.resolve("hub"),
-            stateDir.resolve(BatteryAndRunManager.SYNCED_LEDGER_FILE_NAME),
-            lockout,
-            audio);
-    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop");
+    RobotFileOps switchableRobot = new RobotFileOps(switchableTransport, lockout, CLOCK, false);
+    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null, CLOCK);
+    RunPullPipeline runMgr =
+        new RunPullPipeline(
+            temp.resolve("hub"), stateDir, lockout, audio, CLOCK, ZoneId.systemDefault(), null);
+    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop", CLOCK);
 
     DriveWatcher watcher =
         new DriveWatcher(
@@ -4309,7 +4339,8 @@ public final class FluxTrayTest {
             lockout,
             (lvl, title, msg) -> {},
             stateDir,
-            DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS);
+            DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
+            null);
 
     long t = 1_763_670_000_000L;
     for (int i = 0; i < 6; i++) {
@@ -4321,7 +4352,6 @@ public final class FluxTrayTest {
     assertEquals(1, watcher.packageValidationExtractCount(), "Offline ZIP validated once");
     assertEquals(0, fuel.restartCount(), "FUEL untouched while disconnected");
 
-    // Connect FUEL offline from internet: deploys waiting package first, then waiting configs.
     fuel.setReachable(true);
     watcher.onRobotConnected();
     assertEquals(
@@ -4342,7 +4372,6 @@ public final class FluxTrayTest {
         "FUEL stays idle once both package and configs are applied");
     assertEquals(2, fuel.restartCount(), "FUEL restarted once for package and once for configs");
 
-    // Swap to CORAL across a simulated laptop reboot: must still deploy the SAME package & configs.
     watcher.onRobotDisconnected();
     activeRobot.set(coral);
     DriveWatcher rebootedWatcher =
@@ -4356,7 +4385,8 @@ public final class FluxTrayTest {
             lockout,
             (lvl, title, msg) -> {},
             stateDir,
-            DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS);
+            DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
+            null);
     assertEquals(
         ActionType.NONE,
         rebootedWatcher.pollOnce(t + 20_000L).action(),
@@ -4379,7 +4409,6 @@ public final class FluxTrayTest {
         "CORAL stays idle once updated");
     assertEquals(2, coral.restartCount(), "CORAL restarted once for package and once for configs");
 
-    // Reconnect FUEL: already up to date, zero redundant redeploys.
     rebootedWatcher.onRobotDisconnected();
     activeRobot.set(fuel);
     rebootedWatcher.onRobotConnected();
@@ -4391,13 +4420,8 @@ public final class FluxTrayTest {
     }
     assertEquals(2, fuel.restartCount(), "FUEL restart count unchanged on reconnect");
 
-    // Emptying code/ (including configs/) rolls back FUEL and CORAL independently, without touching CHASSIS_3.
     Files.deleteIfExists(pkgZip);
-    try (Stream<Path> cfgFiles = Files.list(codeDir.resolve("configs"))) {
-      for (Path f : cfgFiles.toList()) {
-        Files.deleteIfExists(f);
-      }
-    }
+    deleteCsvsInDir(codeDir.resolve("configs"));
     assertEquals(
         ActionType.NONE,
         rebootedWatcher.pollOnce(t + 40_000L).action(),
@@ -4446,21 +4470,22 @@ public final class FluxTrayTest {
     Files.createDirectories(logsDir);
     Files.createDirectories(dsDir);
 
-    MockRobotServer rio = new MockRobotServer(temp.resolve("rio-a"), "roborio-2026");
-    rio.setRobotIdentityFile("FUEL");
-    rio.setRobotStateFile(false, false, "FUEL");
-    String activeJar = rio.resolveActiveJarRemotePath();
+    MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio-a"), "roborio-2026");
+    rioServer.setRobotIdentityFile("FUEL");
+    rioServer.setRobotStateFile(false, false, "FUEL");
+    RobotSafetyLockout lockout = new RobotSafetyLockout();
+    String activeJar = rioServer.fileOps(lockout, CLOCK).resolveActiveJarRemotePath();
 
-    // Seed rollback ring prev_1..5 with v5..v1 and active JAR with v6.
-    Files.writeString(rio.rootDir().resolve(activeJar), "JAR_V6", StandardCharsets.UTF_8);
-    Files.writeString(rio.rootDir().resolve("deploy/version.txt"), "DEPLOY_V6", StandardCharsets.UTF_8);
+    Files.writeString(rioServer.rootDir().resolve(activeJar), "JAR_V6", StandardCharsets.UTF_8);
+    Files.writeString(
+        rioServer.rootDir().resolve("deploy/version.txt"), "DEPLOY_V6", StandardCharsets.UTF_8);
     for (int slot = 1; slot <= 5; slot++) {
       String tag = "V" + (6 - slot);
       Files.writeString(
-          rio.rootDir().resolve("jars/prev_" + slot + ".jar"),
+          rioServer.rootDir().resolve("jars/prev_" + slot + ".jar"),
           "JAR_" + tag,
           StandardCharsets.UTF_8);
-      Path slotDeploy = rio.rootDir().resolve("jars/prev_" + slot + "_deploy");
+      Path slotDeploy = rioServer.rootDir().resolve("jars/prev_" + slot + "_deploy");
       Files.createDirectories(slotDeploy);
       Files.writeString(slotDeploy.resolve("version.txt"), "DEPLOY_" + tag, StandardCharsets.UTF_8);
     }
@@ -4468,26 +4493,31 @@ public final class FluxTrayTest {
     AtomicBoolean failRestart = new AtomicBoolean(true);
     AtomicInteger restartAttempts = new AtomicInteger(0);
     AtomicInteger jarUploads = new AtomicInteger(0);
-    RobotTransport restartFailRobot =
-        new DelegatingRobotTransport(rio) {
+    RobotTransport restartFailTransport =
+        new DelegatingRobotTransport(rioServer) {
           @Override
-          public void uploadFileAtomic(Path localFile, String remoteRelativePath)
+          public ExecResult put(
+              Path localFile, String remotePath, String preCommand, Duration timeout)
               throws IOException {
-            if (activeJar.equals(remoteRelativePath)) {
+            if (remotePath != null && remotePath.contains(activeJar)) {
               jarUploads.incrementAndGet();
             }
-            super.uploadFileAtomic(localFile, remoteRelativePath);
+            return super.put(localFile, remotePath, preCommand, timeout);
           }
 
           @Override
-          public void restartRobotCode() throws IOException {
-            restartAttempts.incrementAndGet();
-            if (failRestart.get()) {
-              throw new IOException("Simulated frcKillRobot.sh failure");
+          public ExecResult exec(String remoteCommand, byte[] stdin, Duration timeout)
+              throws IOException {
+            if (remoteCommand != null && remoteCommand.contains("frcKillRobot.sh")) {
+              restartAttempts.incrementAndGet();
+              if (failRestart.get()) {
+                throw new IOException("Simulated frcKillRobot.sh failure");
+              }
             }
-            super.restartRobotCode();
+            return super.exec(remoteCommand, stdin, timeout);
           }
         };
+    RobotFileOps restartFailRobot = new RobotFileOps(restartFailTransport, lockout, CLOCK, false);
 
     Path cfgDir = createSampleFluxFigConfigs(temp.resolve("cfg-v7"), "Drivetrain", 60.0);
     Path jarV7 = writeMinimalJar(temp.resolve("v7.jar"), "JAR_V7");
@@ -4498,15 +4528,11 @@ public final class FluxTrayTest {
         jarV7,
         cfgDir);
 
-    RobotSafetyLockout lockout = new RobotSafetyLockout();
-    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null);
-    BatteryAndRunManager runMgr =
-        new BatteryAndRunManager(
-            temp.resolve("hub"),
-            stateDir.resolve(BatteryAndRunManager.SYNCED_LEDGER_FILE_NAME),
-            lockout,
-            audio);
-    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop");
+    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null, CLOCK);
+    RunPullPipeline runMgr =
+        new RunPullPipeline(
+            temp.resolve("hub"), stateDir, lockout, audio, CLOCK, ZoneId.systemDefault(), null);
+    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop", CLOCK);
     List<String> errorToasts = new CopyOnWriteArrayList<>();
     DriveWatcher watcher =
         new DriveWatcher(
@@ -4523,7 +4549,8 @@ public final class FluxTrayTest {
               }
             },
             stateDir,
-            DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS);
+            DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
+            null);
 
     long baseMs = 1_763_700_000_000L;
     assertEquals(ActionType.NONE, watcher.pollOnce(baseMs).action(), "Poll 0 stabilizes package");
@@ -4537,43 +4564,40 @@ public final class FluxTrayTest {
             + restartAttempts.get()
             + ")");
     assertEquals(1, jarUploads.get(), "Retry must resume at restart without re-uploading JAR");
-    assertEquals(1, errorToasts.size(), "Identical repeated deploy failures must toast strictly once");
+    assertEquals(
+        1, errorToasts.size(), "Identical repeated deploy failures must toast strictly once");
     assertEquals(
         "JAR_V6",
-        Files.readString(rio.rootDir().resolve("jars/prev_1.jar"), StandardCharsets.UTF_8),
+        Files.readString(rioServer.rootDir().resolve("jars/prev_1.jar"), StandardCharsets.UTF_8),
         "prev_1 holds previous active JAR_V6");
     assertEquals(
         "JAR_V5",
-        Files.readString(rio.rootDir().resolve("jars/prev_2.jar"), StandardCharsets.UTF_8),
+        Files.readString(rioServer.rootDir().resolve("jars/prev_2.jar"), StandardCharsets.UTF_8),
         "prev_2 must remain JAR_V5 (ring rotated once)");
     assertEquals(
         "JAR_V4",
-        Files.readString(rio.rootDir().resolve("jars/prev_3.jar"), StandardCharsets.UTF_8),
+        Files.readString(rioServer.rootDir().resolve("jars/prev_3.jar"), StandardCharsets.UTF_8),
         "prev_3 must remain JAR_V4 (ring rotated once)");
     assertEquals(
         "JAR_V3",
-        Files.readString(rio.rootDir().resolve("jars/prev_4.jar"), StandardCharsets.UTF_8),
+        Files.readString(rioServer.rootDir().resolve("jars/prev_4.jar"), StandardCharsets.UTF_8),
         "prev_4 must remain JAR_V3 (ring rotated once)");
     assertEquals(
         "JAR_V2",
-        Files.readString(rio.rootDir().resolve("jars/prev_5.jar"), StandardCharsets.UTF_8),
+        Files.readString(rioServer.rootDir().resolve("jars/prev_5.jar"), StandardCharsets.UTF_8),
         "prev_5 must remain JAR_V2 (ring rotated once)");
 
-    // Once restart recovers after backoff window, deploy completes with ring still rotated once.
     failRestart.set(false);
     PollOutcome recovered = watcher.pollOnce(baseMs + 10_000L);
     assertEquals(ActionType.DEPLOYED_PACKAGE, recovered.action(), "Retry succeeds after recovery");
     assertEquals(1, jarUploads.get(), "Recovery retry still does not re-upload JAR");
     assertEquals(
-        "JAR_V7",
-        readJarMarker(rio.rootDir().resolve(activeJar)),
-        "Active JAR is V7");
+        "JAR_V7", readJarMarker(rioServer.rootDir().resolve(activeJar)), "Active JAR is V7");
     assertEquals(
         "JAR_V5",
-        Files.readString(rio.rootDir().resolve("jars/prev_2.jar"), StandardCharsets.UTF_8),
+        Files.readString(rioServer.rootDir().resolve("jars/prev_2.jar"), StandardCharsets.UTF_8),
         "prev_2 still JAR_V5 after recovery");
 
-    // Second scenario: active JAR upload itself fails repeatedly; ring still rotates at most once.
     MockRobotServer rioB = new MockRobotServer(temp.resolve("rio-b"), "roborio-2026");
     rioB.setRobotIdentityFile("CORAL");
     rioB.setRobotStateFile(false, false, "CORAL");
@@ -4589,18 +4613,20 @@ public final class FluxTrayTest {
       Files.writeString(slotDeploy.resolve("version.txt"), "DEPLOY_" + tag, StandardCharsets.UTF_8);
     }
     AtomicInteger uploadAttemptsB = new AtomicInteger(0);
-    RobotTransport uploadFailRobot =
+    RobotTransport uploadFailTransport =
         new DelegatingRobotTransport(rioB) {
           @Override
-          public void uploadFileAtomic(Path localFile, String remoteRelativePath)
+          public ExecResult put(
+              Path localFile, String remotePath, String preCommand, Duration timeout)
               throws IOException {
-            if (activeJar.equals(remoteRelativePath)) {
+            if (remotePath.contains(activeJar)) {
               uploadAttemptsB.incrementAndGet();
               throw new IOException("Simulated SSH drop mid-JAR upload");
             }
-            super.uploadFileAtomic(localFile, remoteRelativePath);
+            return super.put(localFile, remotePath, preCommand, timeout);
           }
         };
+    RobotFileOps uploadFailRobot = new RobotFileOps(uploadFailTransport, lockout, CLOCK, false);
     List<String> errorToastsB = new CopyOnWriteArrayList<>();
     DriveWatcher watcherB =
         new DriveWatcher(
@@ -4608,7 +4634,7 @@ public final class FluxTrayTest {
             logsDir,
             dsDir,
             uploadFailRobot,
-            new PackageDeployer(lockout, "ct-laptop"),
+            new PackageDeployer(lockout, "ct-laptop", CLOCK),
             runMgr,
             lockout,
             (lvl, title, msg) -> {
@@ -4617,10 +4643,14 @@ public final class FluxTrayTest {
               }
             },
             temp.resolve("state-b"),
-            DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS);
+            DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
+            null);
     watcherB.pollOnce(baseMs);
     for (int i = 1; i <= 6; i++) {
-      assertEquals(ActionType.NONE, watcherB.pollOnce(baseMs + i * 1_000L).action(), "Upload fail backs off");
+      assertEquals(
+          ActionType.NONE,
+          watcherB.pollOnce(baseMs + i * 1_000L).action(),
+          "Upload fail backs off");
     }
     assertTrue(uploadAttemptsB.get() <= 2, "Upload failure must also back off to <= 2 attempts");
     assertEquals(1, errorToastsB.size(), "Repeated upload failure must toast strictly once");
@@ -4654,13 +4684,17 @@ public final class FluxTrayTest {
     MockRobotServer rioB = new MockRobotServer(temp.resolve("rio-b"), "roborio-2026");
     rioB.setRobotStateFile(false, false, "UNKNOWN");
 
+    RobotSafetyLockout lockout = new RobotSafetyLockout();
+    RobotFileOps rioAOps = rioA.fileOps(lockout, CLOCK);
+    RobotFileOps rioBOps = rioB.fileOps(lockout, CLOCK);
+
     assertEquals(
-        RobotTransport.UNKNOWN_ROBOT_IDENTITY,
-        rioA.detectRobotIdentity(),
+        RobotFileOps.UNKNOWN_ROBOT_IDENTITY,
+        rioAOps.detectRobotIdentity(),
         "Unidentified roboRIO must report 'unknown' instead of guessing FUEL");
     assertEquals(
-        RobotTransport.UNKNOWN_ROBOT_IDENTITY,
-        rioB.detectRobotIdentity(),
+        RobotFileOps.UNKNOWN_ROBOT_IDENTITY,
+        rioBOps.detectRobotIdentity(),
         "Second unidentified roboRIO must also report 'unknown'");
 
     Path cfgDir = createSampleFluxFigConfigs(temp.resolve("cfg"), "Drivetrain", 60.0);
@@ -4668,128 +4702,26 @@ public final class FluxTrayTest {
     PackageDeployer.createFluxPkgZip(
         codeDir.resolve("STABLE_guard_roborio-2026_fluxpkg.zip"),
         new PackageManifest(
-            "STABLE_guard", "roborio-2026", "STABLE", "abc1234", false, configShaOf(cfgDir), "boris"),
+            "STABLE_guard",
+            "roborio-2026",
+            "STABLE",
+            "abc1234",
+            false,
+            configShaOf(cfgDir),
+            "boris"),
         jar,
         cfgDir);
     createSampleFluxFigConfigs(codeDir.resolve("configs"), "Drivetrain", 55.0);
 
     AtomicReference<MockRobotServer> current = new AtomicReference<>(rioA);
-    RobotTransport switchable =
-        new DelegatingRobotTransport(rioA) {
-          @Override
-          public String controllerPlatform() {
-            return current.get().controllerPlatform();
-          }
+    RobotTransport switchableTransport = new DelegatingRobotTransport(current::get);
+    RobotFileOps switchable = new RobotFileOps(switchableTransport, lockout, CLOCK, false);
 
-          @Override
-          public String currentBootEpochId() {
-            return current.get().currentBootEpochId();
-          }
-
-          @Override
-          public boolean isReachable() {
-            return current.get().isReachable();
-          }
-
-          @Override
-          public RobotStateHeartbeat readRobotStateHeartbeat() throws IOException {
-            return current.get().readRobotStateHeartbeat();
-          }
-
-          @Override
-          public void assertRobotDisabledForTransfer(String operationName) throws IOException {
-            current.get().assertRobotDisabledForTransfer(operationName);
-          }
-
-          @Override
-          public String detectRobotIdentity() throws IOException {
-            return current.get().detectRobotIdentity();
-          }
-
-          @Override
-          public boolean isBootstrapAllowed() {
-            return current.get().isBootstrapAllowed();
-          }
-
-          @Override
-          public String resolveActiveJarRemotePath() throws IOException {
-            return current.get().resolveActiveJarRemotePath();
-          }
-
-          @Override
-          public String readRemoteText(String remoteRelativePath) throws IOException {
-            return current.get().readRemoteText(remoteRelativePath);
-          }
-
-          @Override
-          public void writeRemoteText(String remoteRelativePath, String content) throws IOException {
-            current.get().writeRemoteText(remoteRelativePath, content);
-          }
-
-          @Override
-          public void uploadFileAtomic(Path localFile, String remoteRelativePath) throws IOException {
-            current.get().uploadFileAtomic(localFile, remoteRelativePath);
-          }
-
-          @Override
-          public void replaceRemoteDirectoryAtomic(Path localDir, String remoteRelativeDir)
-              throws IOException {
-            current.get().replaceRemoteDirectoryAtomic(localDir, remoteRelativeDir);
-          }
-
-          @Override
-          public boolean copyRemoteFile(String fromRelativePath, String toRelativePath)
-              throws IOException {
-            return current.get().copyRemoteFile(fromRelativePath, toRelativePath);
-          }
-
-          @Override
-          public boolean copyRemoteDirectory(String fromRelativeDir, String toRelativeDir)
-              throws IOException {
-            return current.get().copyRemoteDirectory(fromRelativeDir, toRelativeDir);
-          }
-
-          @Override
-          public boolean remoteFileExists(String remoteRelativePath) throws IOException {
-            return current.get().remoteFileExists(remoteRelativePath);
-          }
-
-          @Override
-          public boolean deleteRemoteFile(String remoteRelativePath) throws IOException {
-            return current.get().deleteRemoteFile(remoteRelativePath);
-          }
-
-          @Override
-          public void restartRobotCode() throws IOException {
-            current.get().restartRobotCode();
-          }
-
-          @Override
-          public List<RemoteLogEntry> listRemoteLogEntries() throws IOException {
-            return current.get().listRemoteLogEntries();
-          }
-
-          @Override
-          public Map<String, Path> downloadSelectedLogs(
-              List<RemoteLogEntry> entries, Path localDestinationDir) throws IOException {
-            return current.get().downloadSelectedLogs(entries, localDestinationDir);
-          }
-
-          @Override
-          public String captureSystemSnapshotRaw() throws IOException {
-            return current.get().captureSystemSnapshotRaw();
-          }
-        };
-
-    RobotSafetyLockout lockout = new RobotSafetyLockout();
-    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null);
-    BatteryAndRunManager runMgr =
-        new BatteryAndRunManager(
-            temp.resolve("hub"),
-            stateDir.resolve(BatteryAndRunManager.SYNCED_LEDGER_FILE_NAME),
-            lockout,
-            audio);
-    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop");
+    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null, CLOCK);
+    RunPullPipeline runMgr =
+        new RunPullPipeline(
+            temp.resolve("hub"), stateDir, lockout, audio, CLOCK, ZoneId.systemDefault(), null);
+    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop", CLOCK);
     List<String> errorToasts = new CopyOnWriteArrayList<>();
     DriveWatcher watcher =
         new DriveWatcher(
@@ -4806,15 +4738,22 @@ public final class FluxTrayTest {
               }
             },
             stateDir,
-            DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS);
+            DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
+            null);
 
     long t = 1_763_710_000_000L;
     for (int i = 0; i < 4; i++) {
-      assertEquals(ActionType.NONE, watcher.pollOnce(t + i * 1_000L).action(), "Unidentified rioA must not deploy");
+      assertEquals(
+          ActionType.NONE,
+          watcher.pollOnce(t + i * 1_000L).action(),
+          "Unidentified rioA must not deploy");
     }
     current.set(rioB);
     for (int i = 4; i < 8; i++) {
-      assertEquals(ActionType.NONE, watcher.pollOnce(t + i * 1_000L).action(), "Unidentified rioB must not deploy");
+      assertEquals(
+          ActionType.NONE,
+          watcher.pollOnce(t + i * 1_000L).action(),
+          "Unidentified rioB must not deploy");
     }
     assertEquals(0, rioA.restartCount(), "Unidentified rioA must have 0 restarts");
     assertEquals(0, rioB.restartCount(), "Unidentified rioB must have 0 restarts");
@@ -4828,16 +4767,31 @@ public final class FluxTrayTest {
 
     ConfigSwitcher switcher = new ConfigSwitcher(lockout);
     assertThrowsIllegalState(
-        () -> switcher.pushFluxFigConfigs(cfgDir, null, FluxFig.Mode.PRODUCTION, rioA),
+        () -> switcher.pushFluxFigConfigs(cfgDir, null, FluxFig.Mode.PRODUCTION, rioAOps),
         "pushFluxFigConfigs without explicit profile must fail closed on unidentified robot");
     assertThrowsIllegalState(
-        () -> switcher.switchToLiveTuning(rioA),
+        () -> switcher.switchToLiveTuning(rioAOps),
         "switchToLiveTuning must fail closed on unidentified robot");
 
     // Explicit bootstrap opt-in permits deploying to an unidentified robot without recording FUEL.
     current.set(rioA);
-    rioA.setBootstrapAllowed(true);
-    PollOutcome bootstrapped = watcher.pollOnce(t + 10_000L);
+    RobotFileOps bootstrapOps = new RobotFileOps(switchableTransport, lockout, CLOCK, true);
+    DriveWatcher bootstrapWatcher =
+        new DriveWatcher(
+            codeDir,
+            logsDir,
+            dsDir,
+            bootstrapOps,
+            deployer,
+            runMgr,
+            lockout,
+            (lvl, title, msg) -> {},
+            stateDir,
+            DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
+            null);
+    assertEquals(
+        ActionType.NONE, bootstrapWatcher.pollOnce(t + 9_000L).action(), "Bootstrap stabilizes");
+    PollOutcome bootstrapped = bootstrapWatcher.pollOnce(t + 10_000L);
     assertEquals(
         ActionType.DEPLOYED_PACKAGE,
         bootstrapped.action(),
@@ -4852,11 +4806,17 @@ public final class FluxTrayTest {
     rioB.setRobotIdentityFile("CHASSIS_3");
     current.set(rioB);
     watcher.onRobotConnected();
-    assertEquals(ActionType.NONE, watcher.pollOnce(t + 15_000L).action(), "Stabilize for CHASSIS_3");
-    assertEquals(ActionType.DEPLOYED_PACKAGE, watcher.pollOnce(t + 16_000L).action(), "CHASSIS_3 deploys once identified");
+    assertEquals(
+        ActionType.DEPLOYED_PACKAGE,
+        watcher.pollOnce(t + 15_000L).action(),
+        "CHASSIS_3 deploys once identified");
     String persisted = Files.readString(watcher.stateFile(), StandardCharsets.UTF_8);
-    assertTrue(persisted.contains("\"robotPkg.CHASSIS_3\""), "State must key under CHASSIS_3: " + persisted);
-    assertTrue(!persisted.contains("\"robotPkg.FUEL\""), "State must never contain guessed FUEL: " + persisted);
+    assertTrue(
+        persisted.contains("\"robotPkg.CHASSIS_3\""),
+        "State must key under CHASSIS_3: " + persisted);
+    assertTrue(
+        !persisted.contains("\"robotPkg.FUEL\""),
+        "State must never contain guessed FUEL: " + persisted);
     audio.close();
   }
 
@@ -4906,7 +4866,8 @@ public final class FluxTrayTest {
             + "CHASSIS_3,FR,1,2,20,-0.294921875,true,false\n"
             + "CHASSIS_3,BL,5,6,22,0.0234375,false,false\n"
             + "CHASSIS_3,BR,3,4,21,0.4716796875,true,false\n";
-    Files.writeString(baseCfg.resolve("swerve_modules.csv"), swerveModulesBaseline, StandardCharsets.UTF_8);
+    Files.writeString(
+        baseCfg.resolve("swerve_modules.csv"), swerveModulesBaseline, StandardCharsets.UTF_8);
     Files.writeString(
         baseCfg.resolve("mechanisms.csv"),
         "robot,mechanism,motorId,canBus,statorLimitAmps,supplyLimitAmps,slipCurrentAmps,gravityType,kP,kI,kD,kS,kV,kA,kG,minPosRot,maxPosRot,followerMotorId,invertFollower,motorInverted,gearRatio\n"
@@ -4941,18 +4902,24 @@ public final class FluxTrayTest {
             fakeJar,
             baseCfg);
 
-    List<String> remoteReadPaths = new CopyOnWriteArrayList<>();
-    RobotTransport spyRobot =
+    List<String> remoteReadCmds = new CopyOnWriteArrayList<>();
+    RobotTransport spyTransport =
         new DelegatingRobotTransport(chassis3) {
           @Override
-          public String readRemoteText(String remoteRelativePath) throws IOException {
-            remoteReadPaths.add(remoteRelativePath);
-            return super.readRemoteText(remoteRelativePath);
+          public ExecResult exec(String remoteCommand, byte[] stdin, Duration timeout)
+              throws IOException {
+            if (remoteCommand != null
+                && remoteCommand.startsWith("if [ -f ")
+                && remoteCommand.contains("; then cat ")) {
+              remoteReadCmds.add(remoteCommand);
+            }
+            return super.exec(remoteCommand, stdin, timeout);
           }
         };
 
     RobotSafetyLockout lockout = new RobotSafetyLockout();
-    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop");
+    RobotFileOps spyRobot = new RobotFileOps(spyTransport, lockout, CLOCK, false);
+    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop", CLOCK);
     ConfigSwitcher switcher = new ConfigSwitcher(lockout);
     deployer.deployPackage(stablePkg, spyRobot, true);
     String prevStableParamsBaseline =
@@ -4963,15 +4930,22 @@ public final class FluxTrayTest {
     Path crawlPreset = presetsDir.resolve("01_crawl_1p5mps.csv");
     Files.writeString(
         crawlPreset,
-        "key,DEFAULT\nmaxLinearSpeedMps,1.5\nmaxAngularSpeedRadPerSec,2.5\njoystickSensitivity,0.65\n",
+        "key,DEFAULT\n"
+            + "maxLinearSpeedMps,1.5\n"
+            + "maxAngularSpeedRadPerSec,2.5\n"
+            + "joystickSensitivity,0.65\n",
         StandardCharsets.UTF_8);
     Path normalPreset = presetsDir.resolve("02_normal_3p5mps.csv");
     Files.writeString(
         normalPreset,
-        "key,DEFAULT\nmaxLinearSpeedMps,3.5\nmaxAngularSpeedRadPerSec,4.0\njoystickSensitivity,0.80\n",
+        "key,DEFAULT\n"
+            + "maxLinearSpeedMps,3.5\n"
+            + "maxAngularSpeedRadPerSec,4.0\n"
+            + "joystickSensitivity,0.80\n",
         StandardCharsets.UTF_8);
     Path illegalBusPreset = temp.resolve("bad_bus.csv");
-    Files.writeString(illegalBusPreset, "key,DEFAULT\nswerveCanBus,Drivetrain\n", StandardCharsets.UTF_8);
+    Files.writeString(
+        illegalBusPreset, "key,DEFAULT\nswerveCanBus,Drivetrain\n", StandardCharsets.UTF_8);
 
     List<ConfigSwitcher.ConfigPresetInfo> discovered =
         ConfigSwitcher.discoverBehavioralPresets(codeDir);
@@ -4983,22 +4957,20 @@ public final class FluxTrayTest {
     try {
       switcher.switchToBehavioralPreset(illegalBusPreset, FluxFig.Mode.PRODUCTION, spyRobot);
     } catch (IllegalArgumentException expected) {
-      rejectedIllegalPreset = expected.getMessage().contains("hardware topology");
+      rejectedIllegalPreset =
+          expected.getMessage().contains("structural/hardware")
+              && expected.getMessage().contains("swerveCanBus");
     }
     assertTrue(rejectedIllegalPreset, "Preset modifying swerveCanBus must be rejected");
 
-    // Seed an unsynced log so switching preset through TrayActionCoordinator pulls logs FIRST.
     chassis3.seedSimulatedMatchLogs("2026-11-21_14-00-00", "CHASSIS_3", "base1111");
-    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null);
-    BatteryAndRunManager runMgr =
-        new BatteryAndRunManager(
-            temp.resolve("hub"),
-            stateDir.resolve(BatteryAndRunManager.SYNCED_LEDGER_FILE_NAME),
-            lockout,
-            audio);
+    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null, CLOCK);
+    RunPullPipeline runMgr =
+        new RunPullPipeline(
+            temp.resolve("hub"), stateDir, lockout, audio, CLOCK, ZoneId.systemDefault(), null);
     List<String> toasts = new CopyOnWriteArrayList<>();
-    try (FluxTrayMain.TrayActionCoordinator coord =
-        new FluxTrayMain.TrayActionCoordinator(
+    try (TrayController coord =
+        new TrayController(
             spyRobot,
             deployer,
             runMgr,
@@ -5007,8 +4979,9 @@ public final class FluxTrayTest {
             dsDir,
             logsDir,
             stateDir.resolve("fluxtray.log"),
+            CLOCK,
             (lvl, title, msg) -> toasts.add(lvl + ":" + title + ":" + msg),
-            busy -> {})) {
+            (status, host) -> {})) {
       coord.submitSwitchToPreset(crawlPreset, FluxFig.Mode.PRODUCTION).get(5, TimeUnit.SECONDS);
 
       assertTrue(
@@ -5017,7 +4990,8 @@ public final class FluxTrayTest {
       FluxFig liveCfg = new FluxFig(chassis3.rootDir().resolve("deploy/configs"));
       liveCfg.setActiveProfile("CHASSIS_3");
       assertEquals(1.5, liveCfg.getDouble("maxLinearSpeedMps"), "Crawl preset speed applied");
-      assertEquals(2.5, liveCfg.getDouble("maxAngularSpeedRadPerSec"), "Crawl preset angular speed");
+      assertEquals(
+          2.5, liveCfg.getDouble("maxAngularSpeedRadPerSec"), "Crawl preset angular speed");
       assertEquals(0.65, liveCfg.getDouble("joystickSensitivity"), "Crawl preset stick scale");
       assertEquals("rio", liveCfg.getString("swerveCanBus"), "CHASSIS_3 swerveCanBus preserved");
       assertEquals(24, liveCfg.getInt("pigeonId"), "CHASSIS_3 pigeonId preserved");
@@ -5039,9 +5013,10 @@ public final class FluxTrayTest {
                   chassis3.rootDir().resolve("deploy/configs/" + FluxFig.ACTIVE_PROFILE_FILE),
                   StandardCharsets.UTF_8));
       assertEquals("EXPERIMENTAL", presetDir.channel(), "Preset sets channel=EXPERIMENTAL");
-      assertEquals("01_crawl_1p5mps", presetDir.preset(), "Preset name stamped into active-profile.txt");
+      assertEquals(
+          "01_crawl_1p5mps", presetDir.preset(), "Preset name stamped into active-profile.txt");
 
-      // Switch to Live Tuning (EXPERIMENTAL), simulate a robot /tmp/fluxfig-tuned-snapshot.txt, and pull.
+      // PT-19: Enabling Live Tuning after selecting a behavioral preset preserves the preset name.
       coord.submitSwitchToLiveTuning().get(5, TimeUnit.SECONDS);
       FluxFig.ActiveProfileDirective tuneDir =
           FluxFig.parseActiveProfileDirective(
@@ -5050,55 +5025,67 @@ public final class FluxTrayTest {
                   StandardCharsets.UTF_8));
       assertEquals(FluxFig.Mode.TUNING, tuneDir.mode(), "Live Tuning sets mode=TUNING");
       assertEquals("EXPERIMENTAL", tuneDir.channel(), "Live Tuning sets channel=EXPERIMENTAL");
-      assertEquals("live-tuning", tuneDir.preset(), "Live Tuning sets preset=live-tuning");
+      assertEquals(
+          "01_crawl_1p5mps",
+          tuneDir.preset(),
+          "PT-19: Live Tuning preserves active behavioral preset name");
 
       String fakeTunedSnapshot =
           "# FluxFig Effective Snapshot\n# Mode: TUNING\n# ActiveProfile: CHASSIS_3\n"
               + "# RuntimeOverrides:\n#   CHASSIS_3.maxLinearSpeedMps: 1.5 -> 2.1\n";
-      chassis3.writeRemoteText(FluxFig.DEFAULT_TMP_TUNED_SNAPSHOT_REMOTE_PATH, fakeTunedSnapshot);
-      chassis3.seedSimulatedMatchLogs("2026-11-21_14-05-00", "CHASSIS_3", liveCfg.getConfigSha256());
+      spyRobot.writeRemoteText(FluxContracts.TUNED_SNAPSHOT_REMOTE_PATH, fakeTunedSnapshot);
+      chassis3.seedSimulatedMatchLogs(
+          "2026-11-21_14-05-00", "CHASSIS_3", liveCfg.getConfigSha256());
 
-      remoteReadPaths.clear();
+      remoteReadCmds.clear();
       CompletedRunBundle pulled =
-          runMgr.pullDriveSafeRunZip(
-              "tuning_run_1",
-              null,
-              spyRobot,
-              dsDir,
-              logsDir,
-              Instant.parse("2026-11-21T14:06:00Z").toEpochMilli(),
-              false,
-              true,
-              false);
+          runMgr.pullRun(
+              new PullOptions(
+                  "tuning_run_1",
+                  null,
+                  "",
+                  "",
+                  dsDir,
+                  logsDir,
+                  null,
+                  null,
+                  Instant.parse("2026-11-21T14:06:00Z").toEpochMilli(),
+                  false,
+                  true,
+                  false),
+              spyRobot);
       assertTrue(pulled != null && pulled.zipArchive() != null, "Live tuning run ZIP pulled");
       assertTrue(
-          remoteReadPaths.contains("/tmp/fluxfig-tuned-snapshot.txt"),
-          "TRAY-D01: must request exact POSIX /tmp/fluxfig-tuned-snapshot.txt (saw "
-              + remoteReadPaths
-              + ")");
+          remoteReadCmds.stream()
+              .anyMatch(c -> c.contains("'" + FluxContracts.TUNED_SNAPSHOT_REMOTE_PATH + "'")),
+          "TRAY-D01: must request exact POSIX /tmp/fluxfig-tuned-snapshot.txt");
       assertTrue(
-          remoteReadPaths.stream().noneMatch(p -> p != null && p.contains("\\")),
+          remoteReadCmds.stream().noneMatch(c -> c.contains("\\")),
           "Remote paths must never contain Windows backslashes");
-      String bundledSnapshot = readZipEntryText(pulled.zipArchive(), "tuning_run_1/tuned-snapshot.txt");
+      String bundledSnapshot =
+          readZipEntryText(pulled.zipArchive(), "tuning_run_1/tuned-snapshot.txt");
       assertTrue(
           bundledSnapshot.contains("CHASSIS_3.maxLinearSpeedMps: 1.5 -> 2.1"),
           "Pulled ZIP must include unmerged tuned-snapshot.txt");
-      String bundledMeta = readZipEntryText(pulled.zipArchive(), "tuning_run_1/run-meta.json");
+      String bundledMeta =
+          readZipEntryText(
+              pulled.zipArchive(), "tuning_run_1/" + FluxContracts.TRAY_RUN_META_FILENAME);
       assertTrue(
           bundledMeta.contains("\"configChannel\": \"EXPERIMENTAL\""),
-          "run-meta.json must record configChannel=EXPERIMENTAL: " + bundledMeta);
+          "tray-run-meta.json must record configChannel=EXPERIMENTAL: " + bundledMeta);
       assertTrue(
-          bundledMeta.contains("\"configPreset\": \"live-tuning\""),
-          "run-meta.json must record configPreset=live-tuning: " + bundledMeta);
+          bundledMeta.contains("\"configPreset\": \"01_crawl_1p5mps\""),
+          "tray-run-meta.json must preserve active preset name: " + bundledMeta);
 
-      // 1-Click Restore STABLE wipes /tmp/fluxfig-tuned-snapshot.txt and restores locked STABLE base.
       deployer.restoreStable(spyRobot);
       assertTrue(
-          !chassis3.remoteFileExists(FluxFig.DEFAULT_TMP_TUNED_SNAPSHOT_REMOTE_PATH),
+          !spyRobot.remoteFileExists(FluxContracts.TUNED_SNAPSHOT_REMOTE_PATH),
           "Restore STABLE must wipe /tmp/fluxfig-tuned-snapshot.txt");
       FluxFig restoredCfg = FluxFig.load(chassis3.rootDir().resolve("deploy/configs"), "CHASSIS_3");
-      assertEquals(FluxFig.Mode.PRODUCTION, restoredCfg.getMode(), "Restore STABLE returns to PRODUCTION");
-      assertEquals(4.5, restoredCfg.getDouble("maxLinearSpeedMps"), "Restore STABLE returns 4.5 m/s base");
+      assertEquals(
+          FluxFig.Mode.PRODUCTION, restoredCfg.getMode(), "Restore STABLE returns to PRODUCTION");
+      assertEquals(
+          4.5, restoredCfg.getDouble("maxLinearSpeedMps"), "Restore STABLE returns 4.5 m/s base");
     }
     audio.close();
   }
@@ -5109,14 +5096,14 @@ public final class FluxTrayTest {
     RobotSafetyLockout lockout = new RobotSafetyLockout();
     AtomicBoolean secondListenerRan = new AtomicBoolean(false);
     AtomicBoolean listenerHeldLockoutMonitor = new AtomicBoolean(false);
-    lockout.addAbortListener(
-        () -> {
-          listenerHeldLockoutMonitor.set(Thread.holdsLock(lockout));
-          throw new RuntimeException("Simulated failing abort listener");
-        });
+    lockout.addAbortListener(() -> {
+      listenerHeldLockoutMonitor.set(Thread.holdsLock(lockout));
+      throw new RuntimeException("Simulated failing abort listener");
+    });
     lockout.addAbortListener(() -> secondListenerRan.set(true));
     lockout.updateState(true, false, 1_000L);
-    assertTrue(secondListenerRan.get(), "Downstream abort listener must still run if earlier throws");
+    assertTrue(
+        secondListenerRan.get(), "Downstream abort listener must still run if earlier throws");
     assertTrue(
         !listenerHeldLockoutMonitor.get(),
         "Abort listeners must run outside the RobotSafetyLockout monitor");
@@ -5206,18 +5193,18 @@ public final class FluxTrayTest {
               50L,
               true)) {
         AtomicBoolean hadConn = new AtomicBoolean(false);
-        ntClient.setConnectionChangeListener(
-            () -> {
-              if (ntClient.isConnected()) {
-                hadConn.set(true);
-              } else if (hadConn.get()) {
-                lockoutEnabledOnDisconnect.set(ntLockout.isEnabled());
-                sawDisconnect.countDown();
-              }
-            });
+        ntClient.setConnectionChangeListener(() -> {
+          if (ntClient.isConnected()) {
+            hadConn.set(true);
+          } else if (hadConn.get()) {
+            lockoutEnabledOnDisconnect.set(ntLockout.isEnabled());
+            sawDisconnect.countDown();
+          }
+        });
         ntClient.start();
         assertTrue(sawEnabled.await(4, TimeUnit.SECONDS), "Initial Enabled frame observed");
-        assertTrue(sawDisconnect.await(4, TimeUnit.SECONDS), "Disconnect observed after breaker drop");
+        assertTrue(
+            sawDisconnect.await(4, TimeUnit.SECONDS), "Disconnect observed after breaker drop");
         assertTrue(
             !lockoutEnabledOnDisconnect.get(),
             "NT4 disconnect while Enabled must clear stuck-Enabled in-memory lockout");
@@ -5239,33 +5226,45 @@ public final class FluxTrayTest {
     Path stateDir = temp.resolve("state");
     Files.createDirectories(logsDir);
     Files.createDirectories(dsDir);
-    MockRobotServer rio = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
-    rio.setRobotIdentityFile("CHASSIS_3");
-    rio.seedSimulatedMatchLogs("2026-11-22_03-00-00", "CHASSIS_3", "a1b2c3d4");
-    RobotTransport lockoutOnSnapshotRobot =
-        new DelegatingRobotTransport(rio) {
+    MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setRobotIdentityFile("CHASSIS_3");
+    rioServer.seedSimulatedMatchLogs("2026-11-22_03-00-00", "CHASSIS_3", "a1b2c3d4");
+    RobotTransport lockoutOnSnapshotTransport =
+        new DelegatingRobotTransport(rioServer) {
           @Override
-          public String captureSystemSnapshotRaw() {
-            throw new IllegalStateException("LOCKOUT [/tmp/flux-robot-state]: Robot is ENABLED");
+          public ExecResult exec(String remoteCommand, byte[] stdin, Duration timeout)
+              throws IOException {
+            if (FluxSystemSnapshot.REMOTE_CAPTURE_SH_COMMAND.equals(remoteCommand)) {
+              throw new IllegalStateException("LOCKOUT [/tmp/flux-robot-state]: Robot is ENABLED");
+            }
+            return super.exec(remoteCommand, stdin, timeout);
           }
         };
     RobotSafetyLockout pullLockout = new RobotSafetyLockout();
-    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null);
-    Path ledgerFile = stateDir.resolve(BatteryAndRunManager.SYNCED_LEDGER_FILE_NAME);
-    BatteryAndRunManager runMgr =
-        new BatteryAndRunManager(temp.resolve("hub"), ledgerFile, pullLockout, audio);
+    RobotFileOps lockoutOnSnapshotRobot =
+        new RobotFileOps(lockoutOnSnapshotTransport, pullLockout, CLOCK, false);
+    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null, CLOCK);
+    Path ledgerFile = stateDir.resolve(SyncedLedger.LEDGER_FILE_NAME);
+    RunPullPipeline runMgr =
+        new RunPullPipeline(
+            temp.resolve("hub"), stateDir, pullLockout, audio, CLOCK, ZoneId.systemDefault(), null);
     boolean threwLockout = false;
     try {
-      runMgr.pullDriveSafeRunZip(
-          "r1_lockout_snap",
-          null,
-          lockoutOnSnapshotRobot,
-          dsDir,
-          logsDir,
-          Instant.parse("2026-11-22T03:01:00Z").toEpochMilli(),
-          false,
-          true,
-          false);
+      runMgr.pullRun(
+          new PullOptions(
+              "r1_lockout_snap",
+              null,
+              "",
+              "",
+              dsDir,
+              logsDir,
+              null,
+              null,
+              Instant.parse("2026-11-22T03:01:00Z").toEpochMilli(),
+              false,
+              true,
+              false),
+          lockoutOnSnapshotRobot);
     } catch (IllegalStateException expected) {
       threwLockout = expected.getMessage().contains("LOCKOUT");
     }
@@ -5283,14 +5282,14 @@ public final class FluxTrayTest {
       throws Exception {
     Path temp = createTempDir("fluxtray-r2-");
     RobotSafetyLockout lockout = new RobotSafetyLockout();
-    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop");
+    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop", CLOCK);
     ConfigSwitcher switcher = new ConfigSwitcher(lockout);
 
-    // Controller loaded via ./gradlew deploy (no jars/prev_stable_deploy): switchToStableConfig
-    // must fail closed before any preset backup exists, and restore the pre-preset base after.
-    MockRobotServer gradleRio = new MockRobotServer(temp.resolve("gradle-rio"), "roborio-2026");
-    gradleRio.setRobotIdentityFile("CHASSIS_3");
-    gradleRio.setRobotStateFile(false, false, "CHASSIS_3");
+    MockRobotServer gradleRioServer =
+        new MockRobotServer(temp.resolve("gradle-rio"), "roborio-2026");
+    gradleRioServer.setRobotIdentityFile("CHASSIS_3");
+    gradleRioServer.setRobotStateFile(false, false, "CHASSIS_3");
+    RobotFileOps gradleRio = gradleRioServer.fileOps(lockout, CLOCK);
     String baseParams =
         "key,DEFAULT,CHASSIS_3\n"
             + "controllerProfile,ROBORIO_CANIVORE_2026,ROBORIO_CANIVORE_2026\n"
@@ -5318,7 +5317,8 @@ public final class FluxTrayTest {
     }
     assertTrue(
         failedWithoutBase,
-        "switchToStableConfig must fail closed when neither prev_stable_deploy nor pre-preset backup exists");
+        "switchToStableConfig must fail closed when neither prev_stable_deploy nor pre-preset"
+            + " backup exists");
 
     Path presetA = temp.resolve("01_crawl_1p5mps.csv");
     Files.writeString(
@@ -5326,55 +5326,51 @@ public final class FluxTrayTest {
         "key,DEFAULT\nmaxLinearSpeedMps,1.5\njoystickSensitivity,0.65\n",
         StandardCharsets.UTF_8);
     Path presetB = temp.resolve("02_normal_3p5mps.csv");
-    Files.writeString(
-        presetB,
-        "key,DEFAULT\nmaxLinearSpeedMps,3.5\n",
-        StandardCharsets.UTF_8);
+    Files.writeString(presetB, "key,DEFAULT\nmaxLinearSpeedMps,3.5\n", StandardCharsets.UTF_8);
 
     switcher.switchToBehavioralPreset(presetA, FluxFig.Mode.PRODUCTION, gradleRio);
     assertTrue(
         gradleRio.remoteFileExists(ConfigSwitcher.PRE_PRESET_BASE_DIR + "/parameters.csv"),
         "First preset switch without prev_stable_deploy must snapshot pre-preset base");
-    FluxFig afterA = FluxFig.load(gradleRio.rootDir().resolve("deploy/configs"), "CHASSIS_3");
+    FluxFig afterA = FluxFig.load(gradleRioServer.rootDir().resolve("deploy/configs"), "CHASSIS_3");
     assertEquals(1.5, afterA.getDouble("maxLinearSpeedMps"), "Preset A linear speed applied");
-    assertEquals(0.65, afterA.getDouble("joystickSensitivity"), "Preset A joystickSensitivity applied");
+    assertEquals(
+        0.65, afterA.getDouble("joystickSensitivity"), "Preset A joystickSensitivity applied");
 
-    // Switching Preset A -> Preset B (omitting joystickSensitivity) must merge onto the locked base.
     switcher.switchToBehavioralPreset(presetB, FluxFig.Mode.PRODUCTION, gradleRio);
-    FluxFig afterB = FluxFig.load(gradleRio.rootDir().resolve("deploy/configs"), "CHASSIS_3");
+    FluxFig afterB = FluxFig.load(gradleRioServer.rootDir().resolve("deploy/configs"), "CHASSIS_3");
     assertEquals(3.5, afterB.getDouble("maxLinearSpeedMps"), "Preset B linear speed applied");
     assertEquals(
         0.80,
         afterB.getDouble("joystickSensitivity"),
         "Preset B must revert joystickSensitivity to locked base 0.80 instead of leaking Preset A");
 
-    // switchActiveMode(PRODUCTION) while a preset is active must preserve preset and restart robot.
-    int restartsBeforeMode = gradleRio.restartCount();
+    int restartsBeforeMode = gradleRioServer.restartCount();
     FluxFig.ActiveProfileDirective modeDir =
         switcher.switchActiveMode(null, FluxFig.Mode.PRODUCTION, null, gradleRio);
-    assertEquals("EXPERIMENTAL", modeDir.channel(), "switchActiveMode keeps EXPERIMENTAL on preset");
+    assertEquals(
+        "EXPERIMENTAL", modeDir.channel(), "switchActiveMode keeps EXPERIMENTAL on preset");
     assertEquals("02_normal_3p5mps", modeDir.preset(), "switchActiveMode preserves active preset");
     assertEquals(
         restartsBeforeMode + 1,
-        gradleRio.restartCount(),
+        gradleRioServer.restartCount(),
         "switchActiveMode must restart robot code so boot-time FluxFig mode reloads");
 
-    // switchToStableConfig now restores the snapshotted pre-preset base (4.5 m/s, STABLE).
     ConfigSwitcher.ConfigSwitchResult restoredNoStable = switcher.switchToStableConfig(gradleRio);
     assertEquals("STABLE", restoredNoStable.channel(), "Restored channel is STABLE");
     assertEquals("STABLE", restoredNoStable.preset(), "Restored preset is STABLE");
     FluxFig restoredGradleCfg =
-        FluxFig.load(gradleRio.rootDir().resolve("deploy/configs"), "CHASSIS_3");
+        FluxFig.load(gradleRioServer.rootDir().resolve("deploy/configs"), "CHASSIS_3");
     assertEquals(
         4.5,
         restoredGradleCfg.getDouble("maxLinearSpeedMps"),
-        "switchToStableConfig without prev_stable_deploy must restore 4.5 m/s base, never stay at 1.5");
+        "switchToStableConfig without prev_stable_deploy must restore 4.5 m/s base");
 
-    // Controller WITH prev_stable_deploy: preset switch must match live deploy/configs SHA even
-    // after mechanisms.csv was edited on deploy/configs, and switchToStableConfig restores prev_stable.
-    MockRobotServer stableRio = new MockRobotServer(temp.resolve("stable-rio"), "roborio-2026");
-    stableRio.setRobotIdentityFile("CHASSIS_3");
-    stableRio.setRobotStateFile(false, false, "CHASSIS_3");
+    MockRobotServer stableRioServer =
+        new MockRobotServer(temp.resolve("stable-rio"), "roborio-2026");
+    stableRioServer.setRobotIdentityFile("CHASSIS_3");
+    stableRioServer.setRobotStateFile(false, false, "CHASSIS_3");
+    RobotFileOps stableRio = stableRioServer.fileOps(lockout, CLOCK);
     Path baseCfgDir = temp.resolve("base-cfg");
     Files.createDirectories(baseCfgDir);
     Files.writeString(baseCfgDir.resolve("parameters.csv"), baseParams, StandardCharsets.UTF_8);
@@ -5395,8 +5391,7 @@ public final class FluxTrayTest {
             baseCfgDir);
     deployer.deployPackage(stablePkg, stableRio, true);
 
-    // Verify clean STABLE deploy copies prev_stable.jar remotely instead of uploading twice.
-    List<String> stableOps = stableRio.operationLog();
+    List<String> stableOps = stableRioServer.operationLog();
     assertTrue(
         stableOps.stream().noneMatch(op -> op.equals("uploadAtomic:jars/prev_stable.jar")),
         "Clean STABLE deploy must remote-copy prev_stable.jar instead of re-uploading JAR: "
@@ -5405,41 +5400,42 @@ public final class FluxTrayTest {
         stableOps.stream().anyMatch(op -> op.endsWith("->jars/prev_stable.jar")),
         "Clean STABLE deploy must snapshot prev_stable.jar via remote copy: " + stableOps);
 
-    // Modify mechanisms.csv in live deploy/configs, then apply Preset A -> Preset B -> STABLE.
     stableRio.writeRemoteText(
         "deploy/configs/mechanisms.csv", baseMechs.replace(",60.0,40.0,", ",50.0,40.0,"));
     ConfigSwitcher.ConfigSwitchResult presetRes =
         switcher.switchToBehavioralPreset(presetA, FluxFig.Mode.PRODUCTION, stableRio);
     FluxFig liveAfterPreset =
-        FluxFig.load(stableRio.rootDir().resolve("deploy/configs"), "CHASSIS_3");
+        FluxFig.load(stableRioServer.rootDir().resolve("deploy/configs"), "CHASSIS_3");
     assertEquals(
         presetRes.configSha256(),
         liveAfterPreset.getConfigSha256(),
         "Preset active-profile.txt SHA must exactly match live deploy/configs SHA");
-    assertEquals(1.5, liveAfterPreset.getDouble("maxLinearSpeedMps"), "Preset A active on stableRio");
+    assertEquals(
+        1.5, liveAfterPreset.getDouble("maxLinearSpeedMps"), "Preset A active on stableRio");
     String liveMechsAfterPreset =
         Files.readString(
-            stableRio.rootDir().resolve("deploy/configs/mechanisms.csv"), StandardCharsets.UTF_8);
+            stableRioServer.rootDir().resolve("deploy/configs/mechanisms.csv"),
+            StandardCharsets.UTF_8);
     assertTrue(
         liveMechsAfterPreset.contains(",60.0,40.0,")
             && !liveMechsAfterPreset.contains(",50.0,40.0,"),
-        "Preset switch must merge onto locked prev_stable_deploy/configs (60A), not drifted deploy/configs (50A)");
+        "Preset switch must merge onto locked prev_stable_deploy/configs (60A)");
     assertTrue(
         !stableRio.remoteFileExists(ConfigSwitcher.PRE_PRESET_BASE_DIR + "/parameters.csv"),
         "Preset switch with prev_stable_deploy present must not snapshot drifted deploy/configs");
 
     switcher.switchToBehavioralPreset(presetB, FluxFig.Mode.PRODUCTION, stableRio);
     FluxFig liveAfterPresetB =
-        FluxFig.load(stableRio.rootDir().resolve("deploy/configs"), "CHASSIS_3");
+        FluxFig.load(stableRioServer.rootDir().resolve("deploy/configs"), "CHASSIS_3");
     assertEquals(
         0.80,
         liveAfterPresetB.getDouble("joystickSensitivity"),
-        "Preset B on stableRio must merge from prev_stable_deploy (0.80), not Preset A (0.65)");
+        "Preset B on stableRio must merge from prev_stable_deploy (0.80)");
 
     ConfigSwitcher.ConfigSwitchResult backToStable = switcher.switchToStableConfig(stableRio);
     assertEquals("STABLE", backToStable.channel(), "switchToStableConfig restores STABLE channel");
     FluxFig liveAfterStable =
-        FluxFig.load(stableRio.rootDir().resolve("deploy/configs"), "CHASSIS_3");
+        FluxFig.load(stableRioServer.rootDir().resolve("deploy/configs"), "CHASSIS_3");
     assertEquals(
         4.5,
         liveAfterStable.getDouble("maxLinearSpeedMps"),
@@ -5449,7 +5445,6 @@ public final class FluxTrayTest {
         liveAfterStable.getConfigSha256(),
         "Restored STABLE SHA matches live deploy/configs");
 
-    // Corrupt non-ZIP JAR and mismatched configSha must fail validation; 00000000 fallback allowed.
     Path corruptJar = temp.resolve("corrupt.jar");
     Files.writeString(corruptJar, "NOT_A_ZIP_ARCHIVE", StandardCharsets.UTF_8);
     Path corruptJarPkg =
@@ -5468,7 +5463,7 @@ public final class FluxTrayTest {
     boolean corruptJarRejected = false;
     try {
       PackageDeployer.validatePackageArchiveLocally(corruptJarPkg, "roborio-2026");
-    } catch (IOException expected) {
+    } catch (PackageDeployer.PackageValidationException | IOException expected) {
       corruptJarRejected = expected.getMessage().contains("Corrupt or non-ZIP");
     }
     assertTrue(corruptJarRejected, "Corrupt non-ZIP frcUserProgram.jar must fail validation");
@@ -5477,13 +5472,7 @@ public final class FluxTrayTest {
         PackageDeployer.createFluxPkgZip(
             temp.resolve("bad_sha_roborio-2026_fluxpkg.zip"),
             new PackageManifest(
-                "STABLE_badsha",
-                "roborio-2026",
-                "STABLE",
-                "bad0002",
-                false,
-                "deadbeef",
-                "boris"),
+                "STABLE_badsha", "roborio-2026", "STABLE", "bad0002", false, "deadbeef", "boris"),
             validJar,
             baseCfgDir);
     boolean badShaRejected = false;
@@ -5494,22 +5483,22 @@ public final class FluxTrayTest {
     }
     assertTrue(badShaRejected, "Mismatched manifest.configSha must fail validation");
 
-    Path fallbackShaPkg =
+    // PT-16: 00000000 fallback is allowed only for EXPERIMENTAL packages, refused for STABLE.
+    Path expFallbackShaPkg =
         PackageDeployer.createFluxPkgZip(
-            temp.resolve("fallback_sha_roborio-2026_fluxpkg.zip"),
+            temp.resolve("exp_fallback_sha_roborio-2026_fluxpkg.zip"),
             new PackageManifest(
-                "STABLE_fallback",
+                "EXP_fallback",
                 "roborio-2026",
-                "STABLE",
+                "EXPERIMENTAL",
                 "ok00003",
-                false,
+                true,
                 "00000000",
                 "boris"),
             validJar,
             baseCfgDir);
-    PackageDeployer.validatePackageArchiveLocally(fallbackShaPkg, "roborio-2026");
+    PackageDeployer.validatePackageArchiveLocally(expFallbackShaPkg, "roborio-2026");
 
-    // Failed prev_stable_deploy snapshot must leave existing prev_stable.jar untouched.
     Path validJarV2 = writeMinimalJar(temp.resolve("stable-v2.jar"), "STABLE_R2_JAR_V2");
     Path stablePkgV2 =
         PackageDeployer.createFluxPkgZip(
@@ -5524,17 +5513,21 @@ public final class FluxTrayTest {
                 "boris"),
             validJarV2,
             baseCfgDir);
-    RobotTransport failPrevStableDeployCopy =
-        new DelegatingRobotTransport(stableRio) {
+    RobotTransport failPrevStableDeployCopyTransport =
+        new DelegatingRobotTransport(stableRioServer) {
           @Override
-          public boolean copyRemoteDirectory(String fromRelativeDir, String toRelativeDir)
+          public ExecResult exec(String remoteCommand, byte[] stdin, Duration timeout)
               throws IOException {
-            if ("jars/prev_stable_deploy".equals(toRelativeDir)) {
-              return false;
+            if (remoteCommand != null
+                && remoteCommand.contains("cp -r ")
+                && remoteCommand.contains("jars/prev_stable_deploy")) {
+              return new ExecResult(0, "", "");
             }
-            return super.copyRemoteDirectory(fromRelativeDir, toRelativeDir);
+            return super.exec(remoteCommand, stdin, timeout);
           }
         };
+    RobotFileOps failPrevStableDeployCopy =
+        new RobotFileOps(failPrevStableDeployCopyTransport, lockout, CLOCK, false);
     boolean snapshotFailed = false;
     try {
       deployer.deployPackage(stablePkgV2, failPrevStableDeployCopy, true);
@@ -5544,13 +5537,12 @@ public final class FluxTrayTest {
     assertTrue(snapshotFailed, "Failed prev_stable_deploy snapshot must abort deploy");
     assertEquals(
         "STABLE_R2_JAR",
-        readJarMarker(stableRio.rootDir().resolve("jars/prev_stable.jar")),
+        readJarMarker(stableRioServer.rootDir().resolve("jars/prev_stable.jar")),
         "prev_stable.jar must stay on V1 when prev_stable_deploy snapshot fails");
   }
 
-  private static void
-      testR3SshLockoutMutantsCreatedDirsPoisoningOfflineStallAndSystemCoreRestart()
-          throws Exception {
+  private static void testR3SshLockoutMutantsCreatedDirsPoisoningOfflineStallAndSystemCoreRestart()
+      throws Exception {
     Path temp = createTempDir("fluxtray-r3-");
     long remoteNowSec = 1_763_750_000L;
     AtomicReference<String> hbResponse = new AtomicReference<>("");
@@ -5574,15 +5566,22 @@ public final class FluxTrayTest {
         };
 
     RobotSafetyLockout lockout = new RobotSafetyLockout();
-    SshRobotTransport ssh =
-        new SshRobotTransport(
-            List.of("10.104.13.2"), false, lockout, false, "/tmp/flux-robot-state", stubRunner);
+    SshRobotTransport sshTransport =
+        new SshRobotTransport(List.of("10.104.13.2"), false, stubRunner);
+    RobotFileOps ssh =
+        new RobotFileOps(
+            sshTransport, lockout, CLOCK, false, FluxContracts.ROBOT_STATE_HEARTBEAT_REMOTE_PATH);
 
-    // Kills M4: stale ENABLED heartbeat while ROBOT_JVM_RUNNING=1 MUST block transfer.
     hbResponse.set(
         "REMOTE_EPOCH_SEC="
             + remoteNowSec
-            + "\nROBOT_JVM_RUNNING=1\nHEARTBEAT_PRESENT=1\nSTATE=ENABLED\nENABLED=true\nFMS=false\nEPOCH_MS="
+            + "\n"
+            + "ROBOT_JVM_RUNNING=1\n"
+            + "HEARTBEAT_PRESENT=1\n"
+            + "STATE=ENABLED\n"
+            + "ENABLED=true\n"
+            + "FMS=false\n"
+            + "EPOCH_MS="
             + ((remoteNowSec - 30L) * 1_000L)
             + "\nROBOT_ID=FUEL\nPID=4321\n");
     assertThrowsIllegalState(
@@ -5590,11 +5589,16 @@ public final class FluxTrayTest {
         "Stale ENABLED heartbeat with ROBOT_JVM_RUNNING=1 must fail closed");
     lockout.updateState(false, false, System.currentTimeMillis());
 
-    // Fresh FMS heartbeat (STATE=FMS, ENABLED=false, FMS=true) MUST block transfer.
     hbResponse.set(
         "REMOTE_EPOCH_SEC="
             + remoteNowSec
-            + "\nROBOT_JVM_RUNNING=1\nHEARTBEAT_PRESENT=1\nSTATE=FMS\nENABLED=false\nFMS=true\nEPOCH_MS="
+            + "\n"
+            + "ROBOT_JVM_RUNNING=1\n"
+            + "HEARTBEAT_PRESENT=1\n"
+            + "STATE=FMS\n"
+            + "ENABLED=false\n"
+            + "FMS=true\n"
+            + "EPOCH_MS="
             + (remoteNowSec * 1_000L)
             + "\nROBOT_ID=FUEL\nPID=4321\n");
     assertThrowsIllegalState(
@@ -5602,40 +5606,51 @@ public final class FluxTrayTest {
         "Fresh FMS heartbeat must fail closed");
     lockout.updateState(false, false, System.currentTimeMillis());
 
-    // Kills M5 via real /bin/sh: both STATE=FMS and STATE=DISABLED+FMS=true must exit 42.
     Path hbFile = temp.resolve("flux-robot-state");
-    SshRobotTransport realShellSsh =
-        new SshRobotTransport(
-            List.of("127.0.0.1"), false, lockout, false, hbFile.toString(), stubRunner);
+    SshRobotTransport realShellTransport =
+        new SshRobotTransport(List.of("127.0.0.1"), false, stubRunner);
+    RobotFileOps realShellSsh =
+        new RobotFileOps(realShellTransport, lockout, CLOCK, false, hbFile.toString());
     String guard = realShellSsh.buildInlineHeartbeatGuard();
 
     Files.writeString(
         hbFile,
-        "STATE=FMS\nENABLED=false\nFMS=true\nEPOCH_MS=" + System.currentTimeMillis() + "\n",
+        "STATE=FMS\nENABLED=false\nFMS=true\nEPOCH_MS="
+            + System.currentTimeMillis()
+            + "\nROBOT_ID=FUEL\n",
         StandardCharsets.UTF_8);
     SshRobotTransport.ProcessResult fmsStateRes =
-        realShellSsh.runLocalProcess(List.of("/bin/sh", "-c", guard), null, Duration.ofSeconds(5));
+        realShellTransport.runLocalProcess(
+            List.of("/bin/sh", "-c", guard), null, Duration.ofSeconds(5));
     assertEquals(
-        SshRobotTransport.LOCKOUT_EXIT_CODE,
+        RobotFileOps.LOCKOUT_EXIT_CODE,
         fmsStateRes.exitCode(),
         "Inline guard must exit 42 on STATE=FMS");
 
     Files.writeString(
         hbFile,
-        "STATE=DISABLED\nENABLED=false\nFMS=true\nEPOCH_MS=" + System.currentTimeMillis() + "\n",
+        "STATE=DISABLED\nENABLED=false\nFMS=true\nEPOCH_MS="
+            + System.currentTimeMillis()
+            + "\nROBOT_ID=FUEL\n",
         StandardCharsets.UTF_8);
     SshRobotTransport.ProcessResult fmsFlagOnlyRes =
-        realShellSsh.runLocalProcess(List.of("/bin/sh", "-c", guard), null, Duration.ofSeconds(5));
+        realShellTransport.runLocalProcess(
+            List.of("/bin/sh", "-c", guard), null, Duration.ofSeconds(5));
     assertEquals(
-        SshRobotTransport.LOCKOUT_EXIT_CODE,
+        RobotFileOps.LOCKOUT_EXIT_CODE,
         fmsFlagOnlyRes.exitCode(),
         "Inline guard must exit 42 on FMS=true even when STATE=DISABLED");
 
-    // Failed mkdir -p must NOT poison createdRemoteDirs on retry.
     hbResponse.set(
         "REMOTE_EPOCH_SEC="
             + remoteNowSec
-            + "\nROBOT_JVM_RUNNING=1\nHEARTBEAT_PRESENT=1\nSTATE=DISABLED\nENABLED=false\nFMS=false\nEPOCH_MS="
+            + "\n"
+            + "ROBOT_JVM_RUNNING=1\n"
+            + "HEARTBEAT_PRESENT=1\n"
+            + "STATE=DISABLED\n"
+            + "ENABLED=false\n"
+            + "FMS=false\n"
+            + "EPOCH_MS="
             + (remoteNowSec * 1_000L)
             + "\nROBOT_ID=FUEL\nPID=4321\n");
     Path sampleFile = temp.resolve("sample.txt");
@@ -5652,16 +5667,12 @@ public final class FluxTrayTest {
     ssh.uploadFileAtomic(sampleFile, "jars/sub/file2.txt");
     assertEquals(2, mkdirCalls.get(), "Subsequent upload reuses cached dir after mkdir succeeded");
 
-    // Offline isReachable() short-circuits when TCP:22 probe fails: 0 ssh calls, 1 probe/host.
     List<String> probedHosts = new ArrayList<>();
     AtomicInteger offlineSshCalls = new AtomicInteger(0);
     SshRobotTransport offlineSsh =
         new SshRobotTransport(
             List.of("10.104.13.2", "172.22.11.2", "roboRIO-10413-FRC.local"),
             false,
-            lockout,
-            false,
-            "/tmp/flux-robot-state",
             (argv, stdin, timeout) -> {
               offlineSshCalls.incrementAndGet();
               return new SshRobotTransport.ProcessResult(0, "OK\n", "");
@@ -5679,11 +5690,11 @@ public final class FluxTrayTest {
     offlineSsh.preferHost("172.22.11.2");
     assertEquals("172.22.11.2", offlineSsh.activeHost(), "preferHost switches activeHost");
 
-    // SystemCore restart command must NOT swallow errors via '|| true' and must fail loudly.
     capturedCmds.clear();
-    SshRobotTransport sysCoreSsh =
-        new SshRobotTransport(
-            List.of("10.104.13.2"), true, lockout, false, hbFile.toString(), stubRunner);
+    SshRobotTransport sysCoreTransport =
+        new SshRobotTransport(List.of("10.104.13.2"), true, stubRunner);
+    RobotFileOps sysCoreSsh =
+        new RobotFileOps(sysCoreTransport, lockout, CLOCK, false, hbFile.toString());
     sysCoreSsh.restartRobotCode();
     String sysCoreRestartCmd = capturedCmds.get(capturedCmds.size() - 1);
     assertTrue(
@@ -5713,14 +5724,19 @@ public final class FluxTrayTest {
             PosixFilePermission.OWNER_EXECUTE));
     Files.writeString(
         hbFile,
-        "STATE=DISABLED\nENABLED=false\nFMS=false\nEPOCH_MS=" + System.currentTimeMillis() + "\n",
+        "STATE=DISABLED\nENABLED=false\nFMS=false\nEPOCH_MS="
+            + System.currentTimeMillis()
+            + "\nROBOT_ID=FUEL\n",
         StandardCharsets.UTF_8);
     SshRobotTransport.ProcessResult failedRestart =
-        sysCoreSsh.runLocalProcess(
+        sysCoreTransport.runLocalProcess(
             List.of(
                 "/bin/sh",
                 "-c",
-                "PATH=" + SshRobotTransport.shQuote(fakeBin.toString() + ":/usr/bin:/bin") + "; " + sysCoreRestartCmd),
+                "PATH="
+                    + RobotFileOps.shQuote(fakeBin.toString() + ":/usr/bin:/bin")
+                    + "; "
+                    + sysCoreRestartCmd),
             null,
             Duration.ofSeconds(5));
     assertTrue(
@@ -5790,16 +5806,18 @@ public final class FluxTrayTest {
     Path presetCrawl = temp.resolve("01_crawl_1p5mps.csv");
     Files.writeString(
         presetCrawl,
-        "key,DEFAULT\nmaxLinearSpeedMps,1.5\nmaxAngularSpeedRadPerSec,2.5\njoystickSensitivity,0.65\n",
+        "key,DEFAULT\n"
+            + "maxLinearSpeedMps,1.5\n"
+            + "maxAngularSpeedRadPerSec,2.5\n"
+            + "joystickSensitivity,0.65\n",
         StandardCharsets.UTF_8);
 
-    // Scenario A: Robot seeded with STABLE package, then validated STABLE CSV push updates BR offset
-    // and drive stator limit. Switching to a preset and back to STABLE must preserve pushed CSVs.
-    MockRobotServer rio = new MockRobotServer(temp.resolve("rio-a"), "roborio-2026");
-    rio.setRobotIdentityFile("CHASSIS_3");
-    rio.setRobotStateFile(false, false, "CHASSIS_3");
+    MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio-a"), "roborio-2026");
+    rioServer.setRobotIdentityFile("CHASSIS_3");
+    rioServer.setRobotStateFile(false, false, "CHASSIS_3");
     RobotSafetyLockout lockout = new RobotSafetyLockout();
-    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop");
+    RobotFileOps rio = rioServer.fileOps(lockout, CLOCK);
+    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop", CLOCK);
     ConfigSwitcher switcher = new ConfigSwitcher(lockout);
     Path jar = writeMinimalJar(temp.resolve("pt12.jar"), "PT12_JAR");
     Path stablePkg =
@@ -5821,11 +5839,13 @@ public final class FluxTrayTest {
     switcher.switchToBehavioralPreset(presetCrawl, FluxFig.Mode.PRODUCTION, rio);
     String swerveAfterPreset =
         Files.readString(
-            rio.rootDir().resolve("deploy/configs/swerve_modules.csv"), StandardCharsets.UTF_8);
+            rioServer.rootDir().resolve("deploy/configs/swerve_modules.csv"),
+            StandardCharsets.UTF_8);
     assertTrue(
         swerveAfterPreset.contains("0.25") && !swerveAfterPreset.contains("0.4716796875"),
         "Behavioral preset must preserve pushed BR offset 0.25: " + swerveAfterPreset);
-    FluxFig livePresetFig = FluxFig.load(rio.rootDir().resolve("deploy/configs"), "CHASSIS_3");
+    FluxFig livePresetFig =
+        FluxFig.load(rioServer.rootDir().resolve("deploy/configs"), "CHASSIS_3");
     assertEquals(
         40.0,
         livePresetFig.getDouble("driveStatorLimitAmps"),
@@ -5840,15 +5860,16 @@ public final class FluxTrayTest {
         "switchToStableConfig must restore the validated pushed STABLE SHA, not old package SHA");
     String swerveAfterStable =
         Files.readString(
-            rio.rootDir().resolve("deploy/configs/swerve_modules.csv"), StandardCharsets.UTF_8);
+            rioServer.rootDir().resolve("deploy/configs/swerve_modules.csv"),
+            StandardCharsets.UTF_8);
     assertTrue(
         swerveAfterStable.contains("0.25") && !swerveAfterStable.contains("0.4716796875"),
         "switchToStableConfig must preserve pushed BR offset 0.25: " + swerveAfterStable);
 
-    // Scenario B: No prev_stable_deploy (Gradle-deployed robot using PRE_PRESET_BASE_DIR).
-    MockRobotServer gradleRio = new MockRobotServer(temp.resolve("rio-b"), "roborio-2026");
-    gradleRio.setRobotIdentityFile("CHASSIS_3");
-    gradleRio.setRobotStateFile(false, false, "CHASSIS_3");
+    MockRobotServer gradleRioServer = new MockRobotServer(temp.resolve("rio-b"), "roborio-2026");
+    gradleRioServer.setRobotIdentityFile("CHASSIS_3");
+    gradleRioServer.setRobotStateFile(false, false, "CHASSIS_3");
+    RobotFileOps gradleRio = gradleRioServer.fileOps(lockout, CLOCK);
     gradleRio.replaceRemoteDirectoryAtomic(pushedCfg, "deploy/configs");
     switcher.switchToBehavioralPreset(presetCrawl, FluxFig.Mode.PRODUCTION, gradleRio);
 
@@ -5866,14 +5887,13 @@ public final class FluxTrayTest {
     switcher.switchToBehavioralPreset(presetCrawl, FluxFig.Mode.PRODUCTION, gradleRio);
     String swerveGradleAfter =
         Files.readString(
-            gradleRio.rootDir().resolve("deploy/configs/swerve_modules.csv"),
+            gradleRioServer.rootDir().resolve("deploy/configs/swerve_modules.csv"),
             StandardCharsets.UTF_8);
     assertTrue(
         swerveGradleAfter.contains("0.125") && !swerveGradleAfter.contains("0.25"),
         "Preset switch without prev_stable must refresh PRE_PRESET_BASE_DIR to pushed 0.125: "
             + swerveGradleAfter);
 
-    // Scenario C: Refuse switching when locked base hash disagrees with robot's last STABLE hash.
     rio.writeRemoteText(
         "jars/prev_stable_deploy/configs/swerve_modules.csv",
         baseSwerve.replace("0.4716796875", "0.999"));
@@ -5885,7 +5905,8 @@ public final class FluxTrayTest {
     }
     assertTrue(
         presetBlocked,
-        "switchToBehavioralPreset must refuse when locked base hash differs from robot's STABLE hash");
+        "switchToBehavioralPreset must refuse when locked base hash differs from robot's STABLE"
+            + " hash");
     boolean stableBlocked = false;
     try {
       switcher.switchToStableConfig(rio);
@@ -5896,8 +5917,6 @@ public final class FluxTrayTest {
         stableBlocked,
         "switchToStableConfig must refuse when locked base hash differs from robot's STABLE hash");
 
-    // Scenario D: restoreStable() must resync LAST_STABLE_CONFIG_SHA_FILE to restored base so
-    // subsequent Switch Config succeeds cleanly even if the hash marker had drifted.
     rio.writeRemoteText(
         "jars/prev_stable_deploy/configs/swerve_modules.csv",
         baseSwerve.replace("0.4716796875", "0.25"));
@@ -5954,9 +5973,11 @@ public final class FluxTrayTest {
     Files.writeString(pkgCfg.resolve("swerve_modules.csv"), oldSwerve, StandardCharsets.UTF_8);
     Files.writeString(pkgCfg.resolve("mechanisms.csv"), mechs, StandardCharsets.UTF_8);
 
-    MockRobotServer rio = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
-    rio.setRobotIdentityFile("CHASSIS_3");
-    rio.setRobotStateFile(false, false, "CHASSIS_3");
+    MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setRobotIdentityFile("CHASSIS_3");
+    rioServer.setRobotStateFile(false, false, "CHASSIS_3");
+    RobotSafetyLockout lockout = new RobotSafetyLockout();
+    RobotFileOps rio = rioServer.fileOps(lockout, CLOCK);
     rio.replaceRemoteDirectoryAtomic(liveCfg, "deploy/configs");
 
     Path jar = writeMinimalJar(temp.resolve("pt20.jar"), "PT20_JAR");
@@ -5974,7 +5995,7 @@ public final class FluxTrayTest {
             jar,
             pkgCfg);
 
-    PackageDeployer deployer = new PackageDeployer(new RobotSafetyLockout(), "ct-laptop");
+    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop", CLOCK);
     java.io.PrintStream origErr = System.err;
     ByteArrayOutputStream errBuf1 = new ByteArrayOutputStream();
     try {
@@ -5986,14 +6007,14 @@ public final class FluxTrayTest {
     String warn1 = errBuf1.toString(StandardCharsets.UTF_8);
     assertTrue(
         warn1.contains("WARNING") && warn1.contains("swerve_modules.csv"),
-        "Deploying a package whose CSVs differ from live robot configs must warn on stderr naming swerve_modules.csv, got: "
+        "Deploying a package whose CSVs differ from live robot configs must warn on stderr naming"
+            + " swerve_modules.csv, got: "
             + warn1);
     assertTrue(
         deployer.getLastDeployConfigWarning().contains("swerve_modules.csv"),
         "getLastDeployConfigWarning() must record differing CSV filenames: "
             + deployer.getLastDeployConfigWarning());
 
-    // Re-deploying the exact same package (now matching live configs) must emit no mismatch warning.
     ByteArrayOutputStream errBuf2 = new ByteArrayOutputStream();
     try {
       System.setErr(new java.io.PrintStream(errBuf2, true, StandardCharsets.UTF_8));
@@ -6004,7 +6025,8 @@ public final class FluxTrayTest {
     String warn2 = errBuf2.toString(StandardCharsets.UTF_8);
     assertTrue(
         !warn2.contains("WARNING") && deployer.getLastDeployConfigWarning().isEmpty(),
-        "Deploying a package whose CSVs match live robot configs must not emit a mismatch warning, got: "
+        "Deploying a package whose CSVs match live robot configs must not emit a mismatch warning,"
+            + " got: "
             + warn2);
   }
 
@@ -6060,68 +6082,1307 @@ public final class FluxTrayTest {
 
     Path temp = createTempDir("fluxtray-pt14-watch-verdict-");
     Path hubDir = temp.resolve("FLUX-10413-Hub");
-    createSampleFluxFigConfigs(hubDir.resolve("03_FluxFig_Configs"), "Drivetrain", 60.0);
+    Path stateDir = temp.resolve("state");
     Path dsLogDir = temp.resolve("ds-logs");
     Files.createDirectories(dsLogDir);
 
-    MockRobotServer rio = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
-    rio.seedSimulatedMatchLogs("2026-12-03_14-30-00", "FUEL", "a1b2c3d4");
+    MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.seedSimulatedMatchLogs("2026-12-03_14-30-00", "FUEL", "a1b2c3d4");
     RobotSafetyLockout lockout = new RobotSafetyLockout();
-    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null);
-    BatteryAndRunManager mgr = new BatteryAndRunManager(hubDir, lockout, audio);
-    mgr.selectBattery("2026-B03");
+    RobotFileOps rio = rioServer.fileOps(lockout, CLOCK);
+    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null, CLOCK);
+    RunPullPipeline mgr =
+        new RunPullPipeline(hubDir, stateDir, lockout, audio, CLOCK, ZoneId.systemDefault(), null);
 
-    rio.setNextSnapshotRaw("# system-snapshot capture failed (non-fatal): timeout\n");
+    rioServer.setNextSnapshotRaw("# system-snapshot capture failed (non-fatal): timeout\n");
     CompletedRunBundle noDataBundle =
-        mgr.pullManualRunLogs(
-            "run_pt14_nodata",
-            "FUEL",
-            "88b120c",
-            "a1b2c3d4",
-            rio,
-            dsLogDir,
-            null,
-            5_000L,
-            null,
-            null);
+        mgr.pullRun(
+            new PullOptions(
+                "run_pt14_nodata",
+                "FUEL",
+                "88b120c",
+                "a1b2c3d4",
+                dsLogDir,
+                null,
+                null,
+                null,
+                5_000L,
+                false,
+                false,
+                false),
+            rio);
     assertEquals(
         "NO DATA",
         noDataBundle.systemSnapshot().verdictSummary(noDataBundle.watchDecisions()),
         "Failed snapshot capture verdict must be NO DATA");
     String noDataMeta =
-        Files.readString(noDataBundle.runDir().resolve("run-meta.json"), StandardCharsets.UTF_8);
+        readZipEntryText(
+            noDataBundle.zipArchive(), "run_pt14_nodata/" + FluxContracts.TRAY_RUN_META_FILENAME);
     assertTrue(
         noDataMeta.contains("\"watchAlertCount\": 0")
             && noDataMeta.contains("\"watchVerdict\": \"NO DATA\""),
-        "run-meta.json must record watchVerdict=\"NO DATA\" for failed capture, got:\n"
+        "tray-run-meta.json must record watchVerdict=\"NO DATA\" for failed capture, got:\n"
             + noDataMeta);
 
-    rio.setNextSnapshotRaw(
+    rioServer.setNextSnapshotRaw(
         "[PLATFORM]\ncontrollerType=ROBORIO\nhostname=roboRIO-10413-FRC\n"
             + "[CPU_AND_IRQ]\ntotalCpuPct=24.5\n[STORAGE]\nfreeStorageMb=480.0\n");
     CompletedRunBundle nominalBundle =
-        mgr.pullManualRunLogs(
-            "run_pt14_nominal",
-            "FUEL",
-            "88b120c",
-            "a1b2c3d4",
-            rio,
-            dsLogDir,
-            null,
-            10_000L,
-            null,
-            null);
+        mgr.pullRun(
+            new PullOptions(
+                "run_pt14_nominal",
+                "FUEL",
+                "88b120c",
+                "a1b2c3d4",
+                dsLogDir,
+                null,
+                null,
+                null,
+                10_000L,
+                false,
+                false,
+                false),
+            rio);
     assertEquals(
         "NOMINAL",
         nominalBundle.systemSnapshot().verdictSummary(nominalBundle.watchDecisions()),
         "Healthy measured snapshot verdict must be NOMINAL");
     String nominalMeta =
-        Files.readString(nominalBundle.runDir().resolve("run-meta.json"), StandardCharsets.UTF_8);
+        readZipEntryText(
+            nominalBundle.zipArchive(), "run_pt14_nominal/" + FluxContracts.TRAY_RUN_META_FILENAME);
     assertTrue(
         nominalMeta.contains("\"watchAlertCount\": 0")
             && nominalMeta.contains("\"watchVerdict\": \"NOMINAL\""),
-        "run-meta.json must record watchVerdict=\"NOMINAL\" for healthy measured snapshot, got:\n"
+        "tray-run-meta.json must record watchVerdict=\"NOMINAL\" for healthy measured snapshot,"
+            + " got:\n"
             + nominalMeta);
+    audio.close();
+  }
+
+  private static void testCliVerbIsPositionIndependent() throws Exception {
+    FluxTrayCli.ParsedCommand noArg = FluxTrayCli.parse(new String[0]);
+    assertEquals(FluxTrayCli.Verb.TRAY, noArg.verb(), "No-arg launch defaults to --tray");
+
+    FluxTrayCli.ParsedCommand trayAfterOpts =
+        FluxTrayCli.parse(new String[] {"--hub", "/tmp/hub", "--roborio", "--tray"});
+    assertEquals(FluxTrayCli.Verb.TRAY, trayAfterOpts.verb(), "--tray parsed after flags");
+    assertEquals("/tmp/hub", trayAfterOpts.optionOrNull("--hub"), "--hub parsed before verb");
+
+    FluxTrayCli.ParsedCommand restoreAfterOpts =
+        FluxTrayCli.parse(new String[] {"--roborio", "--host", "10.104.13.2", "--restore-stable"});
+    assertEquals(
+        FluxTrayCli.Verb.RESTORE_STABLE,
+        restoreAfterOpts.verb(),
+        "--restore-stable parsed after flags");
+    assertEquals("10.104.13.2", restoreAfterOpts.optionOrNull("--host"), "--host parsed");
+
+    FluxTrayCli.ParsedCommand deployMixed =
+        FluxTrayCli.parse(
+            new String[] {
+              "--force", "--deploy", "pkg.fluxpkg.zip", "--systemcore", "--host", "172.30.0.1"
+            });
+    assertEquals(FluxTrayCli.Verb.DEPLOY, deployMixed.verb(), "--deploy parsed between flags");
+    assertEquals("pkg.fluxpkg.zip", deployMixed.verbArg(), "--deploy argument preserved");
+    assertTrue(deployMixed.hasFlag("--force"), "--force flag parsed before verb");
+    assertTrue(deployMixed.hasFlag("--systemcore"), "--systemcore parsed after verb");
+
+    // 0 verbs with flags -> usage exit 2.
+    assertCliUsageRejected(
+        new String[] {"--roborio", "--host", "10.104.13.2"}, "Flag-only 0 verbs must exit 2");
+    // >1 verbs -> usage exit 2.
+    assertCliUsageRejected(
+        new String[] {"--roborio", "--restore-stable", "--rollback", "1"},
+        "Two verbs must fail with exit 2");
+    // Unknown flag -> usage exit 2.
+    assertCliUsageRejected(
+        new String[] {"--pull-logs", "--unknown-flag"}, "Unknown flag must fail with exit 2");
+    // Conflicting platform flags -> usage exit 2.
+    assertCliUsageRejected(
+        new String[] {"--roborio", "--systemcore", "--restore-stable"},
+        "Conflicting --roborio and --systemcore must exit 2");
+  }
+
+  private static void assertCliUsageRejected(String[] args, String msg) throws Exception {
+    java.io.PrintStream origErr = System.err;
+    ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+    int exitCode;
+    try {
+      System.setErr(new java.io.PrintStream(errBuf, true, StandardCharsets.UTF_8));
+      exitCode = FluxTrayMain.execute(args, CLOCK);
+    } finally {
+      System.setErr(origErr);
+    }
+    assertEquals(FluxTrayCli.USAGE_EXIT_CODE, exitCode, msg);
+    String errText = errBuf.toString(StandardCharsets.UTF_8);
+    assertTrue(
+        errText.contains("ERROR:") && errText.contains("Usage"),
+        "Usage text printed to stderr for: " + msg + " (got: " + errText + ")");
+  }
+
+  private static void testSshCommandStringsQuoteSpacesAndInlineGuard() throws Exception {
+    assertTrue(
+        SshRobotTransport.SYSTEMCORE_CANDIDATE_HOSTS.contains("172.30.0.1"),
+        "TRAY-11: SYSTEMCORE_CANDIDATE_HOSTS must include 172.30.0.1");
+
+    Path temp = createTempDir("fluxtray-pt3-ssh-");
+    Path localFile = temp.resolve("sample.bin");
+    Files.write(localFile, new byte[] {1, 2, 3, 4});
+    long nowSec = 1_764_000_000L;
+    AtomicReference<String> hbOut =
+        new AtomicReference<>(
+            "REMOTE_EPOCH_SEC="
+                + nowSec
+                + "\n"
+                + "ROBOT_JVM_RUNNING=1\n"
+                + "HEARTBEAT_PRESENT=1\n"
+                + "STATE=DISABLED\n"
+                + "ENABLED=false\n"
+                + "FMS=false\n"
+                + "EPOCH_MS="
+                + (nowSec * 1_000L)
+                + "\nROBOT_ID=FUEL\nPID=77\n");
+    List<String> cmds = new ArrayList<>();
+    SshRobotTransport.ProcessRunner runner =
+        (argv, stdin, timeout) -> {
+          String cmd = argv.get(argv.size() - 1);
+          cmds.add(cmd);
+          if (cmd.contains("HEARTBEAT_PRESENT=")) {
+            return new SshRobotTransport.ProcessResult(0, hbOut.get(), "");
+          }
+          if (cmd.contains("seen_roots='|'")) {
+            String probe =
+                "/U/logs|/media/sda1/logs|/media/sda1/logs/Hub to Depot.wpilog|500|"
+                    + nowSec
+                    + "\n/media/sda1|/media/sda1|/media/sda1/logs/Hub to Depot.wpilog|500|"
+                    + nowSec
+                    + "\n";
+            return new SshRobotTransport.ProcessResult(0, probe, "");
+          }
+          return new SshRobotTransport.ProcessResult(0, "COPIED\nDELETED\n", "");
+        };
+
+    RobotSafetyLockout lockout = new RobotSafetyLockout();
+    SshRobotTransport transport =
+        new SshRobotTransport(List.of("10.104.13.2", "172.30.0.1"), true, runner);
+    transport.preferHost("172.30.0.1");
+    assertEquals("172.30.0.1", transport.activeHost(), "preferHost updates SshRobotTransport host");
+
+    RobotFileOps ops = new RobotFileOps(transport, lockout, () -> nowSec * 1_000L, false);
+    ops.uploadFileAtomic(localFile, "dir with space/driver's file.jar");
+    assertTrue(
+        cmds.stream()
+            .anyMatch(c ->
+                c.contains("${_ep%???}")
+                    && c.contains(
+                        "cat > '/home/systemcore/dir with space/driver'\\''s"
+                            + " file.jar.fluxtray.tmp'")),
+        "put() must inline BusyBox guard and POSIX-quote spaces and single quotes: " + cmds);
+    assertTrue(
+        cmds.stream()
+            .anyMatch(c ->
+                c.contains("${_ep%???}")
+                    && c.contains(
+                        "mv -f '/home/systemcore/dir with space/driver'\\''s file.jar.fluxtray.tmp'"
+                            + " '/home/systemcore/dir with space/driver'\\''s file.jar'")),
+        "Atomic swap must inline guard and quote spaces + single quotes: " + cmds);
+
+    List<RobotFileOps.RemoteLogEntry> dedupLogs = ops.listRemoteLogEntries();
+    assertEquals(1, dedupLogs.size(), "/U and /media/sda1 deduplicated to 1 canonical entry");
+    assertEquals(
+        "usb_U/Hub to Depot.wpilog", dedupLogs.get(0).relativeKey(), "Canonical usb_U key");
+
+    cmds.clear();
+    ops.downloadSelectedLogs(dedupLogs, temp.resolve("dl"));
+    assertTrue(
+        cmds.stream()
+            .anyMatch(c ->
+                c.contains("${_ep%???}")
+                    && c.contains("cat '/media/sda1/logs/Hub to Depot.wpilog'")),
+        "get() must inline BusyBox guard and quote remote log path with spaces: " + cmds);
+
+    // Verify all fail-closed heartbeat states via real SshRobotTransport + RobotFileOps.
+    for (String badHb :
+        List.of(
+            "REMOTE_EPOCH_SEC="
+                + nowSec
+                + "\n"
+                + "ROBOT_JVM_RUNNING=1\n"
+                + "HEARTBEAT_PRESENT=1\n"
+                + "STATE=ENABLED\n"
+                + "ENABLED=true\n"
+                + "FMS=false\n"
+                + "EPOCH_MS="
+                + (nowSec * 1_000L)
+                + "\nROBOT_ID=FUEL\n",
+            "REMOTE_EPOCH_SEC="
+                + nowSec
+                + "\n"
+                + "ROBOT_JVM_RUNNING=1\n"
+                + "HEARTBEAT_PRESENT=1\n"
+                + "STATE=FMS\n"
+                + "ENABLED=false\n"
+                + "FMS=true\n"
+                + "EPOCH_MS="
+                + (nowSec * 1_000L)
+                + "\nROBOT_ID=FUEL\n",
+            "REMOTE_EPOCH_SEC="
+                + nowSec
+                + "\n"
+                + "ROBOT_JVM_RUNNING=1\n"
+                + "HEARTBEAT_PRESENT=1\n"
+                + "STATE=DISABLED\n"
+                + "ENABLED=false\n"
+                + "FMS=false\n"
+                + "EPOCH_MS="
+                + ((nowSec - 15L) * 1_000L)
+                + "\nROBOT_ID=FUEL\n",
+            "REMOTE_EPOCH_SEC="
+                + nowSec
+                + "\nROBOT_JVM_RUNNING=1\nHEARTBEAT_PRESENT=1\nBAD_PAYLOAD\n",
+            "REMOTE_EPOCH_SEC=" + nowSec + "\nROBOT_JVM_RUNNING=1\nHEARTBEAT_PRESENT=0\n")) {
+      lockout.updateState(false, false, nowSec * 1_000L);
+      hbOut.set(badHb);
+      assertThrowsIllegalState(
+          () -> ops.assertRobotDisabledForTransfer("guardCheck"),
+          "Heartbeat must fail closed: " + badHb);
+    }
+  }
+
+  private static void testTrayControllerSerializesPollAndPull() throws Exception {
+    Path temp = createTempDir("fluxtray-pt4-controller-");
+    Path codeDir = temp.resolve("drive/code");
+    Path logsDir = temp.resolve("drive/logs");
+    Path dsDir = temp.resolve("ds");
+    Path stateDir = temp.resolve("state");
+    Files.createDirectories(codeDir);
+    Files.createDirectories(logsDir);
+    Files.createDirectories(dsDir);
+
+    MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setRobotIdentityFile("FUEL");
+    rioServer.seedSimulatedMatchLogs("2026-11-25_10-00-00", "FUEL", "11223344");
+
+    AtomicLong fakeClock = new AtomicLong(1_764_100_000_000L);
+    CountDownLatch pullStarted = new CountDownLatch(1);
+    CountDownLatch releasePull = new CountDownLatch(1);
+    List<String> events = new CopyOnWriteArrayList<>();
+
+    RobotTransport blockingTransport =
+        new DelegatingRobotTransport(rioServer) {
+          private final AtomicBoolean first = new AtomicBoolean(true);
+
+          @Override
+          public ExecResult get(
+              String remotePath, Path localTargetFile, String preCommand, Duration timeout)
+              throws IOException {
+            if (first.compareAndSet(true, false)) {
+              events.add("PULL_BEGIN");
+              pullStarted.countDown();
+              try {
+                releasePull.await(5, TimeUnit.SECONDS);
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+              }
+              ExecResult r = super.get(remotePath, localTargetFile, preCommand, timeout);
+              events.add("PULL_END");
+              return r;
+            }
+            return super.get(remotePath, localTargetFile, preCommand, timeout);
+          }
+        };
+
+    RobotSafetyLockout lockout = new RobotSafetyLockout();
+    RobotFileOps robot = new RobotFileOps(blockingTransport, lockout, fakeClock::get, false);
+    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null, fakeClock::get);
+    RunPullPipeline pipeline =
+        new RunPullPipeline(
+            temp.resolve("hub"),
+            stateDir,
+            lockout,
+            audio,
+            fakeClock::get,
+            ZoneId.systemDefault(),
+            null);
+    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop", fakeClock::get);
+    List<TrayController.TrayStatus> statuses = new CopyOnWriteArrayList<>();
+    AtomicReference<String> lastHost = new AtomicReference<>("");
+
+    try (TrayController controller =
+        new TrayController(
+            robot,
+            deployer,
+            pipeline,
+            audio,
+            lockout,
+            dsDir,
+            logsDir,
+            stateDir.resolve("fluxtray.log"),
+            fakeClock::get,
+            (lvl, title, msg) -> {},
+            (status, host) -> {
+              statuses.add(status);
+              lastHost.set(host);
+            })) {
+      DriveWatcher watcher =
+          new DriveWatcher(
+              codeDir,
+              logsDir,
+              dsDir,
+              robot,
+              deployer,
+              pipeline,
+              lockout,
+              (lvl, title, msg) -> {},
+              stateDir,
+              DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
+              controller::setBusySyncing);
+      controller.setDriveWatcher(watcher);
+
+      // TRAY-11: NT4 connection update syncs preferred SSH host.
+      controller.onNt4ConnectionChanged(true, "172.22.11.2");
+      assertEquals("172.22.11.2", robot.activeHost(), "NT4 host sync propagated to RobotFileOps");
+      assertEquals("172.22.11.2", lastHost.get(), "StatusSink received synchronized activeHost");
+
+      // Observe Enabled -> Disabled and advance clock >= 3s so tick() triggers auto-pull + Drive
+      // poll.
+      lockout.updateState(true, false, fakeClock.get());
+      lockout.updateState(false, false, fakeClock.addAndGet(1_000L));
+      long tickTime = fakeClock.addAndGet(4_000L);
+      controller.tick(tickTime);
+      assertTrue(pullStarted.await(5, TimeUnit.SECONDS), "tick() triggered serialized auto-pull");
+
+      // Queue an explicit action via submit(action) while auto-pull is still running.
+      Future<?> afterFuture = controller.submit(() -> events.add("QUEUED_ACTION"));
+      Thread.sleep(100L);
+      assertTrue(
+          !events.contains("QUEUED_ACTION"),
+          "Queued action must wait until auto-pull completes on single action worker");
+
+      releasePull.countDown();
+      afterFuture.get(5, TimeUnit.SECONDS);
+      assertEquals(
+          List.of("PULL_BEGIN", "PULL_END", "QUEUED_ACTION"),
+          events,
+          "Auto-pull and queued action strictly serialized on single worker");
+      assertTrue(
+          statuses.contains(TrayController.TrayStatus.SYNCING),
+          "StatusSink observed SYNCING during pull");
+      assertEquals(
+          TrayController.TrayStatus.READY,
+          controller.currentStatus(),
+          "Controller returned to READY after pull");
+    }
+    audio.close();
+  }
+
+  private static void testDeployReadsGradleWrittenManifestFixture() throws Exception {
+    Path temp = createTempDir("fluxtray-pt6-gradle-manifest-");
+    String fixtureManifest;
+    try (InputStream in = FluxTrayTest.class.getResourceAsStream("/manifest-roborio.json")) {
+      assertTrue(in != null, "Classpath resource /manifest-roborio.json must exist");
+      fixtureManifest = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+    }
+    PackageManifest parsed = PackageManifest.fromJson(fixtureManifest);
+    assertEquals("roborio-2026", parsed.targetPlatform(), "Gradle fixture targetPlatform");
+    assertEquals("STABLE", parsed.channel(), "Gradle fixture channel");
+    assertEquals("9f3a1c2e", parsed.gitSha(), "Gradle fixture gitSha");
+    assertTrue(!parsed.gitDirty(), "Gradle fixture gitDirty=false");
+
+    Path cfgDir = createSampleFluxFigConfigs(temp.resolve("roborio-cfg"), "Drivetrain", 60.0);
+    assertEquals(
+        parsed.configSha(),
+        configShaOf(cfgDir),
+        "Gradle fixture configSha matches roboRIO sample configs");
+    Path jarFile = writeMinimalJar(temp.resolve("gradle-built.jar"), "GRADLE_FIXTURE_JAR");
+    Path pkgZip =
+        createCustomFluxPkgZip(
+            temp.resolve("STABLE_v2027.1.0_roborio-2026_fluxpkg.zip"),
+            fixtureManifest,
+            jarFile,
+            cfgDir);
+
+    MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setRobotIdentityFile("FUEL");
+    RobotSafetyLockout lockout = new RobotSafetyLockout();
+    RobotFileOps rio = rioServer.fileOps(lockout, CLOCK);
+    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop", CLOCK);
+
+    PackageDeployer.DeployStamp stamp = deployer.deployPackage(pkgZip, rio, true);
+    assertEquals("STABLE_v2027.1.0_roborio-2026", stamp.packageName(), "Deployed fixture name");
+    assertEquals("9f3a1c2e", stamp.gitSha(), "Deployed fixture gitSha");
+    assertEquals(parsed.configSha(), stamp.configSha(), "Deployed fixture configSha");
+    assertEquals(
+        "GRADLE_FIXTURE_JAR",
+        readJarMarker(rioServer.rootDir().resolve("Flux-RoboRIO-2027.jar")),
+        "Gradle fixture JAR deployed cleanly");
+    assertEquals(
+        "GRADLE_FIXTURE_JAR",
+        readJarMarker(rioServer.rootDir().resolve("jars/prev_stable.jar")),
+        "Clean STABLE Gradle fixture snapshotted into prev_stable.jar");
+  }
+
+  private static void testStableManifestWithZeroHashesIsRejected() throws Exception {
+    Path temp = createTempDir("fluxtray-pt16-zero-hashes-");
+    Path cfgDir = createSampleFluxFigConfigs(temp.resolve("cfg"), "Drivetrain", 60.0);
+    String validCfgSha = configShaOf(cfgDir);
+    Path jar = writeMinimalJar(temp.resolve("zero.jar"), "ZERO_HASH_JAR");
+
+    Path zeroGitPkg =
+        PackageDeployer.createFluxPkgZip(
+            temp.resolve("STABLE_zero_git_roborio-2026_fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_zero_git", "roborio-2026", "STABLE", "00000000", false, validCfgSha, "ci"),
+            jar,
+            cfgDir);
+    boolean rejectedZeroGit = false;
+    try {
+      PackageDeployer.validatePackageArchiveLocally(zeroGitPkg, "roborio-2026");
+    } catch (PackageDeployer.PackageValidationException expected) {
+      rejectedZeroGit = expected.getMessage().contains("gitSha");
+    }
+    assertTrue(rejectedZeroGit, "PT-16: STABLE manifest with all-zero gitSha must be rejected");
+
+    Path zeroCfgPkg =
+        PackageDeployer.createFluxPkgZip(
+            temp.resolve("STABLE_zero_cfg_roborio-2026_fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_zero_cfg", "roborio-2026", "STABLE", "a1b2c3d4", false, "00000000", "ci"),
+            jar,
+            cfgDir);
+    boolean rejectedZeroCfg = false;
+    try {
+      PackageDeployer.validatePackageArchiveLocally(zeroCfgPkg, "roborio-2026");
+    } catch (PackageDeployer.PackageValidationException expected) {
+      rejectedZeroCfg = expected.getMessage().contains("configSha");
+    }
+    assertTrue(rejectedZeroCfg, "PT-16: STABLE manifest with all-zero configSha must be rejected");
+
+    // Verify deployPackage also blocks before touching robot or prev_stable.jar.
+    MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setRobotIdentityFile("FUEL");
+    RobotSafetyLockout lockout = new RobotSafetyLockout();
+    RobotFileOps rio = rioServer.fileOps(lockout, CLOCK);
+    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop", CLOCK);
+    assertThrowsIllegalState(
+        () -> deployer.deployPackage(zeroGitPkg, rio, true),
+        "deployPackage must reject STABLE all-zero gitSha before touching robot");
+    assertEquals(0, rioServer.restartCount(), "Robot untouched on rejected STABLE zero-hash");
+    assertTrue(!rio.remoteFileExists("jars/prev_stable.jar"), "prev_stable untouched");
+  }
+
+  private static void testLiveTuningPreservesActiveBehavioralPresetName() throws Exception {
+    Path temp = createTempDir("fluxtray-pt19-preset-tuning-");
+    MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setRobotIdentityFile("FUEL");
+    RobotSafetyLockout lockout = new RobotSafetyLockout();
+    RobotFileOps rio = rioServer.fileOps(lockout, CLOCK);
+    ConfigSwitcher switcher = new ConfigSwitcher(lockout);
+
+    Path baseCfg = createSampleFluxFigConfigs(temp.resolve("base-cfg"), "Drivetrain", 60.0);
+    switcher.pushFluxFigConfigs(baseCfg, "FUEL", FluxFig.Mode.PRODUCTION, rio);
+
+    // Enabling Live Tuning from STABLE sets preset="live-tuning".
+    ConfigSwitcher.ConfigSwitchResult fromStable = switcher.switchToLiveTuning(rio);
+    assertEquals("live-tuning", fromStable.preset(), "Live Tuning from STABLE uses live-tuning");
+    assertEquals(FluxFig.Mode.TUNING, fromStable.mode(), "Mode is TUNING");
+
+    // Selecting a behavioral preset then enabling Live Tuning MUST preserve the preset name.
+    Path crawlPreset = temp.resolve("01_crawl_1p5mps.csv");
+    Files.writeString(crawlPreset, "key,DEFAULT\nmaxLinearSpeedMps,1.5\n", StandardCharsets.UTF_8);
+    switcher.switchToBehavioralPreset(crawlPreset, FluxFig.Mode.PRODUCTION, rio);
+    ConfigSwitcher.ConfigSwitchResult fromPreset = switcher.switchToLiveTuning(rio);
+    assertEquals(
+        "01_crawl_1p5mps",
+        fromPreset.preset(),
+        "PT-19: Live Tuning after behavioral preset preserves preset name");
+    assertEquals("EXPERIMENTAL", fromPreset.channel(), "Channel remains EXPERIMENTAL");
+    assertEquals(FluxFig.Mode.TUNING, fromPreset.mode(), "Mode switched to TUNING");
+    FluxFig.ActiveProfileDirective persisted =
+        FluxFig.parseActiveProfileDirective(
+            rio.readRemoteText("deploy/configs/" + FluxFig.ACTIVE_PROFILE_FILE));
+    assertEquals("01_crawl_1p5mps", persisted.preset(), "active-profile.txt retains preset name");
+    FluxFig live = FluxFig.load(rioServer.rootDir().resolve("deploy/configs"), "FUEL");
+    assertEquals(1.5, live.getDouble("maxLinearSpeedMps"), "Preset parameter value preserved");
+  }
+
+  private static void testFailedDeployAcrossRestartsPreservesRollbackRingSlots() throws Exception {
+    Path temp = createTempDir("fluxtray-pt24-ring-");
+    MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setRobotIdentityFile("FUEL");
+    RobotSafetyLockout lockout = new RobotSafetyLockout();
+    String activeJar = rioServer.fileOps(lockout, CLOCK).resolveActiveJarRemotePath();
+
+    // Seed active JAR v6 and rollback slots prev_1..5 = v5..v1.
+    Files.writeString(rioServer.rootDir().resolve(activeJar), "JAR_V6", StandardCharsets.UTF_8);
+    Files.writeString(
+        rioServer.rootDir().resolve("deploy/version.txt"), "DEPLOY_V6", StandardCharsets.UTF_8);
+    for (int slot = 1; slot <= 5; slot++) {
+      String tag = "V" + (6 - slot);
+      Files.writeString(
+          rioServer.rootDir().resolve("jars/prev_" + slot + ".jar"),
+          "JAR_" + tag,
+          StandardCharsets.UTF_8);
+      Path slotDeploy = rioServer.rootDir().resolve("jars/prev_" + slot + "_deploy");
+      Files.createDirectories(slotDeploy);
+      Files.writeString(slotDeploy.resolve("version.txt"), "DEPLOY_" + tag, StandardCharsets.UTF_8);
+    }
+
+    Path cfg = createSampleFluxFigConfigs(temp.resolve("cfg-v7"), "Drivetrain", 60.0);
+    Path jarV7 = writeMinimalJar(temp.resolve("v7.jar"), "JAR_V7_BYTES");
+    Path pkgV7 =
+        PackageDeployer.createFluxPkgZip(
+            temp.resolve("STABLE_v7_roborio-2026_fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_v7", "roborio-2026", "STABLE", "abc7777", false, configShaOf(cfg), "boris"),
+            jarV7,
+            cfg);
+
+    AtomicBoolean failDeploySwap = new AtomicBoolean(true);
+    RobotTransport flakyTransport =
+        new DelegatingRobotTransport(rioServer) {
+          @Override
+          public ExecResult exec(String remoteCommand, byte[] stdin, Duration timeout)
+              throws IOException {
+            if (failDeploySwap.get()
+                && remoteCommand != null
+                && remoteCommand.contains("tar -xf - -C ")) {
+              throw new IOException("Simulated deploy/ swap failure across tray restart");
+            }
+            return super.exec(remoteCommand, stdin, timeout);
+          }
+        };
+    RobotFileOps flakyOps = new RobotFileOps(flakyTransport, lockout, CLOCK, false);
+
+    // Retry 3 times using a BRAND-NEW PackageDeployer each time (simulating tray restarts).
+    for (int attempt = 0; attempt < 3; attempt++) {
+      PackageDeployer freshDeployer = new PackageDeployer(lockout, "ct-laptop", CLOCK);
+      boolean threw = false;
+      try {
+        freshDeployer.deployPackage(pkgV7, flakyOps, true);
+      } catch (IOException expected) {
+        threw = true;
+      }
+      assertTrue(threw, "Attempt " + attempt + " expected to fail on deploy/ swap");
+    }
+
+    assertEquals(
+        "JAR_V6",
+        Files.readString(rioServer.rootDir().resolve("jars/prev_1.jar"), StandardCharsets.UTF_8),
+        "PT-24: prev_1 holds original active JAR_V6");
+    assertEquals(
+        "JAR_V5",
+        Files.readString(rioServer.rootDir().resolve("jars/prev_2.jar"), StandardCharsets.UTF_8),
+        "PT-24: prev_2 never clobbered across restarts");
+    assertEquals(
+        "JAR_V2",
+        Files.readString(rioServer.rootDir().resolve("jars/prev_5.jar"), StandardCharsets.UTF_8),
+        "PT-24: prev_5 never clobbered across restarts");
+
+    // Once swap recovers, deploy succeeds AND a second clean STABLE deploy with identical JAR skips
+    // prev_stable.jar copy.
+    failDeploySwap.set(false);
+    new PackageDeployer(lockout, "ct-laptop", CLOCK).deployPackage(pkgV7, flakyOps, true);
+    assertEquals(
+        "JAR_V7_BYTES", readJarMarker(rioServer.rootDir().resolve(activeJar)), "Active JAR is V7");
+
+    int opsBeforeRedundant = rioServer.operationLog().size();
+    new PackageDeployer(lockout, "ct-laptop", CLOCK).deployPackage(pkgV7, flakyOps, true);
+    List<String> secondDeployOps =
+        rioServer.operationLog().subList(opsBeforeRedundant, rioServer.operationLog().size());
+    assertTrue(
+        secondDeployOps.stream().noneMatch(op -> op.contains("->jars/prev_stable.jar")),
+        "TRAY-09: redundant prev_stable.jar copy skipped when remote SHA-256 already matches: "
+            + secondDeployOps);
+  }
+
+  private static void testConfigSwitchBlockedByStrictValidationAndEnabledHeartbeat()
+      throws Exception {
+    Path temp = createTempDir("fluxtray-tg12-");
+    MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setRobotIdentityFile("FUEL");
+    rioServer.setRobotStateFile(false, false, "FUEL");
+    RobotSafetyLockout lockout = new RobotSafetyLockout();
+    RobotFileOps rio = rioServer.fileOps(lockout, CLOCK);
+    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop", CLOCK);
+    ConfigSwitcher switcher = new ConfigSwitcher(lockout);
+
+    Path baseCfg = createSampleFluxFigConfigs(temp.resolve("base-cfg"), "Drivetrain", 60.0);
+    Path jar = writeMinimalJar(temp.resolve("tg12.jar"), "TG12_STABLE_JAR");
+    Path stablePkg =
+        PackageDeployer.createFluxPkgZip(
+            temp.resolve("STABLE_tg12_roborio-2026_fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_tg12",
+                "roborio-2026",
+                "STABLE",
+                "abc1234",
+                false,
+                configShaOf(baseCfg),
+                "boris"),
+            jar,
+            baseCfg);
+    deployer.deployPackage(stablePkg, rio, true);
+
+    // Preset overriding maxLinearSpeedMps to out-of-bounds 9.5 m/s fails validateStrict() BEFORE
+    // any write.
+    Path unsafePreset = temp.resolve("99_unsafe_speed.csv");
+    Files.writeString(unsafePreset, "key,DEFAULT\nmaxLinearSpeedMps,9.5\n", StandardCharsets.UTF_8);
+    int opsBeforeUnsafe = rioServer.operationLog().size();
+    assertThrowsIllegalState(
+        () -> switcher.switchToBehavioralPreset(unsafePreset, FluxFig.Mode.PRODUCTION, rio),
+        "TG-12: Unsafe behavioral preset must fail validateStrict()");
+    List<String> unsafeOps =
+        rioServer.operationLog().subList(opsBeforeUnsafe, rioServer.operationLog().size());
+    assertTrue(
+        unsafeOps.stream()
+            .noneMatch(op ->
+                op.startsWith("replaceDirAtomic:")
+                    || op.startsWith("uploadAtomic:")
+                    || op.startsWith("restart:")),
+        "TG-12: Zero remote writes or restarts when validateStrict() fails: " + unsafeOps);
+
+    // PackageDeployer blocks validateStrict() failure BEFORE any remote write.
+    Path unsafePkgCfg = createSampleFluxFigConfigs(temp.resolve("unsafe-pkg-cfg"), "can_s1", 120.0);
+    Path unsafePkg =
+        PackageDeployer.createFluxPkgZip(
+            temp.resolve("STABLE_unsafe_roborio-2026_fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_unsafe",
+                "roborio-2026",
+                "STABLE",
+                "abc9999",
+                false,
+                configShaOf(unsafePkgCfg),
+                "boris"),
+            jar,
+            unsafePkgCfg);
+    int opsBeforeUnsafePkg = rioServer.operationLog().size();
+    assertThrowsIllegalState(
+        () -> deployer.deployPackage(unsafePkg, rio, true),
+        "TG-12: PackageDeployer must block validateStrict() failure");
+    List<String> unsafePkgOps =
+        rioServer.operationLog().subList(opsBeforeUnsafePkg, rioServer.operationLog().size());
+    assertTrue(
+        unsafePkgOps.stream()
+            .noneMatch(op -> op.startsWith("uploadAtomic:") || op.startsWith("replaceDirAtomic:")),
+        "TG-12: PackageDeployer made zero remote writes on validateStrict() failure: "
+            + unsafePkgOps);
+
+    // Snapshot wipe asserted across switchToBehavioralPreset, switchToLiveTuning,
+    // switchToStableConfig, pushFluxFigConfigs.
+    Path safePreset = temp.resolve("01_safe_crawl.csv");
+    Files.writeString(safePreset, "key,DEFAULT\nmaxLinearSpeedMps,1.8\n", StandardCharsets.UTF_8);
+    rio.writeRemoteText(FluxContracts.TUNED_SNAPSHOT_REMOTE_PATH, "# stale\n");
+    switcher.switchToBehavioralPreset(safePreset, FluxFig.Mode.PRODUCTION, rio);
+    assertTrue(
+        !rio.remoteFileExists(FluxContracts.TUNED_SNAPSHOT_REMOTE_PATH),
+        "switchToBehavioralPreset wipes tuned snapshot");
+
+    rio.writeRemoteText(FluxContracts.TUNED_SNAPSHOT_REMOTE_PATH, "# stale\n");
+    switcher.switchToLiveTuning(rio);
+    assertTrue(
+        !rio.remoteFileExists(FluxContracts.TUNED_SNAPSHOT_REMOTE_PATH),
+        "switchToLiveTuning wipes tuned snapshot");
+
+    rio.writeRemoteText(FluxContracts.TUNED_SNAPSHOT_REMOTE_PATH, "# stale\n");
+    switcher.switchToStableConfig(rio);
+    assertTrue(
+        !rio.remoteFileExists(FluxContracts.TUNED_SNAPSHOT_REMOTE_PATH),
+        "switchToStableConfig wipes tuned snapshot");
+
+    rio.writeRemoteText(FluxContracts.TUNED_SNAPSHOT_REMOTE_PATH, "# stale\n");
+    switcher.pushFluxFigConfigs(baseCfg, "FUEL", FluxFig.Mode.PRODUCTION, rio);
+    assertTrue(
+        !rio.remoteFileExists(FluxContracts.TUNED_SNAPSHOT_REMOTE_PATH),
+        "pushFluxFigConfigs wipes tuned snapshot");
+
+    // Enabled heartbeat blocks every mutating ConfigSwitcher and PackageDeployer call before any
+    // write.
+    rioServer.setRobotStateFile(true, false, "FUEL");
+    int opsBeforeEnabled = rioServer.operationLog().size();
+    for (ThrowingRunnable mutatingCall :
+        List.<ThrowingRunnable>of(
+            () -> switcher.switchToStableConfig(rio),
+            () -> switcher.switchToBehavioralPreset(safePreset, FluxFig.Mode.PRODUCTION, rio),
+            () -> switcher.switchToLiveTuning(rio),
+            () -> switcher.switchActiveMode("FUEL", FluxFig.Mode.TUNING, null, rio),
+            () -> switcher.pushFluxFigConfigs(baseCfg, "FUEL", FluxFig.Mode.PRODUCTION, rio),
+            () -> deployer.deployPackage(stablePkg, rio, true))) {
+      lockout.updateState(false, false, CLOCK.getAsLong());
+      assertThrowsIllegalState(
+          mutatingCall, "TG-12: Enabled heartbeat must block mutating config/deploy operation");
+    }
+    List<String> enabledOps =
+        rioServer.operationLog().subList(opsBeforeEnabled, rioServer.operationLog().size());
+    assertTrue(
+        enabledOps.isEmpty(),
+        "TG-12: Enabled heartbeat allowed zero remote mutations, got " + enabledOps);
+  }
+
+  private static void testEmptyCodeWithoutPrevStableNotifiesAndKeepsState() throws Exception {
+    Path temp = createTempDir("fluxtray-tray-f2-");
+    Path codeDir = temp.resolve("drive/code");
+    Path logsDir = temp.resolve("drive/logs");
+    Path dsDir = temp.resolve("ds");
+    Path stateDir = temp.resolve("state");
+    Files.createDirectories(codeDir);
+    Files.createDirectories(logsDir);
+    Files.createDirectories(dsDir);
+
+    MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setRobotIdentityFile("FUEL");
+    RobotSafetyLockout lockout = new RobotSafetyLockout();
+    RobotFileOps rio = rioServer.fileOps(lockout, CLOCK);
+    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null, CLOCK);
+    RunPullPipeline pipeline =
+        new RunPullPipeline(
+            temp.resolve("hub"), stateDir, lockout, audio, CLOCK, ZoneId.systemDefault(), null);
+    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop", CLOCK);
+
+    // Deploy an EXPERIMENTAL package so jars/prev_stable.jar does NOT exist on robot.
+    Path cfg = createSampleFluxFigConfigs(temp.resolve("cfg"), "Drivetrain", 60.0);
+    Path jar = writeMinimalJar(temp.resolve("exp.jar"), "EXP_ONLY_JAR");
+    Path expZip =
+        PackageDeployer.createFluxPkgZip(
+            codeDir.resolve("EXP_v1_roborio-2026_fluxpkg.zip"),
+            new PackageManifest(
+                "EXP_v1_only",
+                "roborio-2026",
+                "EXPERIMENTAL",
+                "exp1234",
+                true,
+                configShaOf(cfg),
+                "boris"),
+            jar,
+            cfg);
+
+    List<String> errorToasts = new CopyOnWriteArrayList<>();
+    DriveWatcher watcher =
+        new DriveWatcher(
+            codeDir,
+            logsDir,
+            dsDir,
+            rio,
+            deployer,
+            pipeline,
+            lockout,
+            (lvl, title, msg) -> {
+              if ("ERROR".equalsIgnoreCase(lvl)) {
+                errorToasts.add(title + ":" + msg);
+              }
+            },
+            stateDir,
+            DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
+            null);
+
+    long t = 1_764_200_000_000L;
+    watcher.pollOnce(t);
+    assertEquals(
+        ActionType.DEPLOYED_PACKAGE,
+        watcher.pollOnce(t + 1_000L).action(),
+        "EXPERIMENTAL package deployed without creating prev_stable.jar");
+    assertTrue(!rio.remoteFileExists("jars/prev_stable.jar"), "prev_stable.jar absent");
+    String stateBeforeEmpty = Files.readString(watcher.stateFile(), StandardCharsets.UTF_8);
+
+    // Empty code/ and wait past 25 s debounce.
+    Files.delete(expZip);
+    assertEquals(ActionType.NONE, watcher.pollOnce(t + 5_000L).action(), "Debounce starts");
+    PollOutcome unavailable1 = watcher.pollOnce(t + 35_000L);
+    assertEquals(
+        ActionType.RESTORE_UNAVAILABLE,
+        unavailable1.action(),
+        "TRAY-F2: Missing prev_stable.jar returns RESTORE_UNAVAILABLE");
+    assertEquals(1, errorToasts.size(), "TRAY-F2: Emits exactly ONE ERROR notification");
+    assertTrue(
+        errorToasts.get(0).contains("FUEL") && errorToasts.get(0).contains("EXP_v1_only"),
+        "TRAY-F2: ERROR toast names robot and running package: " + errorToasts.get(0));
+    assertEquals(
+        stateBeforeEmpty,
+        Files.readString(watcher.stateFile(), StandardCharsets.UTF_8),
+        "TRAY-F2: Active state preserved unchanged when restore is unavailable");
+
+    // Repeated empty polls in the same empty period must NOT spam ERROR notifications.
+    PollOutcome unavailable2 = watcher.pollOnce(t + 40_000L);
+    assertEquals(
+        ActionType.RESTORE_UNAVAILABLE, unavailable2.action(), "Still RESTORE_UNAVAILABLE");
+    assertEquals(1, errorToasts.size(), "TRAY-F2: Still strictly 1 ERROR toast per empty period");
+    audio.close();
+  }
+
+  private static void testTransientValidationIoErrorIsRetriedNotLatched() throws Exception {
+    Path temp = createTempDir("fluxtray-tray-f7-");
+    Path codeDir = temp.resolve("drive/code");
+    Path logsDir = temp.resolve("drive/logs");
+    Path dsDir = temp.resolve("ds");
+    Path stateDir = temp.resolve("state");
+    Files.createDirectories(codeDir);
+    Files.createDirectories(logsDir);
+    Files.createDirectories(dsDir);
+
+    MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setRobotIdentityFile("FUEL");
+    RobotSafetyLockout lockout = new RobotSafetyLockout();
+    RobotFileOps rio = rioServer.fileOps(lockout, CLOCK);
+    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null, CLOCK);
+    RunPullPipeline pipeline =
+        new RunPullPipeline(
+            temp.resolve("hub"), stateDir, lockout, audio, CLOCK, ZoneId.systemDefault(), null);
+    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop", CLOCK);
+
+    Path rioCfg = createSampleFluxFigConfigs(temp.resolve("rio-cfg"), "Drivetrain", 60.0);
+    Path rioJar = writeMinimalJar(temp.resolve("rio.jar"), "RIO_TRANSIENT_JAR");
+    Path rioZip =
+        PackageDeployer.createFluxPkgZip(
+            codeDir.resolve("STABLE_rio_roborio-2026_fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_rio",
+                "roborio-2026",
+                "STABLE",
+                "abc1234",
+                false,
+                configShaOf(rioCfg),
+                "boris"),
+            rioJar,
+            rioCfg);
+    // Also drop a NEWER SystemCore package in code/ to prove per-platform selection picks roboRIO!
+    Path scCfg = createSampleFluxFigConfigs(temp.resolve("sc-cfg"), "can_s0", 60.0);
+    Path scJar = writeMinimalJar(temp.resolve("sc.jar"), "SC_NEWER_JAR");
+    Path scZip =
+        PackageDeployer.createFluxPkgZip(
+            codeDir.resolve("STABLE_sc_systemcore-2027_fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_sc",
+                "systemcore-2027",
+                "STABLE",
+                "def5678",
+                false,
+                configShaOf(scCfg),
+                "boris"),
+            scJar,
+            scCfg);
+    Files.setLastModifiedTime(
+        scZip, FileTime.fromMillis(Files.getLastModifiedTime(rioZip).toMillis() + 5_000L));
+
+    AtomicInteger validateCalls = new AtomicInteger(0);
+    DriveWatcher watcher =
+        new DriveWatcher(
+            codeDir,
+            logsDir,
+            dsDir,
+            rio,
+            deployer,
+            pipeline,
+            lockout,
+            (lvl, title, msg) -> {},
+            stateDir,
+            DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
+            null,
+            (zip, expectedPlatform) -> {
+              if (validateCalls.incrementAndGet() == 1) {
+                throw new IOException("Transient Drive file lock sharing violation");
+              }
+              return PackageDeployer.validatePackageArchiveLocally(zip, expectedPlatform);
+            });
+
+    long t = 1_764_300_000_000L;
+    assertEquals(
+        ActionType.NONE, watcher.pollOnce(t).action(), "Poll 1 stabilizes roboRIO package");
+    PollOutcome transientOut = watcher.pollOnce(t + 1_000L);
+    assertEquals(
+        ActionType.NONE,
+        transientOut.action(),
+        "TRAY-F7: Transient validation IOException must NOT return REJECTED_INVALID_PACKAGE");
+    assertTrue(
+        !Files.exists(watcher.stateFile()),
+        "TRAY-F7: Transient I/O error must NOT latch rejection in drive-watcher-state.json");
+    // Inside 2s backoff, does not re-validate yet.
+    assertEquals(ActionType.NONE, watcher.pollOnce(t + 2_000L).action(), "Respects backoff");
+    assertEquals(1, validateCalls.get(), "No premature retry inside backoff window");
+
+    // After backoff expires, retries validation and deploys the roboRIO package (ignoring newer
+    // SystemCore ZIP).
+    PollOutcome deployed = watcher.pollOnce(t + 4_000L);
+    assertEquals(
+        ActionType.DEPLOYED_PACKAGE,
+        deployed.action(),
+        "TRAY-F7: Retries after transient IOException and deploys matching platform package");
+    assertEquals(2, validateCalls.get(), "Validator invoked twice (1 transient fail + 1 success)");
+    assertEquals(
+        "RIO_TRANSIENT_JAR",
+        readJarMarker(rioServer.rootDir().resolve("Flux-RoboRIO-2027.jar")),
+        "TRAY-F7: Picked newest matching roborio-2026 package over newer systemcore-2027 package");
+
+    // Platform mismatch rejection is keyed by platform so a SystemCore controller still deploys
+    // scZip.
+    Files.delete(rioZip);
+    Path stateDir2 = temp.resolve("state2");
+    DriveWatcher rioOnlyWatcher =
+        new DriveWatcher(
+            codeDir,
+            logsDir,
+            dsDir,
+            rio,
+            deployer,
+            pipeline,
+            lockout,
+            (lvl, title, msg) -> {},
+            stateDir2,
+            DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
+            null);
+    rioOnlyWatcher.pollOnce(t + 10_000L);
+    assertEquals(
+        ActionType.REJECTED_INVALID_PACKAGE,
+        rioOnlyWatcher.pollOnce(t + 11_000L).action(),
+        "roboRIO rejects SystemCore-only package");
+    MockRobotServer scServer = new MockRobotServer(temp.resolve("sc"), "systemcore-2027");
+    scServer.setRobotIdentityFile("COMP_2027");
+    RobotFileOps scOps = scServer.fileOps(lockout, CLOCK);
+    DriveWatcher scWatcher =
+        new DriveWatcher(
+            codeDir,
+            logsDir,
+            dsDir,
+            scOps,
+            deployer,
+            pipeline,
+            lockout,
+            (lvl, title, msg) -> {},
+            stateDir2,
+            DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
+            null);
+    scWatcher.pollOnce(t + 12_000L);
+    assertEquals(
+        ActionType.DEPLOYED_PACKAGE,
+        scWatcher.pollOnce(t + 13_000L).action(),
+        "TRAY-F7: Platform-keyed rejection on roborio-2026 does not block systemcore-2027");
+    audio.close();
+  }
+
+  private static void testMultiRobotIdenticalDropAndAlignedEmptyConfigsDebounce() throws Exception {
+    Path temp = createTempDir("fluxtray-tray-17-");
+    Path codeDir = temp.resolve("drive/code");
+    Path configsDrop = codeDir.resolve("configs");
+    Path logsDir = temp.resolve("drive/logs");
+    Path dsDir = temp.resolve("ds");
+    Path stateDir = temp.resolve("state");
+    Files.createDirectories(codeDir);
+    Files.createDirectories(logsDir);
+    Files.createDirectories(dsDir);
+
+    MockRobotServer fuel = new MockRobotServer(temp.resolve("rio-fuel"), "roborio-2026");
+    fuel.setRobotIdentityFile("FUEL");
+    fuel.setRobotStateFile(false, false, "FUEL");
+    MockRobotServer coral = new MockRobotServer(temp.resolve("rio-coral"), "roborio-2026");
+    coral.setRobotIdentityFile("CORAL");
+    coral.setRobotStateFile(false, false, "CORAL");
+    MockRobotServer chassis3 = new MockRobotServer(temp.resolve("rio-c3"), "roborio-2026");
+    chassis3.setRobotIdentityFile("CHASSIS_3");
+    chassis3.setRobotStateFile(false, false, "CHASSIS_3");
+
+    // Seed base configs on all 3 robots so switchToStableConfig has a locked base on empty
+    // code/configs/.
+    Path initialCfg = createSampleFluxFigConfigs(temp.resolve("init-cfg"), "Drivetrain", 60.0);
+    RobotSafetyLockout lockout = new RobotSafetyLockout();
+    ConfigSwitcher switcher = new ConfigSwitcher(lockout);
+    for (MockRobotServer s : List.of(fuel, coral, chassis3)) {
+      switcher.pushFluxFigConfigs(
+          initialCfg, null, FluxFig.Mode.PRODUCTION, s.fileOps(lockout, CLOCK));
+    }
+
+    AtomicReference<MockRobotServer> active = new AtomicReference<>(fuel);
+    RobotFileOps switchable =
+        new RobotFileOps(new DelegatingRobotTransport(active::get), lockout, CLOCK, false);
+    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null, CLOCK);
+    RunPullPipeline pipeline =
+        new RunPullPipeline(
+            temp.resolve("hub"), stateDir, lockout, audio, CLOCK, ZoneId.systemDefault(), null);
+    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop", CLOCK);
+
+    // Drop identical configs into code/configs/ and apply to FUEL, CORAL, and CHASSIS_3.
+    createSampleFluxFigConfigs(configsDrop, "Drivetrain", 52.0);
+    DriveWatcher watcher =
+        new DriveWatcher(
+            codeDir,
+            logsDir,
+            dsDir,
+            switchable,
+            deployer,
+            pipeline,
+            lockout,
+            (lvl, title, msg) -> {},
+            stateDir,
+            DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
+            null);
+
+    long t = 1_764_400_000_000L;
+    watcher.pollOnce(t);
+    assertEquals(
+        ActionType.PUSHED_CONFIGS,
+        watcher.pollOnce(t + 1_000L).action(),
+        "TRAY-17: Identical code/configs/ drop applied to FUEL");
+
+    watcher.onRobotDisconnected();
+    active.set(coral);
+    watcher.onRobotConnected();
+    watcher.pollOnce(t + 2_000L);
+    assertEquals(
+        ActionType.PUSHED_CONFIGS,
+        watcher.pollOnce(t + 3_000L).action(),
+        "TRAY-17: Identical code/configs/ drop applied to CORAL");
+
+    watcher.onRobotDisconnected();
+    active.set(chassis3);
+    watcher.onRobotConnected();
+    watcher.pollOnce(t + 4_000L);
+    assertEquals(
+        ActionType.PUSHED_CONFIGS,
+        watcher.pollOnce(t + 5_000L).action(),
+        "TRAY-17: Identical code/configs/ drop applied to CHASSIS_3");
+
+    // Emptying code/configs/ obeys the exact >= 25 s debounce and restores STABLE configs on
+    // CHASSIS_3.
+    deleteCsvsInDir(configsDrop);
+    int restartsBeforeEmpty = chassis3.restartCount();
+    assertEquals(
+        ActionType.NONE, watcher.pollOnce(t + 10_000L).action(), "Empty configs poll 1 waits");
+    assertEquals(
+        ActionType.NONE,
+        watcher.pollOnce(t + 25_000L).action(),
+        "Empty configs at +15s still inside 25s debounce");
+    assertEquals(restartsBeforeEmpty, chassis3.restartCount(), "No early restore before 25s");
+    PollOutcome restored = watcher.pollOnce(t + 36_000L);
+    assertEquals(
+        ActionType.RESTORED_STABLE,
+        restored.action(),
+        "TRAY-17: Emptying code/configs/ restores STABLE configs after >= 25 s debounce");
+    assertEquals(
+        restartsBeforeEmpty + 1, chassis3.restartCount(), "CHASSIS_3 restarted on restore");
+    audio.close();
+  }
+
+  private static void testAudioRecorderFallbackFormatNegotiation() throws Exception {
+    Path temp = createTempDir("fluxtray-tray-18-audio-");
+    List<Float> triedRates = new CopyOnWriteArrayList<>();
+    byte[] pcm48k = new byte[48_000 / 5 * 2]; // 0.2s of 48 kHz 16-bit mono PCM
+    for (int i = 0; i < pcm48k.length / 2; i++) {
+      short sample = (short) Math.round(10_000.0 * Math.sin(2.0 * Math.PI * 440.0 * i / 48_000.0));
+      pcm48k[i * 2] = (byte) (sample & 0xFF);
+      pcm48k[i * 2 + 1] = (byte) ((sample >> 8) & 0xFF);
+    }
+
+    MultiMicAudioRecorder recorder =
+        new MultiMicAudioRecorder(
+            fmt -> {
+              triedRates.add(fmt.getSampleRate());
+              if (Math.round(fmt.getSampleRate()) != 48_000 || fmt.getChannels() != 1) {
+                throw new LineUnavailableException("Format unsupported: " + fmt);
+              }
+              AtomicInteger off = new AtomicInteger(0);
+              return new MultiMicAudioRecorder.PcmCapturePort() {
+                @Override
+                public int read(byte[] buf, int offset, int length) {
+                  int cur = off.get();
+                  if (cur >= pcm48k.length) {
+                    return -1;
+                  }
+                  int n = Math.min(length, pcm48k.length - cur);
+                  System.arraycopy(pcm48k, cur, buf, offset, n);
+                  off.addAndGet(n);
+                  return n;
+                }
+
+                @Override
+                public void close() {}
+              };
+            },
+            CLOCK);
+    try {
+      long nowMs = Instant.parse("2026-11-26T12:00:00Z").toEpochMilli();
+      recorder.onRobotStateChanged(true, nowMs);
+      Thread.sleep(60L);
+      recorder.onRobotStateChanged(false, nowMs + 5_000L);
+      assertTrue(recorder.isMicAvailable(), "TRAY-18: Mic available via 48 kHz fallback");
+      assertEquals(
+          List.of(16_000.0f, 44_100.0f, 48_000.0f),
+          triedRates,
+          "TRAY-18: Negotiated 16 kHz -> 44.1 kHz -> 48 kHz fallback order");
+      Path outDir = temp.resolve("audio-out");
+      Path wav = recorder.flushAudioFile(outDir);
+      byte[] wavBytes = Files.readAllBytes(wav);
+      int wavRate = ByteBuffer.wrap(wavBytes, 24, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
+      assertEquals(48_000, wavRate, "TRAY-18: WAV header records negotiated 48000 Hz sample rate");
+      String syncJson =
+          Files.readString(
+              outDir.resolve(MultiMicAudioRecorder.AUDIO_SYNC_FILE_NAME), StandardCharsets.UTF_8);
+      assertTrue(
+          syncJson.contains("\"sampleRateHz\": 48000") && syncJson.contains("\"channels\": 1"),
+          "TRAY-18: audio-sync.json records negotiated 48000 Hz / 1 ch: " + syncJson);
+    } finally {
+      recorder.close();
+    }
+  }
+
+  private static void testPipelineCrossVolumePartMoveDedupFmsSyncAndUnmodifiedRobotRunMeta()
+      throws Exception {
+    Path temp = createTempDir("fluxtray-pt5-pipeline-");
+    Path hubDir = temp.resolve("hub");
+    Path stateDir = temp.resolve("state");
+    Path dsDir = temp.resolve("ds");
+    Files.createDirectories(dsDir);
+
+    // TRAY-D02: Force cross-volume .part staging + atomic rename leaves zero .part files.
+    Path tmpZip = temp.resolve("completed.zip");
+    Files.writeString(tmpZip, "ZIP_DATA_BYTES", StandardCharsets.UTF_8);
+    Path targetDir = temp.resolve("drive-logs");
+    Path published =
+        RunPullPipeline.publishCompletedZip(tmpZip, targetDir, "match-logs_xvol.zip", false, true);
+    assertEquals(targetDir.resolve("match-logs_xvol.zip"), published, "Cross-volume ZIP published");
+    assertEquals(
+        "ZIP_DATA_BYTES", Files.readString(published, StandardCharsets.UTF_8), "ZIP intact");
+    assertTrue(!Files.exists(tmpZip), "Temp ZIP deleted after cross-volume copy");
+    try (Stream<Path> s = Files.list(targetDir)) {
+      List<Path> files = s.toList();
+      assertEquals(1, files.size(), "Target dir has strictly 1 file (zero leftover .part)");
+      assertTrue(
+          !files.get(0).getFileName().toString().endsWith(".part"),
+          "No .part file left after cross-volume publish");
+    }
+
+    // TRAY-D03: syncPendingFmsRuns downloads robot logs ONCE across 3 pending field runs.
+    MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setRobotIdentityFile("FUEL");
+    rioServer.seedSimulatedMatchLogs("2026-11-27_15-00-00", "FUEL", "cafebabe");
+    String originalRobotRunMeta =
+        Files.readString(
+            rioServer.rootDir().resolve("logs/" + FluxContracts.RUN_META_FILENAME),
+            StandardCharsets.UTF_8);
+
+    RobotSafetyLockout lockout = new RobotSafetyLockout();
+    RobotFileOps rio = rioServer.fileOps(lockout, CLOCK);
+    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null, CLOCK);
+    RunPullPipeline pipeline =
+        new RunPullPipeline(hubDir, stateDir, lockout, audio, CLOCK, ZoneId.systemDefault(), null);
+
+    for (int i = 1; i <= 3; i++) {
+      pipeline.captureFieldSideFmsRun("Qual_" + i + "_FUEL", "FUEL", "1111111", "22222222", dsDir);
+    }
+    int opsBeforeFmsSync = rioServer.operationLog().size();
+    List<CompletedRunBundle> synced = pipeline.syncPendingFmsRuns(rio);
+    assertEquals(3, synced.size(), "Synced all 3 pending FMS runs");
+    List<String> fmsOps =
+        rioServer.operationLog().subList(opsBeforeFmsSync, rioServer.operationLog().size());
+    long listLogCount = fmsOps.stream().filter("listLogs"::equals).count();
+    assertEquals(
+        1L,
+        listLogCount,
+        "TRAY-D03: 3 pending FMS runs must probe/download robot logs ONCE: " + fmsOps);
+
+    // PT-6: Robot run-meta.json preserved byte-for-byte unmodified while tray-run-meta.json parses
+    // via FluxContracts.RunMeta.
+    Path syncedRunDir = synced.get(0).runDir();
+    assertEquals(
+        originalRobotRunMeta,
+        Files.readString(
+            syncedRunDir.resolve(FluxContracts.RUN_META_FILENAME), StandardCharsets.UTF_8),
+        "PT-6: Robot run-meta.json preserved byte-for-byte unmodified");
+    String trayMetaRaw =
+        Files.readString(
+            syncedRunDir.resolve(FluxContracts.TRAY_RUN_META_FILENAME), StandardCharsets.UTF_8);
+    FluxContracts.RunMeta parsed = FluxContracts.RunMeta.fromJson(trayMetaRaw);
+    assertEquals("FUEL", parsed.robotId(), "tray-run-meta robotId=FUEL");
+    assertEquals(FluxContracts.SOURCE_ROBOT, parsed.robotIdSource(), "robotIdSource tagged robot");
+
+    // TRAY-09: pushFluxFigConfigs snapshots rollback ring before replacing deploy/configs.
+    Path cfg = createSampleFluxFigConfigs(temp.resolve("cfg-push"), "Drivetrain", 60.0);
+    Files.writeString(
+        rioServer.rootDir().resolve("Flux-RoboRIO-2027.jar"),
+        "ACTIVE_JAR_SNAP",
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        rioServer.rootDir().resolve("deploy/marker.txt"), "BEFORE_PUSH", StandardCharsets.UTF_8);
+    Files.copy(
+        cfg.resolve("parameters.csv"),
+        rioServer.rootDir().resolve("deploy/configs/parameters.csv"));
+    ConfigSwitcher switcher = new ConfigSwitcher(lockout);
+    switcher.pushFluxFigConfigs(cfg, "FUEL", FluxFig.Mode.PRODUCTION, rio);
+    assertEquals(
+        "BEFORE_PUSH",
+        rio.readRemoteText("jars/prev_1_deploy/marker.txt"),
+        "TRAY-09: pushFluxFigConfigs snapshots rollback ring deploy/ into prev_1_deploy/");
+    assertEquals(
+        "ACTIVE_JAR_SNAP",
+        Files.readString(rioServer.rootDir().resolve("jars/prev_1.jar"), StandardCharsets.UTF_8),
+        "TRAY-09: pushFluxFigConfigs snapshots active JAR into prev_1.jar");
+    audio.close();
+  }
+
+  private static void testStateFileErrorsReportedOnceAndCliMainExecution() throws Exception {
+    Path temp = createTempDir("fluxtray-tray-f8-");
+    Path stateDir = temp.resolve("state");
+    Files.createDirectories(stateDir);
+
+    // Corrupt drive-watcher-state.json & synced-remote-files.json report WARN once through
+    // NotificationSink.
+    Path corruptDwState = stateDir.resolve(DriveWatcher.STATE_FILE_NAME);
+    Files.writeString(corruptDwState, "{NOT_VALID_JSON", StandardCharsets.UTF_8);
+    List<String> dwWarns = new ArrayList<>();
+    DriveWatcherStateStore store =
+        new DriveWatcherStateStore(
+            corruptDwState, (lvl, title, msg) -> dwWarns.add(lvl + ":" + title));
+    store.load();
+    assertEquals(
+        1, dwWarns.size(), "Corrupt drive-watcher-state.json reported strictly once: " + dwWarns);
+
+    Path corruptLedger = stateDir.resolve(SyncedLedger.LEDGER_FILE_NAME);
+    Files.writeString(corruptLedger, "{BROKEN_LEDGER", StandardCharsets.UTF_8);
+    List<String> ledgerWarns = new ArrayList<>();
+    SyncedLedger ledger =
+        new SyncedLedger(corruptLedger, (lvl, title, msg) -> ledgerWarns.add(lvl + ":" + title));
+    ledger.load();
+    ledger.load();
+    assertEquals(1, ledgerWarns.size(), "Corrupt synced-remote-files.json reported strictly once");
+
+    // TRAY-D04: -Dflux.state.dir honored by resolveStateDir when --state-dir is omitted.
+    String prevStateProp = System.getProperty("flux.state.dir");
+    try {
+      Path customPropDir = temp.resolve("prop-state");
+      System.setProperty("flux.state.dir", customPropDir.toString());
+      assertEquals(
+          customPropDir,
+          FluxTrayMain.resolveStateDir(FluxTrayCli.parse(new String[] {"--tray"})),
+          "TRAY-D04: -Dflux.state.dir honored in tray mode");
+      Path cliOverride = temp.resolve("cli-state");
+      assertEquals(
+          cliOverride,
+          FluxTrayMain.resolveStateDir(
+              FluxTrayCli.parse(new String[] {"--tray", "--state-dir", cliOverride.toString()})),
+          "--state-dir overrides -Dflux.state.dir");
+    } finally {
+      if (prevStateProp != null) {
+        System.setProperty("flux.state.dir", prevStateProp);
+      } else {
+        System.clearProperty("flux.state.dir");
+      }
+    }
+
+    assertEquals(0, FluxTrayMain.execute(new String[] {"--version"}, CLOCK), "--version exits 0");
+    assertEquals(0, FluxTrayMain.execute(new String[] {"--help"}, CLOCK), "--help exits 0");
+    assertEquals(
+        0, FluxTrayMain.execute(new String[] {"--self-test"}, CLOCK), "--self-test exits 0");
+  }
+
+  private static void deleteCsvsInDir(Path dir) throws IOException {
+    if (dir == null || !Files.isDirectory(dir)) {
+      return;
+    }
+    try (Stream<Path> s = Files.list(dir)) {
+      for (Path p : s.toList()) {
+        if (Files.isRegularFile(p)
+            && p.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".csv")) {
+          Files.deleteIfExists(p);
+        }
+      }
+    }
   }
 
   private static Path writeMinimalJar(Path jarPath, String marker) throws IOException {
@@ -6160,8 +7421,8 @@ public final class FluxTrayTest {
     return out.toByteArray();
   }
 
-  private static Path createSampleFluxFigConfigs(
-      Path dir, String swerveBus, double statorLimitAmps) throws IOException {
+  private static Path createSampleFluxFigConfigs(Path dir, String swerveBus, double statorLimitAmps)
+      throws IOException {
     Files.createDirectories(dir);
     boolean isRoboRio = !"can_s0".equals(swerveBus) && !"can_s1".equals(swerveBus);
     String ctrl = isRoboRio ? "ROBORIO_CANIVORE_2026" : "SYSTEMCORE_2027";
@@ -6188,8 +7449,9 @@ public final class FluxTrayTest {
             + mechBus
             + "\n"
             + "loopPeriodMs,"
-            + (isRoboRio ? "20.0,20.0" : "5.0,5.0")
-            + "\n",
+            + (isRoboRio ? "20,20" : "5,5")
+            + "\n"
+            + "maxLinearSpeedMps,4.5,4.5\n",
         StandardCharsets.UTF_8);
     Files.writeString(
         dir.resolve("mechanisms.csv"),
@@ -6209,8 +7471,7 @@ public final class FluxTrayTest {
         StandardCharsets.UTF_8);
     Files.writeString(
         dir.resolve("range_table.csv"),
-        "distanceMeters,shooterRps,hoodRotations,timeOfFlightSec\n"
-            + "2.0,35.0,0.15,0.32\n",
+        "distanceMeters,shooterRps,hoodRotations,timeOfFlightSec\n" + "2.0,35.0,0.15,0.32\n",
         StandardCharsets.UTF_8);
     Files.writeString(
         dir.resolve("batteries.csv"),

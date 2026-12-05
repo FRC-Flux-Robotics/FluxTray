@@ -18,7 +18,7 @@ javac --release 17 -encoding UTF-8 -Xlint:all,-serial -Werror -cp libs/fluxfig-1
 javac --release 17 -encoding UTF-8 -Xlint:all,-serial -Werror -cp build/classes/main:libs/fluxfig-1.0.0.jar -d build/classes/test $(find src/test/java -name "*.java" | sort)
 
 echo "[2/3] Running FluxTray unit, MockRobotServer & SystemCore Watch Metric tests..."
-java -ea -Djava.awt.headless=true -cp build/classes/main:build/classes/test:libs/fluxfig-1.0.0.jar frc.flux.tray.FluxTrayTest
+java -ea -Djava.awt.headless=true -cp build/classes/main:build/classes/test:src/test/resources:libs/fluxfig-1.0.0.jar frc.flux.tray.FluxTrayTest
 
 echo "[3/3] Packaging self-contained executable build/libs/FluxTray.jar & dist/FluxTray.jar..."
 (
@@ -40,5 +40,6 @@ Implementation-Version: ${RESOLVED_VERSION}
 EOF
 jar --create --date=1980-01-01T00:00:02Z --file build/libs/FluxTray.jar --manifest build/MANIFEST.MF -C build/classes/main .
 cp build/libs/FluxTray.jar dist/FluxTray.jar
+java -Djava.awt.headless=true -jar dist/FluxTray.jar --self-test
 
 echo "Done! Executable JAR: $ROOT_DIR/dist/FluxTray.jar (version=${RESOLVED_VERSION})"

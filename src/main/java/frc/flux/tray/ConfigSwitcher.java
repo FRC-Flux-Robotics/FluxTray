@@ -1,5 +1,6 @@
 package frc.flux.tray;
 
+import frc.lib.fluxfig.FluxContracts;
 import frc.lib.fluxfig.FluxFig;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -21,8 +22,7 @@ public final class ConfigSwitcher {
 
   /**
    * Backup of {@code deploy/configs} captured before the first behavioral preset overwrite on a
-   * controller that does not yet have {@code jars/prev_stable_deploy/configs/parameters.csv} (e.g.,
-   * a controller loaded via {@code ./gradlew deploy} or an {@code EXPERIMENTAL} package).
+   * controller that does not yet have {@code jars/prev_stable_deploy/configs/parameters.csv}.
    */
   public static final String PRE_PRESET_BASE_DIR = "jars/prev_preset_base_configs";
 
@@ -35,11 +35,7 @@ public final class ConfigSwitcher {
 
   /** Outcome of switching the connected robot's active config channel or behavioral preset. */
   public record ConfigSwitchResult(
-      String robotId,
-      String channel,
-      String preset,
-      FluxFig.Mode mode,
-      String configSha256) {}
+      String robotId, String channel, String preset, FluxFig.Mode mode, String configSha256) {}
 
   private final RobotSafetyLockout lockout;
 
@@ -80,59 +76,73 @@ public final class ConfigSwitcher {
 
   /**
    * Atomically pushes {@code FluxFig} CSV configs in {@link FluxFig.Mode#PRODUCTION} mode after
-   * local {@link FluxFig#validateStrict()} and restarts robot code so boot-time gains reload.
+   * local {@link FluxFig#validateStrict()}, snapshots the rollback ring, and restarts robot code.
    */
-  public String pushFluxFigConfigs(
-      Path configDir, String activeProfileOverlay, RobotTransport robot) throws IOException {
+  public String pushFluxFigConfigs(Path configDir, String activeProfileOverlay, RobotFileOps robot)
+      throws IOException {
     return pushFluxFigConfigs(configDir, activeProfileOverlay, FluxFig.Mode.PRODUCTION, robot);
   }
 
   /**
-   * Atomically pushes {@code FluxFig} CSV configs + {@code active-profile.txt} as a single staged
-   * directory swap, clears any stale tuned snapshot, and restarts robot code.
+   * Atomically pushes the full {@code FluxFig} CSV directory + {@code active-profile.txt} as a
+   * single staged directory swap after computing full-directory {@code ConfigSHA256}, snapshots the
+   * rollback ring, clears any stale tuned snapshot, and restarts robot code.
    */
   public String pushFluxFigConfigs(
-      Path configDir, String activeProfileOverlay, FluxFig.Mode mode, RobotTransport robot)
+      Path configDir, String activeProfileOverlay, FluxFig.Mode mode, RobotFileOps robot)
       throws IOException {
     RobotSafetyLockout.TransferLease lease =
         lockout.beginTransferLeaseOrThrow(
             "pushFluxFigConfigs:" + activeProfileOverlay + ":" + mode);
     try (lease) {
       robot.assertRobotDisabledForTransfer("pushFluxFigConfigs");
-      String effectiveProfile = resolveIdentifiedProfileOrThrow(activeProfileOverlay, robot);
-      FluxFig fig = new FluxFig(configDir);
-      fig.setActiveProfile(effectiveProfile);
-      List<String> violations = fig.validateStrict();
-      if (!violations.isEmpty()) {
-        throw new IllegalStateException("FluxFig safety gate blocked config push: " + violations);
+      String effectiveProfile = robot.resolveIdentifiedProfileOrThrow(activeProfileOverlay);
+      Path stagedDir = Files.createTempDirectory("fluxtray-cfg-push-");
+      try {
+        copyAllCsvFiles(configDir, stagedDir);
+        if (!Files.isRegularFile(stagedDir.resolve("parameters.csv"))) {
+          throw new IOException(
+              "Config directory is missing required parameters.csv: " + configDir);
+        }
+        FluxFig fig = new FluxFig(stagedDir);
+        fig.setActiveProfile(effectiveProfile);
+        List<String> violations = fig.validateStrict();
+        if (!violations.isEmpty()) {
+          throw new IllegalStateException("FluxFig safety gate blocked config push: " + violations);
+        }
+        String sha = fig.getConfigSha256();
+        String channel = (mode == FluxFig.Mode.TUNING) ? "EXPERIMENTAL" : "STABLE";
+        String preset = (mode == FluxFig.Mode.TUNING) ? "live-tuning" : "STABLE";
+        String directive =
+            FluxFig.formatActiveProfileDirective(effectiveProfile, mode, sha, channel, preset);
+        Files.writeString(
+            stagedDir.resolve(FluxFig.ACTIVE_PROFILE_FILE), directive, StandardCharsets.UTF_8);
+
+        PackageDeployer.snapshotRollbackRingForConfigChange(robot);
+        robot.replaceRemoteDirectoryAtomic(stagedDir, "deploy/configs");
+        if (mode == FluxFig.Mode.PRODUCTION) {
+          refreshLockedBaseFromLiveConfigs(robot, sha);
+        }
+        robot.deleteRemoteFile(FluxContracts.TUNED_SNAPSHOT_REMOTE_PATH);
+        robot.restartRobotCode();
+        return sha;
+      } finally {
+        PackageDeployer.deleteRecursively(stagedDir);
       }
-      String sha = fig.getConfigSha256();
-      String channel = (mode == FluxFig.Mode.TUNING) ? "EXPERIMENTAL" : "STABLE";
-      String preset = (mode == FluxFig.Mode.TUNING) ? "live-tuning" : "STABLE";
-      String directive =
-          FluxFig.formatActiveProfileDirective(effectiveProfile, mode, sha, channel, preset);
-      replaceRemoteConfigsFromLocalDirAtomic(configDir, directive, robot);
-      if (mode == FluxFig.Mode.PRODUCTION) {
-        refreshLockedBaseFromLiveConfigs(robot, sha);
-      }
-      robot.deleteRemoteFile(FluxFig.DEFAULT_TMP_TUNED_SNAPSHOT_REMOTE_PATH);
-      robot.restartRobotCode();
-      return sha;
     }
   }
 
   /**
    * Restores the robot's locked {@code STABLE} config base from {@code
-   * jars/prev_stable_deploy/configs} (or {@link #PRE_PRESET_BASE_DIR} when the controller was
-   * loaded without a {@code STABLE} package), locks {@code Mode.PRODUCTION}, clears any temporary
-   * tuned snapshot, and restarts robot code. Fails closed if neither locked base exists.
+   * jars/prev_stable_deploy/configs} (or {@link #PRE_PRESET_BASE_DIR}), locks {@code
+   * Mode.PRODUCTION}, clears any temporary tuned snapshot, and restarts robot code.
    */
-  public ConfigSwitchResult switchToStableConfig(RobotTransport robot) throws IOException {
+  public ConfigSwitchResult switchToStableConfig(RobotFileOps robot) throws IOException {
     RobotSafetyLockout.TransferLease lease =
         lockout.beginTransferLeaseOrThrow("switchToStableConfig");
     try (lease) {
       robot.assertRobotDisabledForTransfer("switchToStableConfig");
-      String robotId = resolveIdentifiedProfileOrThrow(null, robot);
+      String robotId = robot.resolveIdentifiedProfileOrThrow(null);
       String baseDir;
       if (robot.remoteFileExists(PREV_STABLE_CONFIGS_DIR + "/parameters.csv")) {
         baseDir = PREV_STABLE_CONFIGS_DIR;
@@ -155,22 +165,19 @@ public final class ConfigSwitcher {
               robotId, FluxFig.Mode.PRODUCTION, sha, "STABLE", "STABLE");
       replaceRemoteConfigsAtomic(baseCsvs, directive, robot);
       robot.writeRemoteText(LAST_STABLE_CONFIG_SHA_FILE, sha + "\n");
-      robot.deleteRemoteFile(FluxFig.DEFAULT_TMP_TUNED_SNAPSHOT_REMOTE_PATH);
+      robot.deleteRemoteFile(FluxContracts.TUNED_SNAPSHOT_REMOTE_PATH);
       robot.restartRobotCode();
       return new ConfigSwitchResult(robotId, "STABLE", "STABLE", FluxFig.Mode.PRODUCTION, sha);
     }
   }
 
   /**
-   * Merges a behavioral delta preset CSV onto the connected robot's locked hardware base ({@code
-   * jars/prev_stable_deploy/configs}, or {@link #PRE_PRESET_BASE_DIR} captured prior to the first
-   * preset switch), validates the complete config set strictly locally, atomically replaces {@code
-   * deploy/configs} with all base CSVs + merged {@code parameters.csv} + {@code
-   * active-profile.txt} ({@code channel=EXPERIMENTAL}), clears stale tuned snapshots, and restarts
-   * robot code.
+   * Merges a behavioral delta preset CSV onto the connected robot's locked hardware base, validates
+   * the complete config set strictly locally, atomically replaces {@code deploy/configs}, clears
+   * stale tuned snapshots, and restarts robot code.
    */
   public ConfigSwitchResult switchToBehavioralPreset(
-      Path presetCsv, FluxFig.Mode mode, RobotTransport robot) throws IOException {
+      Path presetCsv, FluxFig.Mode mode, RobotFileOps robot) throws IOException {
     if (presetCsv == null || !Files.isRegularFile(presetCsv)) {
       throw new IOException("Behavioral preset CSV not found: " + presetCsv);
     }
@@ -186,7 +193,7 @@ public final class ConfigSwitcher {
         lockout.beginTransferLeaseOrThrow("switchToBehavioralPreset:" + presetName);
     try (lease) {
       robot.assertRobotDisabledForTransfer("switchToBehavioralPreset:" + presetName);
-      String robotId = resolveIdentifiedProfileOrThrow(null, robot);
+      String robotId = robot.resolveIdentifiedProfileOrThrow(null);
       String baseDir = resolveOrSnapshotPresetBaseDir(robot);
       Map<String, String> baseCsvs = loadRemoteCsvDirectory(robot, baseDir);
       String baseParams = baseCsvs.get("parameters.csv");
@@ -206,37 +213,41 @@ public final class ConfigSwitcher {
           FluxFig.formatActiveProfileDirective(
               robotId, effectiveMode, mergedSha, "EXPERIMENTAL", presetName);
       replaceRemoteConfigsAtomic(candidateCsvs, directive, robot);
-      robot.deleteRemoteFile(FluxFig.DEFAULT_TMP_TUNED_SNAPSHOT_REMOTE_PATH);
+      robot.deleteRemoteFile(FluxContracts.TUNED_SNAPSHOT_REMOTE_PATH);
       robot.restartRobotCode();
-      return new ConfigSwitchResult(
-          robotId, "EXPERIMENTAL", presetName, effectiveMode, mergedSha);
+      return new ConfigSwitchResult(robotId, "EXPERIMENTAL", presetName, effectiveMode, mergedSha);
     }
   }
 
   /**
-   * Switches the connected robot into {@code Mode.TUNING} ({@code channel=EXPERIMENTAL}, {@code
-   * preset=live-tuning}) without modifying any CSVs or {@code jars/prev_stable_deploy/}, wipes any
-   * stale {@code /tmp/fluxfig-tuned-snapshot.txt}, and restarts robot code so NT4 tuning activates.
+   * Switches the connected robot into {@code Mode.TUNING} ({@code channel=EXPERIMENTAL}) without
+   * modifying CSVs or {@code jars/prev_stable_deploy/}, preserving any active behavioral preset
+   * name in {@code active-profile.txt}, wipes any stale tuned snapshot, and restarts robot code.
    */
-  public ConfigSwitchResult switchToLiveTuning(RobotTransport robot) throws IOException {
+  public ConfigSwitchResult switchToLiveTuning(RobotFileOps robot) throws IOException {
     RobotSafetyLockout.TransferLease lease =
         lockout.beginTransferLeaseOrThrow("switchToLiveTuning");
     try (lease) {
       robot.assertRobotDisabledForTransfer("switchToLiveTuning");
-      String robotId = resolveIdentifiedProfileOrThrow(null, robot);
+      String robotId = robot.resolveIdentifiedProfileOrThrow(null);
       Map<String, String> remoteCsvs = loadRemoteCsvDirectory(robot, "deploy/configs");
       String sha =
           remoteCsvs.containsKey("parameters.csv")
               ? validateAndHashRemoteCsvs(remoteCsvs, robotId)
               : "";
+      String existingRaw = robot.readRemoteText("deploy/configs/" + FluxFig.ACTIVE_PROFILE_FILE);
+      FluxFig.ActiveProfileDirective existing =
+          (existingRaw != null && !existingRaw.isBlank())
+              ? FluxFig.parseActiveProfileDirective(existingRaw)
+              : null;
+      String preset = hasBehavioralPreset(existing) ? existing.preset().trim() : "live-tuning";
       robot.writeRemoteText(
           "deploy/configs/" + FluxFig.ACTIVE_PROFILE_FILE,
           FluxFig.formatActiveProfileDirective(
-              robotId, FluxFig.Mode.TUNING, sha, "EXPERIMENTAL", "live-tuning"));
-      robot.deleteRemoteFile(FluxFig.DEFAULT_TMP_TUNED_SNAPSHOT_REMOTE_PATH);
+              robotId, FluxFig.Mode.TUNING, sha, "EXPERIMENTAL", preset));
+      robot.deleteRemoteFile(FluxContracts.TUNED_SNAPSHOT_REMOTE_PATH);
       robot.restartRobotCode();
-      return new ConfigSwitchResult(
-          robotId, "EXPERIMENTAL", "live-tuning", FluxFig.Mode.TUNING, sha);
+      return new ConfigSwitchResult(robotId, "EXPERIMENTAL", preset, FluxFig.Mode.TUNING, sha);
     }
   }
 
@@ -249,11 +260,10 @@ public final class ConfigSwitcher {
       String activeProfileOverlay,
       FluxFig.Mode mode,
       String expectedConfigSha256,
-      RobotTransport robot)
+      RobotFileOps robot)
       throws IOException {
     RobotSafetyLockout.TransferLease lease =
-        lockout.beginTransferLeaseOrThrow(
-            "switchActiveMode:" + activeProfileOverlay + ":" + mode);
+        lockout.beginTransferLeaseOrThrow("switchActiveMode:" + activeProfileOverlay + ":" + mode);
     try (lease) {
       robot.assertRobotDisabledForTransfer("switchActiveMode");
       String profile = activeProfileOverlay;
@@ -269,18 +279,12 @@ public final class ConfigSwitcher {
           sha = existing.expectedConfigSha256();
         }
       }
-      String effectiveProfile = resolveIdentifiedProfileOrThrow(profile, robot);
-      boolean hasActiveBehavioralPreset =
-          existing != null
-              && existing.preset() != null
-              && !existing.preset().isBlank()
-              && !"STABLE".equalsIgnoreCase(existing.preset())
-              && !"live-tuning".equalsIgnoreCase(existing.preset());
+      String effectiveProfile = robot.resolveIdentifiedProfileOrThrow(profile);
       String channel;
       String preset;
-      if (hasActiveBehavioralPreset) {
+      if (hasBehavioralPreset(existing)) {
         channel = "EXPERIMENTAL";
-        preset = existing.preset();
+        preset = existing.preset().trim();
       } else {
         channel = (mode == FluxFig.Mode.TUNING) ? "EXPERIMENTAL" : "STABLE";
         preset = (mode == FluxFig.Mode.TUNING) ? "live-tuning" : "STABLE";
@@ -293,10 +297,13 @@ public final class ConfigSwitcher {
     }
   }
 
-  /** Harvests {@code /tmp/fluxfig-tuned-snapshot.txt}, promotes {@code vN+1}, atomically pushes CSVs, and restarts. */
+  /**
+   * Harvests the remote tuned snapshot, promotes {@code vN+1}, atomically pushes CSVs, and
+   * restarts.
+   */
   public FluxFig.ReleaseEntry promoteRemoteTuningSnapshot(
-      Path hubConfigsDir, String author, String notes, RobotTransport robot) throws IOException {
-    String remoteTmpPath = FluxFig.DEFAULT_TMP_TUNED_SNAPSHOT_REMOTE_PATH;
+      Path hubConfigsDir, String author, String notes, RobotFileOps robot) throws IOException {
+    String remoteTmpPath = FluxContracts.TUNED_SNAPSHOT_REMOTE_PATH;
     String snapshotText;
     RobotSafetyLockout.TransferLease readLease =
         lockout.beginTransferLeaseOrThrow("promoteRemoteTuningSnapshot");
@@ -328,7 +335,15 @@ public final class ConfigSwitcher {
     return release;
   }
 
-  private static void refreshLockedBaseFromLiveConfigs(RobotTransport robot, String stableSha)
+  private static boolean hasBehavioralPreset(FluxFig.ActiveProfileDirective directive) {
+    return directive != null
+        && directive.preset() != null
+        && !directive.preset().isBlank()
+        && !"STABLE".equalsIgnoreCase(directive.preset().trim())
+        && !"live-tuning".equalsIgnoreCase(directive.preset().trim());
+  }
+
+  private static void refreshLockedBaseFromLiveConfigs(RobotFileOps robot, String stableSha)
       throws IOException {
     boolean hasPrevStable = robot.remoteFileExists(PREV_STABLE_CONFIGS_DIR + "/parameters.csv");
     if (hasPrevStable) {
@@ -348,8 +363,10 @@ public final class ConfigSwitcher {
     }
   }
 
-  /** Recomputes and records {@link #LAST_STABLE_CONFIG_SHA_FILE} from a remote configs directory. */
-  static void refreshLastStableHashFromRemoteDir(RobotTransport robot, String remoteConfigsDir)
+  /**
+   * Recomputes and records {@link #LAST_STABLE_CONFIG_SHA_FILE} from a remote configs directory.
+   */
+  static void refreshLastStableHashFromRemoteDir(RobotFileOps robot, String remoteConfigsDir)
       throws IOException {
     if (!robot.remoteFileExists(remoteConfigsDir + "/parameters.csv")) {
       return;
@@ -368,7 +385,7 @@ public final class ConfigSwitcher {
   }
 
   private static void assertLockedBaseMatchesLastStableHash(
-      RobotTransport robot, String baseDir, String baseSha) throws IOException {
+      RobotFileOps robot, String baseDir, String baseSha) throws IOException {
     String existingRaw = robot.readRemoteText("deploy/configs/" + FluxFig.ACTIVE_PROFILE_FILE);
     if (existingRaw != null && !existingRaw.isBlank()) {
       FluxFig.ActiveProfileDirective existing = FluxFig.parseActiveProfileDirective(existingRaw);
@@ -402,7 +419,7 @@ public final class ConfigSwitcher {
     }
   }
 
-  private static String resolveOrSnapshotPresetBaseDir(RobotTransport robot) throws IOException {
+  private static String resolveOrSnapshotPresetBaseDir(RobotFileOps robot) throws IOException {
     if (robot.remoteFileExists(PREV_STABLE_CONFIGS_DIR + "/parameters.csv")) {
       return PREV_STABLE_CONFIGS_DIR;
     }
@@ -421,24 +438,8 @@ public final class ConfigSwitcher {
     return PRE_PRESET_BASE_DIR;
   }
 
-  private static String resolveIdentifiedProfileOrThrow(
-      String explicitProfile, RobotTransport robot) throws IOException {
-    if (explicitProfile != null && !explicitProfile.isBlank()) {
-      return explicitProfile.trim();
-    }
-    String detected = robot.detectRobotIdentity();
-    if (RobotTransport.isUnknownRobotIdentity(detected)) {
-      if (robot.isBootstrapAllowed()) {
-        return "DEFAULT";
-      }
-      throw new IllegalStateException(
-          "Robot identity is unknown — write the robot name (e.g. CHASSIS_3, FUEL, CORAL) to /home/lvuser/robot-identity.txt first.");
-    }
-    return detected.trim();
-  }
-
   private static Map<String, String> loadRemoteCsvDirectory(
-      RobotTransport robot, String remoteConfigsDir) throws IOException {
+      RobotFileOps robot, String remoteConfigsDir) throws IOException {
     Map<String, String> csvs = new LinkedHashMap<>();
     List<String> names = new ArrayList<>(robot.listRemoteCsvFiles(remoteConfigsDir));
     if (!names.contains("parameters.csv")) {
@@ -488,7 +489,7 @@ public final class ConfigSwitcher {
   }
 
   private static void replaceRemoteConfigsAtomic(
-      Map<String, String> csvFiles, String activeProfileDirective, RobotTransport robot)
+      Map<String, String> csvFiles, String activeProfileDirective, RobotFileOps robot)
       throws IOException {
     Path stagedDir = Files.createTempDirectory("fluxtray-cfg-stage-");
     try {
@@ -506,18 +507,10 @@ public final class ConfigSwitcher {
   }
 
   private static void replaceRemoteConfigsFromLocalDirAtomic(
-      Path configDir, String activeProfileDirective, RobotTransport robot) throws IOException {
+      Path configDir, String activeProfileDirective, RobotFileOps robot) throws IOException {
     Path stagedDir = Files.createTempDirectory("fluxtray-cfg-push-");
     try {
-      try (Stream<Path> s = Files.list(configDir)) {
-        for (Path csv :
-            s.filter(Files::isRegularFile)
-                .filter(p -> p.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".csv"))
-                .sorted()
-                .toList()) {
-          Files.copy(csv, stagedDir.resolve(csv.getFileName()));
-        }
-      }
+      copyAllCsvFiles(configDir, stagedDir);
       Files.writeString(
           stagedDir.resolve(FluxFig.ACTIVE_PROFILE_FILE),
           activeProfileDirective,
@@ -525,6 +518,18 @@ public final class ConfigSwitcher {
       robot.replaceRemoteDirectoryAtomic(stagedDir, "deploy/configs");
     } finally {
       PackageDeployer.deleteRecursively(stagedDir);
+    }
+  }
+
+  private static void copyAllCsvFiles(Path configDir, Path stagedDir) throws IOException {
+    try (Stream<Path> s = Files.list(configDir)) {
+      for (Path csv :
+          s.filter(Files::isRegularFile)
+              .filter(p -> p.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".csv"))
+              .sorted()
+              .toList()) {
+        Files.copy(csv, stagedDir.resolve(csv.getFileName()));
+      }
     }
   }
 }
