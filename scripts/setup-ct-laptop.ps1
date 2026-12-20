@@ -218,5 +218,6 @@ if ($warnings.Count -eq 0) {
 Write-Host "Next steps:"
 Write-Host "  1. Open Elastic (load $elasticTest) and AdvantageScope."
 Write-Host "  2. Keep FluxTray CLOSED during Phase 2.3 bring-up; launch '$shortcutPath' before Phase 4 outdoors."
-Write-Host "  3. After Tuner X mapping + one-time '.\gradlew deploy -x test' + '.\gradlew buildFluxPkg', run:"
+Write-Host "  3. After Tuner X mapping + committing CSVs + '.\gradlew.bat deploy -x test' + '.\gradlew.bat buildFluxPkg -Pchannel=STABLE' (only copy the new STABLE ZIP to $InstallDir if exit code is 0), run:"
 Write-Host "     java -jar `"$dstTray`" --bootstrap-roborio $RobotId --host $RobotHost --roborio --package `"$dstStable`""
+Write-Host "     Confirm 'Seeded STABLE ... config=<sha>' matches your committed ConfigSHA256 and no 'Config Warning' line appears."

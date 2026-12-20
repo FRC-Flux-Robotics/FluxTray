@@ -162,7 +162,9 @@ public final class FluxTrayTest {
               FluxTrayTest::testStateFileErrorsReportedOnceAndCliMainExecution,
               FluxTrayTest::testPt22RecoveryRestoreUnblocksBootCrashWhileBlockingEnabledAndFms,
               FluxTrayTest
-                  ::testBootstrapRoboRioInstallsKeyWritesIdentityRestartsAndSeedsStablePackage);
+                  ::testBootstrapRoboRioInstallsKeyWritesIdentityRestartsAndSeedsStablePackage,
+              FluxTrayTest::testUt01PackageDropAfterCsvPushWarnsClearsStateAndRepushesConfigs,
+              FluxTrayTest::testUt07RejectsUnknownAndContradictingRobotIdentitiesBeforeSsh);
       int ran = 0;
       for (RunnableTest suite : suites) {
         suite.run();
@@ -7742,7 +7744,8 @@ public final class FluxTrayTest {
     assertTrue(missingArgRejected, "--bootstrap-roborio without ROBOT_ID must fail with usage");
 
     assertEquals("CHASSIS_3", RobotBootstrapper.normalizeAndValidateRobotId(" chassis_3 "), "Norm");
-    for (String badId : List.of("", "unknown", "UNKNOWN", "bad id", "../evil")) {
+    for (String badId :
+        List.of("", "unknown", "UNKNOWN", "bad id", "../evil", "BOGUS", "CHASSIS_4", "FEUL")) {
       boolean badRejected = false;
       try {
         RobotBootstrapper.normalizeAndValidateRobotId(badId);
@@ -7897,6 +7900,537 @@ public final class FluxTrayTest {
     assertThrowsLockout(
         () -> bootstrapper.bootstrap("FUEL", rioOps, deployer, localKey, true, null, false),
         "Bootstrap must refuse FMS-attached controller");
+  }
+
+  private static void testUt01PackageDropAfterCsvPushWarnsClearsStateAndRepushesConfigs()
+      throws Exception {
+    Path temp = createTempDir("fluxtray-ut01-");
+    Path hubDir = temp.resolve("hub");
+    Path codeDir = hubDir.resolve("code");
+    Path configsDrop = codeDir.resolve("configs");
+    Path logsDir = hubDir.resolve("logs");
+    Path dsDir = temp.resolve("ds");
+    Path stateDir = temp.resolve("state");
+    Files.createDirectories(codeDir);
+    Files.createDirectories(logsDir);
+    Files.createDirectories(dsDir);
+    Files.createDirectories(stateDir);
+
+    String baseParams =
+        "key,DEFAULT,CHASSIS_3\n"
+            + "controllerProfile,ROBORIO_CANIVORE_2026,ROBORIO_CANIVORE_2026\n"
+            + "loopPeriodMs,20,20\n"
+            + "swerveCanBus,Drivetrain,Drivetrain\n"
+            + "mechCanBus,Mech,rio\n"
+            + "auxCanBus,rio,rio\n"
+            + "maxLinearSpeedMps,4.5,\n"
+            + "maxAngularSpeedRadPerSec,4.71,\n"
+            + "driveStatorLimitAmps,60.0,\n"
+            + "driveSupplyLimitAmps,40.0,\n"
+            + "driveSlipCurrentAmps,60.0,\n"
+            + "rotationSensitivity,1.00,\n"
+            + "pigeonId,20,12\n"
+            + "trackWidthMeters,0.56515,0.6812788\n"
+            + "wheelBaseMeters,0.56515,0.4780788\n"
+            + "wheelRadiusMeters,0.0508,0.0508\n"
+            + "driveGearRatio,6.394736842105262,6.394736842105262\n"
+            + "turnGearRatio,12.1,12.1\n";
+    String pushedParams =
+        baseParams.replace("rotationSensitivity,1.00,", "rotationSensitivity,0.90,");
+    String swerve =
+        "robot,corner,driveMotorId,turnMotorId,cancoderId,encoderOffsetRot,invertDrive,invertTurn\n"
+            + "CHASSIS_3,FL,5,4,3,0.12,false,false\n"
+            + "CHASSIS_3,FR,2,1,0,-0.29,true,false\n"
+            + "CHASSIS_3,BL,11,10,9,0.02,false,false\n"
+            + "CHASSIS_3,BR,8,7,6,0.47,true,false\n";
+    String mechs =
+        "robot,mechanism,motorId,canBus,statorLimitAmps,supplyLimitAmps,slipCurrentAmps,gravityType,kP,kI,kD,kS,kV,kA,kG,minPosRot,maxPosRot,followerMotorId,invertFollower,motorInverted,gearRatio\n"
+            + "CHASSIS_3,SwerveDriveFL,5,Drivetrain,60.0,40.0,60.0,NONE,0.90,0.0,0.0,0.14,0.79,0.10,0.0,-10000.0,10000.0,-1,false,false,6.3947\n";
+
+    Path pkgCfg = temp.resolve("pkg-cfg");
+    Files.createDirectories(pkgCfg);
+    Files.writeString(pkgCfg.resolve("parameters.csv"), baseParams, StandardCharsets.UTF_8);
+    Files.writeString(pkgCfg.resolve("swerve_modules.csv"), swerve, StandardCharsets.UTF_8);
+    Files.writeString(pkgCfg.resolve("mechanisms.csv"), mechs, StandardCharsets.UTF_8);
+    String pkgCfgSha = configShaOf(pkgCfg);
+
+    Path jarV1 = writeMinimalJar(temp.resolve("v1.jar"), "UT01_V1");
+    Path jarV2 = writeMinimalJar(temp.resolve("v2.jar"), "UT01_V2");
+    Path pkgV1 =
+        PackageDeployer.createFluxPkgZip(
+            codeDir.resolve("STABLE_v1_roborio-2026_fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_v1", "roborio-2026", "STABLE", "11111111", false, pkgCfgSha, "local"),
+            jarV1,
+            pkgCfg);
+    Files.setLastModifiedTime(pkgV1, FileTime.fromMillis(1_766_000_000_000L));
+
+    MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setRobotIdentityFile("CHASSIS_3");
+    rioServer.setRobotStateFile(false, false, "CHASSIS_3");
+    RobotSafetyLockout lockout = new RobotSafetyLockout();
+    RobotFileOps rio = rioServer.fileOps(lockout, CLOCK);
+    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null, CLOCK);
+    RunPullPipeline pipeline =
+        new RunPullPipeline(hubDir, stateDir, lockout, audio, CLOCK, ZoneId.systemDefault(), null);
+    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop", CLOCK);
+    List<String> toasts = new CopyOnWriteArrayList<>();
+    DriveWatcher watcher =
+        new DriveWatcher(
+            codeDir,
+            logsDir,
+            dsDir,
+            rio,
+            deployer,
+            pipeline,
+            lockout,
+            (lvl, title, msg) -> toasts.add(lvl + "|" + title + "|" + msg),
+            stateDir,
+            DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
+            null);
+
+    long t = 1_766_000_010_000L;
+    watcher.pollOnce(t);
+    assertEquals(
+        ActionType.DEPLOYED_PACKAGE,
+        watcher.pollOnce(t + 1_000L).action(),
+        "Initial package v1 deploys");
+
+    Files.createDirectories(configsDrop);
+    Files.writeString(configsDrop.resolve("parameters.csv"), pushedParams, StandardCharsets.UTF_8);
+    Files.writeString(configsDrop.resolve("swerve_modules.csv"), swerve, StandardCharsets.UTF_8);
+    Files.writeString(configsDrop.resolve("mechanisms.csv"), mechs, StandardCharsets.UTF_8);
+    watcher.pollOnce(t + 2_000L);
+    assertEquals(
+        ActionType.PUSHED_CONFIGS,
+        watcher.pollOnce(t + 3_000L).action(),
+        "code/configs/ CSV drop pushes rotationSensitivity=0.90");
+    assertTrue(
+        rio.readRemoteText("deploy/configs/parameters.csv").contains("rotationSensitivity,0.90,"),
+        "Robot must hold pushed 0.90 before v2 drop");
+    String stateBeforeV2 = Files.readString(watcher.stateFile(), StandardCharsets.UTF_8);
+    assertTrue(
+        stateBeforeV2.contains("robotCfg.CHASSIS_3")
+            && stateBeforeV2.contains("robotActiveCfg.CHASSIS_3"),
+        "State file must record applied config before v2: " + stateBeforeV2);
+
+    Path pkgV2 =
+        PackageDeployer.createFluxPkgZip(
+            codeDir.resolve("STABLE_v2_roborio-2026_fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_v2", "roborio-2026", "STABLE", "22222222", false, pkgCfgSha, "local"),
+            jarV2,
+            pkgCfg);
+    Files.setLastModifiedTime(pkgV2, FileTime.fromMillis(1_766_000_005_000L));
+
+    watcher.pollOnce(t + 4_000L);
+    PollOutcome v2Outcome = watcher.pollOnce(t + 5_000L);
+    assertEquals(ActionType.DEPLOYED_PACKAGE, v2Outcome.action(), "Newer package v2 deploys");
+    String stateRightAfterV2 = Files.readString(watcher.stateFile(), StandardCharsets.UTF_8);
+    assertTrue(
+        !stateRightAfterV2.contains("robotCfg.CHASSIS_3")
+            && !stateRightAfterV2.contains("robotActiveCfg.CHASSIS_3"),
+        "Package deploy must clear applied config state for CHASSIS_3: " + stateRightAfterV2);
+
+    boolean repushed = false;
+    for (int i = 0; i < 4; i++) {
+      PollOutcome out = watcher.pollOnce(t + (6 + i) * 1_000L);
+      if (out.action() == ActionType.PUSHED_CONFIGS) {
+        repushed = true;
+      }
+    }
+    assertTrue(repushed, "DriveWatcher must re-push active code/configs/ after package v2 deploy");
+    assertTrue(
+        rio.readRemoteText("deploy/configs/parameters.csv").contains("rotationSensitivity,0.90,"),
+        "Final live robot parameters.csv must match Drive code/configs/ (0.90)");
+    assertTrue(
+        rio.readRemoteText("jars/prev_stable_deploy/configs/parameters.csv")
+            .contains("rotationSensitivity,0.90,"),
+        "Locked prev_stable_deploy parameters.csv must also match re-pushed 0.90");
+
+    List<String> warnToasts = toasts.stream().filter(s -> s.startsWith("WARN|")).toList();
+    assertEquals(1, warnToasts.size(), "Expected exactly one WARN toast, got: " + toasts);
+    String warnBody = warnToasts.get(0).split("\\|", 3)[2];
+    assertTrue(
+        warnBody.contains("parameters.csv")
+            && warnBody.length() <= 255
+            && warnBody.indexOf("parameters.csv") < 80,
+        "WARN toast must fit Win32 255-char limit and name parameters.csv up front: " + warnBody);
+    assertTrue(
+        toasts.stream().noneMatch(s -> s.startsWith("INFO|") && s.contains("STABLE_v2")),
+        "v2 deploy with CSV diff must not emit a green INFO toast: " + toasts);
+
+    // Matching-CSV package v3 must not warn, clear applied config state, or trigger a re-push.
+    Path jarV3 = writeMinimalJar(temp.resolve("v3.jar"), "UT01_V3");
+    Path pkgV3 =
+        PackageDeployer.createFluxPkgZip(
+            codeDir.resolve("STABLE_v3_roborio-2026_fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_v3",
+                "roborio-2026",
+                "STABLE",
+                "33333333",
+                false,
+                configShaOf(configsDrop),
+                "local"),
+            jarV3,
+            configsDrop);
+    Files.setLastModifiedTime(pkgV3, FileTime.fromMillis(1_766_000_010_000L));
+    watcher.pollOnce(t + 10_000L);
+    assertEquals(
+        ActionType.DEPLOYED_PACKAGE,
+        watcher.pollOnce(t + 11_000L).action(),
+        "Matching-CSV package v3 deploys");
+    assertEquals(
+        1L,
+        toasts.stream().filter(s -> s.startsWith("WARN|")).count(),
+        "Matching-CSV package v3 must not emit a WARN toast: " + toasts);
+    assertTrue(
+        Files.readString(watcher.stateFile(), StandardCharsets.UTF_8)
+            .contains("robotCfg.CHASSIS_3"),
+        "Matching-CSV package v3 must preserve applied config state");
+    for (int i = 0; i < 3; i++) {
+      assertTrue(
+          watcher.pollOnce(t + (12 + i) * 1_000L).action() != ActionType.PUSHED_CONFIGS,
+          "Matching-CSV package v3 must not trigger redundant config re-push");
+    }
+
+    // Post-swap failure (snapshot fails after deploy/ is replaced) must still emit WARN and
+    // persist cleared applied-config state so deleting pkgV4 + restarting tray re-pushes CSVs.
+    AtomicBoolean failSnapshot = new AtomicBoolean(true);
+    RobotTransport flakyTransport =
+        new DelegatingRobotTransport(rioServer) {
+          @Override
+          public ExecResult exec(String remoteCommand, byte[] stdin, Duration timeout)
+              throws IOException {
+            if (failSnapshot.get()
+                && remoteCommand != null
+                && remoteCommand.contains("cp -r ")
+                && remoteCommand.contains("jars/prev_stable_deploy")) {
+              return new ExecResult(0, "", "");
+            }
+            return super.exec(remoteCommand, stdin, timeout);
+          }
+        };
+    RobotFileOps flakyRio = new RobotFileOps(flakyTransport, lockout, CLOCK, false);
+    List<String> failToasts = new CopyOnWriteArrayList<>();
+    DriveWatcher failWatcher =
+        new DriveWatcher(
+            codeDir,
+            logsDir,
+            dsDir,
+            flakyRio,
+            new PackageDeployer(lockout, "ct-laptop", CLOCK),
+            pipeline,
+            lockout,
+            (lvl, title, msg) -> failToasts.add(lvl + "|" + title + "|" + msg),
+            stateDir,
+            DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
+            null);
+    Path jarV4 = writeMinimalJar(temp.resolve("v4.jar"), "UT01_V4");
+    Path pkgV4 =
+        PackageDeployer.createFluxPkgZip(
+            codeDir.resolve("STABLE_v4_roborio-2026_fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_v4", "roborio-2026", "STABLE", "44444444", false, pkgCfgSha, "local"),
+            jarV4,
+            pkgCfg);
+    Files.setLastModifiedTime(pkgV4, FileTime.fromMillis(1_766_000_015_000L));
+    failWatcher.pollOnce(t + 20_000L);
+    assertEquals(
+        ActionType.NONE,
+        failWatcher.pollOnce(t + 21_000L).action(),
+        "Post-swap snapshot failure must back off");
+    String stateAfterFail = Files.readString(failWatcher.stateFile(), StandardCharsets.UTF_8);
+    assertTrue(
+        !stateAfterFail.contains("robotCfg.CHASSIS_3")
+            && !stateAfterFail.contains("robotActiveCfg.CHASSIS_3"),
+        "Post-swap failure must persist cleared applied config state: " + stateAfterFail);
+    assertTrue(
+        failToasts.stream().anyMatch(s -> s.startsWith("WARN|") && s.contains("parameters.csv")),
+        "Post-swap failure must still emit WARN naming parameters.csv: " + failToasts);
+
+    Files.delete(pkgV4);
+    failSnapshot.set(false);
+    List<String> restartToasts = new CopyOnWriteArrayList<>();
+    DriveWatcher restartedWatcher =
+        new DriveWatcher(
+            codeDir,
+            logsDir,
+            dsDir,
+            rio,
+            new PackageDeployer(lockout, "ct-laptop", CLOCK),
+            pipeline,
+            lockout,
+            (lvl, title, msg) -> restartToasts.add(lvl + "|" + title + "|" + msg),
+            stateDir,
+            DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
+            null);
+    boolean repushedAfterRestart = false;
+    for (int i = 0; i < 4; i++) {
+      if (restartedWatcher.pollOnce(t + (25 + i) * 1_000L).action() == ActionType.PUSHED_CONFIGS) {
+        repushedAfterRestart = true;
+      }
+    }
+    assertTrue(
+        repushedAfterRestart
+            && rio.readRemoteText("deploy/configs/parameters.csv")
+                .contains("rotationSensitivity,0.90,"),
+        "Fresh DriveWatcher must re-push 0.90 after failed post-swap pkgV4 is removed");
+
+    // When code/configs/ has no CSVs (hasConfigs=false), WARN must not promise a re-push.
+    deleteCsvsInDir(configsDrop);
+    Path jarV5 = writeMinimalJar(temp.resolve("v5.jar"), "UT01_V5");
+    Path pkgV5 =
+        PackageDeployer.createFluxPkgZip(
+            codeDir.resolve("EXPERIMENTAL_v5_roborio-2026_fluxpkg.zip"),
+            new PackageManifest(
+                "EXPERIMENTAL_v5",
+                "roborio-2026",
+                "EXPERIMENTAL",
+                "55555555",
+                true,
+                pkgCfgSha,
+                "local"),
+            jarV5,
+            pkgCfg);
+    Files.setLastModifiedTime(pkgV5, FileTime.fromMillis(1_766_000_020_000L));
+    restartedWatcher.pollOnce(t + 30_000L);
+    assertEquals(
+        ActionType.DEPLOYED_PACKAGE,
+        restartedWatcher.pollOnce(t + 31_000L).action(),
+        "EXPERIMENTAL v5 deploys with empty code/configs/");
+    List<String> v5Warns = restartToasts.stream().filter(s -> s.startsWith("WARN|")).toList();
+    assertTrue(
+        v5Warns.size() == 1
+            && v5Warns.get(0).contains("parameters.csv")
+            && v5Warns.get(0).contains("Commit live CSVs")
+            && !v5Warns.get(0).contains("re-pushes"),
+        "hasConfigs=false WARN must not promise re-push: " + restartToasts);
+  }
+
+  private static void testUt07RejectsUnknownAndContradictingRobotIdentitiesBeforeSsh()
+      throws Exception {
+    Path temp = createTempDir("fluxtray-ut07-");
+    for (String valid : FluxContracts.KNOWN_ROBOT_IDS) {
+      assertEquals(
+          valid,
+          RobotBootstrapper.normalizeAndValidateRobotId(" " + valid.toLowerCase(Locale.ROOT) + " "),
+          "Known robot ID must normalize: " + valid);
+    }
+    for (String bad : List.of("BOGUS", "CHASSIS_4", "FEUL", "DEFAULT", "COMP", "PRACTICE")) {
+      boolean threw = false;
+      try {
+        RobotBootstrapper.normalizeAndValidateRobotId(bad);
+      } catch (IllegalArgumentException expected) {
+        threw = true;
+      }
+      assertTrue(threw, "normalizeAndValidateRobotId must throw for: " + bad);
+    }
+
+    AtomicInteger transportCalls = new AtomicInteger();
+    RobotTransport countingTransport =
+        (RobotTransport)
+            Proxy.newProxyInstance(
+                RobotTransport.class.getClassLoader(),
+                new Class<?>[] {RobotTransport.class},
+                (proxy, method, args) -> {
+                  if ("abortActiveOperations".equals(method.getName())) {
+                    return null;
+                  }
+                  transportCalls.incrementAndGet();
+                  throw new AssertionError(
+                      "SSH transport must not be called for invalid robot ID: " + method.getName());
+                });
+    RobotSafetyLockout lockout = new RobotSafetyLockout();
+    RobotFileOps noSshOps = new RobotFileOps(countingTransport, lockout, CLOCK, false);
+    AtomicInteger keyCalls = new AtomicInteger();
+    RobotBootstrapper bootstrapper =
+        new RobotBootstrapper(
+            new RobotBootstrapper.LocalKeyInstaller() {
+              @Override
+              public String ensureLocalEd25519PublicKey(Path privateKeyPath) {
+                keyCalls.incrementAndGet();
+                throw new AssertionError("Key installer must not run for invalid robot ID");
+              }
+
+              @Override
+              public void installKeyInteractively(
+                  String host, String user, String remoteHomeDir, String publicKeyLine) {
+                keyCalls.incrementAndGet();
+                throw new AssertionError("Interactive SSH must not run for invalid robot ID");
+              }
+            },
+            50L,
+            10L);
+    boolean bootRejected = false;
+    try {
+      bootstrapper.bootstrap(
+          "BOGUS", noSshOps, null, temp.resolve("id_ed25519"), false, null, false);
+    } catch (IllegalArgumentException expected) {
+      bootRejected = true;
+    }
+    assertTrue(bootRejected, "bootstrap(BOGUS) must throw before any keygen or SSH");
+    assertEquals(0, keyCalls.get(), "Zero keygen calls on BOGUS");
+    assertEquals(0, transportCalls.get(), "Zero SSH calls on BOGUS bootstrap");
+
+    Path cfgDir = createSampleFluxFigConfigs(temp.resolve("cfg"), "Drivetrain", 50.0);
+    ConfigSwitcher switcher = new ConfigSwitcher(lockout);
+    for (String badProfile :
+        List.of("BOGUS", "CHASSIS_4", "FEUL:snappy", "FUEL:", "FUEL:bad\nline", "FUEL:bad\rline")) {
+      boolean pushRejected = false;
+      try {
+        switcher.pushFluxFigConfigs(cfgDir, badProfile, FluxFig.Mode.PRODUCTION, noSshOps);
+      } catch (IllegalArgumentException expected) {
+        pushRejected = true;
+      }
+      assertTrue(pushRejected, "pushFluxFigConfigs must reject before SSH: " + badProfile);
+
+      boolean modeRejected = false;
+      try {
+        switcher.switchActiveMode(badProfile, FluxFig.Mode.TUNING, null, noSshOps);
+      } catch (IllegalArgumentException expected) {
+        modeRejected = true;
+      }
+      assertTrue(modeRejected, "switchActiveMode must reject before SSH: " + badProfile);
+    }
+    assertEquals(0, transportCalls.get(), "Zero SSH calls on invalid explicit profile");
+
+    // Unknown token in robot-identity.txt (even with allowMissingHeartbeat=true) fails closed.
+    MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setRobotIdentityFile("CHASSIS_4");
+    rioServer.setRobotStateFile(false, false, "CHASSIS_3");
+    RobotFileOps rio = rioServer.fileOps(lockout, CLOCK, true);
+    assertEquals(
+        RobotFileOps.UNKNOWN_ROBOT_IDENTITY, rio.detectRobotIdentity(), "CHASSIS_4 unknown");
+    assertThrowsIllegalState(
+        () -> switcher.pushFluxFigConfigs(cfgDir, null, FluxFig.Mode.PRODUCTION, rio),
+        "CHASSIS_4 in robot-identity.txt must block config push");
+
+    // Contradicting robot-identity.txt (CORAL) vs heartbeat (CHASSIS_3) fails closed.
+    rioServer.setRobotIdentityFile("CORAL");
+    rioServer.setRobotStateFile(false, false, "CHASSIS_3");
+    assertEquals(
+        RobotFileOps.UNKNOWN_ROBOT_IDENTITY,
+        rio.detectRobotIdentity(),
+        "Contradicting file/heartbeat must return unknown");
+    assertThrowsIllegalState(
+        () -> switcher.pushFluxFigConfigs(cfgDir, null, FluxFig.Mode.PRODUCTION, rio),
+        "CORAL file vs CHASSIS_3 heartbeat must block config push");
+
+    // DriveWatcher must refuse to push and emit an ERROR toast without falling back to BOOTSTRAP.
+    Path hub = temp.resolve("hub");
+    Path codeDir = hub.resolve("code");
+    Path drop = codeDir.resolve("configs");
+    createSampleFluxFigConfigs(drop, "Drivetrain", 50.0);
+    Path logsDir = hub.resolve("logs");
+    Path stateDir = temp.resolve("state");
+    Files.createDirectories(logsDir);
+    Files.createDirectories(stateDir);
+    List<String> errors = new CopyOnWriteArrayList<>();
+    DriveWatcher watcher =
+        new DriveWatcher(
+            codeDir,
+            logsDir,
+            temp.resolve("ds"),
+            rio,
+            new PackageDeployer(lockout, "ct-laptop", CLOCK),
+            new RunPullPipeline(
+                hub,
+                stateDir,
+                lockout,
+                new MultiMicAudioRecorder(fmt -> null, CLOCK),
+                CLOCK,
+                ZoneId.systemDefault(),
+                null),
+            lockout,
+            (lvl, title, msg) -> {
+              if ("ERROR".equalsIgnoreCase(lvl)) {
+                errors.add(title + "|" + msg);
+              }
+            },
+            stateDir,
+            DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
+            null);
+    watcher.pollOnce(1_766_000_000_000L);
+    assertEquals(
+        ActionType.NONE,
+        watcher.pollOnce(1_766_000_001_000L).action(),
+        "DriveWatcher must not push on identity mismatch");
+    assertTrue(
+        errors.size() == 1
+            && errors.get(0).contains("CORAL")
+            && errors.get(0).contains("CHASSIS_3"),
+        "Expected one mismatch ERROR toast naming CORAL and CHASSIS_3, got: " + errors);
+    assertTrue(
+        !rio.remoteFileExists("deploy/configs/" + FluxFig.ACTIVE_PROFILE_FILE),
+        "active-profile.txt must not be written on mismatch");
+
+    // Matching overlay succeeds and normalizes base; contradicting explicit profile is rejected.
+    rioServer.setRobotIdentityFile("FUEL");
+    rioServer.setRobotStateFile(false, false, "FUEL");
+    assertEquals(
+        "FUEL:snappy",
+        rio.resolveIdentifiedProfileOrThrow(" fuel:snappy "),
+        "Matching overlay base normalizes to FUEL:snappy");
+    assertThrowsIllegalState(
+        () -> switcher.pushFluxFigConfigs(cfgDir, "CORAL:snappy", FluxFig.Mode.PRODUCTION, rio),
+        "Explicit CORAL:snappy must be rejected on FUEL robot");
+
+    // Multi-line and literal UNKNOWN robot-identity.txt fail closed (matching RobotIdentity).
+    for (String badFile : List.of("CHASSIS_3\nCORAL", "UNKNOWN")) {
+      rioServer.setRobotIdentityFile(badFile);
+      rioServer.setRobotStateFile(false, false, "UNKNOWN");
+      RobotFileOps.IdentityResolution badRes = rio.inspectRobotIdentity();
+      assertTrue(
+          !badRes.error().isEmpty() && RobotFileOps.UNKNOWN_ROBOT_IDENTITY.equals(badRes.robotId()),
+          "Invalid robot-identity.txt must be rejected: " + badFile);
+      assertThrowsIllegalState(
+          () -> switcher.pushFluxFigConfigs(cfgDir, null, FluxFig.Mode.PRODUCTION, rio),
+          "Invalid robot-identity.txt must block push: " + badFile);
+    }
+
+    // UTF-8 BOM on a valid identity file is tolerated, and switchActiveMode(null) upgrades a
+    // legacy/bootstrap DEFAULT directive to the verified robot identity.
+    rioServer.setRobotIdentityFile("\uFEFFFUEL");
+    rioServer.setRobotStateFile(false, false, "FUEL");
+    assertEquals("FUEL", rio.detectRobotIdentity(), "UTF-8 BOM on FUEL tag must resolve to FUEL");
+    rio.writeRemoteText(
+        "deploy/configs/" + FluxFig.ACTIVE_PROFILE_FILE,
+        FluxFig.formatActiveProfileDirective(
+            "DEFAULT", FluxFig.Mode.PRODUCTION, configShaOf(cfgDir), "STABLE", "STABLE"));
+    FluxFig.ActiveProfileDirective upgraded =
+        switcher.switchActiveMode(null, FluxFig.Mode.TUNING, null, rio);
+    assertEquals("FUEL", upgraded.profile(), "DEFAULT directive upgrades to verified FUEL");
+
+    // promoteRemoteTuningSnapshot rejects unknown, DEFAULT, or contradicting snapshot profiles
+    // before mutating hubConfigsDir or remote active-profile.txt.
+    Path promoteHub = createSampleFluxFigConfigs(temp.resolve("promote-hub"), "Drivetrain", 50.0);
+    String paramsBefore =
+        Files.readString(promoteHub.resolve("parameters.csv"), StandardCharsets.UTF_8);
+    FluxFig snapFig = new FluxFig(promoteHub);
+    snapFig.setActiveProfile("FUEL");
+    String validSnap = snapFig.getEffectiveSnapshot();
+    for (String badSnapProfile : List.of("BOGUS", "DEFAULT", "CORAL")) {
+      String tampered =
+          validSnap.replaceFirst("(?m)^# ActiveProfile:.*$", "# ActiveProfile: " + badSnapProfile);
+      assertTrue(!tampered.equals(validSnap), "Snapshot header must be replaced");
+      rio.writeRemoteText(FluxContracts.TUNED_SNAPSHOT_REMOTE_PATH, tampered);
+      boolean rejected = false;
+      try {
+        switcher.promoteRemoteTuningSnapshot(promoteHub, "mentor", "bad profile", rio);
+      } catch (IllegalArgumentException | IllegalStateException expected) {
+        rejected = true;
+      }
+      assertTrue(rejected, "promoteRemoteTuningSnapshot must reject profile: " + badSnapProfile);
+      assertTrue(
+          !Files.exists(promoteHub.resolve("releases.csv")),
+          "Rejected snapshot must not write releases.csv for " + badSnapProfile);
+      assertEquals(
+          paramsBefore,
+          Files.readString(promoteHub.resolve("parameters.csv"), StandardCharsets.UTF_8),
+          "Rejected snapshot must not mutate parameters.csv for " + badSnapProfile);
+    }
   }
 
   private static void assertThrowsLockout(ThrowingRunnable action, String message)

@@ -220,6 +220,8 @@ public final class PackageDeployer {
     boolean jarUploaded;
     boolean deploySwapped;
     boolean stableSnapshotSaved;
+    String configWarning = "";
+    List<String> differingCsvs = List.of();
     DeployStamp stamp;
 
     InProgressDeploy(String packageSha256, boolean hadPreviousJar) {
@@ -233,6 +235,8 @@ public final class PackageDeployer {
   private final LongSupplier clockMs;
   private final Map<String, InProgressDeploy> inProgressByTarget = new LinkedHashMap<>();
   private volatile String lastDeployConfigWarning = "";
+  private volatile List<String> lastDeployDifferingCsvs = List.of();
+  private volatile boolean lastDeploySwapped = false;
 
   public PackageDeployer(RobotSafetyLockout lockout, String laptopId, LongSupplier clockMs) {
     this.lockout = Objects.requireNonNull(lockout, "lockout must not be null");
@@ -271,6 +275,14 @@ public final class PackageDeployer {
     return lastDeployConfigWarning;
   }
 
+  public List<String> getLastDeployDifferingCsvs() {
+    return lastDeployDifferingCsvs;
+  }
+
+  public boolean didLastDeploySwapConfigs() {
+    return lastDeploySwapped;
+  }
+
   /**
    * Atomically deploys a {@code .fluxpkg.zip} bundle onto the active JAR executed by {@code
    * robotCommand}, stages and atomically swaps {@code deploy/}, rotates the 5-slot rollback ring
@@ -281,6 +293,8 @@ public final class PackageDeployer {
   public synchronized DeployStamp deployPackage(
       Path fluxPkgZip, RobotFileOps robot, boolean forceOverwriteOtherLaptop) throws IOException {
     lastDeployConfigWarning = "";
+    lastDeployDifferingCsvs = List.of();
+    lastDeploySwapped = false;
     RobotSafetyLockout.TransferLease lease =
         lockout.beginTransferLeaseOrThrow("deployPackage:" + fluxPkgZip.getFileName());
     Path tempExtract = null;
@@ -369,8 +383,14 @@ public final class PackageDeployer {
                   + String.join(", ", differingCsvs)
                   + "); overwriting live CSVs. Commit finalized robot CSVs and rebuild a clean"
                   + " STABLE package so prev_stable matches.";
+          progress.configWarning = warning;
+          progress.differingCsvs = List.copyOf(differingCsvs);
           lastDeployConfigWarning = warning;
+          lastDeployDifferingCsvs = progress.differingCsvs;
           System.err.println(warning);
+        } else {
+          progress.configWarning = "";
+          progress.differingCsvs = List.of();
         }
         Files.writeString(
             deployDir.resolve(FluxContracts.DEPLOY_STAMP_FILENAME),
@@ -379,6 +399,7 @@ public final class PackageDeployer {
         try {
           robot.replaceRemoteDirectoryAtomic(deployDir, "deploy");
           progress.deploySwapped = true;
+          lastDeploySwapped = true;
         } catch (IOException | RuntimeException deployEx) {
           try {
             if (progress.hadPreviousJar && robot.remoteFileExists("jars/prev_1.jar")) {
@@ -395,6 +416,10 @@ public final class PackageDeployer {
           }
           throw deployEx;
         }
+      } else {
+        lastDeploySwapped = true;
+        lastDeployConfigWarning = progress.configWarning;
+        lastDeployDifferingCsvs = progress.differingCsvs;
       }
 
       boolean cleanStable = "STABLE".equalsIgnoreCase(manifest.channel()) && !manifest.gitDirty();

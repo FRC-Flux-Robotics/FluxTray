@@ -91,6 +91,9 @@ public final class ConfigSwitcher {
   public String pushFluxFigConfigs(
       Path configDir, String activeProfileOverlay, FluxFig.Mode mode, RobotFileOps robot)
       throws IOException {
+    if (activeProfileOverlay != null && !activeProfileOverlay.isBlank()) {
+      RobotFileOps.validateProfileBaseOrThrow(activeProfileOverlay);
+    }
     RobotSafetyLockout.TransferLease lease =
         lockout.beginTransferLeaseOrThrow(
             "pushFluxFigConfigs:" + activeProfileOverlay + ":" + mode);
@@ -262,6 +265,9 @@ public final class ConfigSwitcher {
       String expectedConfigSha256,
       RobotFileOps robot)
       throws IOException {
+    if (activeProfileOverlay != null && !activeProfileOverlay.isBlank()) {
+      RobotFileOps.validateProfileBaseOrThrow(activeProfileOverlay);
+    }
     RobotSafetyLockout.TransferLease lease =
         lockout.beginTransferLeaseOrThrow("switchActiveMode:" + activeProfileOverlay + ":" + mode);
     try (lease) {
@@ -273,7 +279,10 @@ public final class ConfigSwitcher {
       if (existingRaw != null && !existingRaw.isBlank()) {
         existing = FluxFig.parseActiveProfileDirective(existingRaw);
         if (profile == null || profile.isBlank()) {
-          profile = existing.profile();
+          String existingProfile = existing.profile();
+          if (existingProfile != null && !"DEFAULT".equalsIgnoreCase(existingProfile.trim())) {
+            profile = existingProfile;
+          }
         }
         if (sha == null || sha.isBlank()) {
           sha = existing.expectedConfigSha256();
@@ -305,6 +314,7 @@ public final class ConfigSwitcher {
       Path hubConfigsDir, String author, String notes, RobotFileOps robot) throws IOException {
     String remoteTmpPath = FluxContracts.TUNED_SNAPSHOT_REMOTE_PATH;
     String snapshotText;
+    String activeProfile;
     RobotSafetyLockout.TransferLease readLease =
         lockout.beginTransferLeaseOrThrow("promoteRemoteTuningSnapshot");
     try (readLease) {
@@ -313,10 +323,10 @@ public final class ConfigSwitcher {
       if (snapshotText == null || snapshotText.isBlank()) {
         throw new IOException("No tuned snapshot found on robot at " + remoteTmpPath);
       }
+      FluxFig parsedSnapshot = FluxFig.fromEffectiveSnapshot(snapshotText);
+      activeProfile = robot.resolveIdentifiedProfileOrThrow(parsedSnapshot.getActiveProfile());
     }
 
-    FluxFig parsedSnapshot = FluxFig.fromEffectiveSnapshot(snapshotText);
-    String activeProfile = parsedSnapshot.getActiveProfile();
     FluxFig.ReleaseEntry release =
         FluxFig.promoteSnapshotToDirectory(snapshotText, hubConfigsDir, author, notes);
 

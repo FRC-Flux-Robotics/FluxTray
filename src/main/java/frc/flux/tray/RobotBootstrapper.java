@@ -3,13 +3,13 @@ package frc.flux.tray;
 import frc.flux.tray.PackageDeployer.DeployStamp;
 import frc.flux.tray.PackageDeployer.RobotCodeStatus;
 import frc.flux.tray.RobotFileOps.HeartbeatStatus;
+import frc.lib.fluxfig.FluxContracts;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 
@@ -62,20 +62,9 @@ public final class RobotBootstrapper {
     this.pollIntervalMs = Math.max(10L, pollIntervalMs);
   }
 
-  /** Normalizes and validates a robot identity token (e.g. {@code CHASSIS_3}, {@code FUEL}). */
+  /** Normalizes and validates a robot identity token against {@link FluxContracts}. */
   public static String normalizeAndValidateRobotId(String rawRobotId) {
-    if (rawRobotId == null || rawRobotId.isBlank()) {
-      throw new IllegalArgumentException("Robot ID must not be blank (e.g. CHASSIS_3, FUEL)");
-    }
-    String normalized = rawRobotId.trim().toUpperCase(Locale.ROOT);
-    if (RobotFileOps.isUnknownRobotIdentity(normalized)
-        || !normalized.matches("[A-Z0-9][A-Z0-9_-]{1,31}")) {
-      throw new IllegalArgumentException(
-          "Invalid robot ID '"
-              + rawRobotId
-              + "' (expected 2..32 chars [A-Z0-9_-], e.g. CHASSIS_3, FUEL, CORAL)");
-    }
-    return normalized;
+    return FluxContracts.normalizeRobotId(rawRobotId);
   }
 
   public static Path defaultEd25519KeyPath() {
@@ -131,7 +120,7 @@ public final class RobotBootstrapper {
     }
 
     recoveryOps.assertRobotDisabledForTransfer("bootstrapRoboRio:" + robotId);
-    recoveryOps.writeRemoteText("robot-identity.txt", robotId + "\n");
+    recoveryOps.writeRemoteText(FluxContracts.ROBOT_IDENTITY_FILENAME, robotId + "\n");
     recoveryOps.restartRobotCode();
 
     boolean heartbeatConfirmed = waitForMatchingDisabledHeartbeat(recoveryOps, robotId);

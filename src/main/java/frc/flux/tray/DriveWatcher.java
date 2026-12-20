@@ -209,7 +209,7 @@ public final class DriveWatcher {
     }
 
     if (latestPkg != null) {
-      PollOutcome pkgOutcome = processPackageDrop(latestPkg, platform, nowMs);
+      PollOutcome pkgOutcome = processPackageDrop(latestPkg, platform, hasConfigs, nowMs);
       if (pkgOutcome != null) {
         return pkgOutcome;
       }
@@ -232,8 +232,8 @@ public final class DriveWatcher {
     return new PollOutcome(ActionType.NONE, "Idle", null);
   }
 
-  private PollOutcome processPackageDrop(Path latestPkg, String platform, long nowMs)
-      throws IOException {
+  private PollOutcome processPackageDrop(
+      Path latestPkg, String platform, boolean hasConfigs, long nowMs) throws IOException {
     String pkgHash = resolvePackageHashCached(latestPkg, platform);
     String connectedId = applyStep.connectedRobotId();
     if (connectedId == null
@@ -345,10 +345,38 @@ public final class DriveWatcher {
               return null;
             },
             (robotId, preLogs) -> {
-              PackageDeployer.DeployStamp stamp = deployer.deployPackage(latestPkg, robot, true);
+              PackageDeployer.DeployStamp stamp;
+              try {
+                stamp = deployer.deployPackage(latestPkg, robot, true);
+              } catch (IOException | RuntimeException deployEx) {
+                if (deployer.didLastDeploySwapConfigs()) {
+                  String failWarn = deployer.getLastDeployConfigWarning();
+                  if (failWarn != null && !failWarn.isBlank()) {
+                    clearAppliedConfigsState(robotId, true);
+                    notifications.notify(
+                        "WARN",
+                        "FluxTray Deploy Config Warning",
+                        formatConfigWarningToast(
+                            latestPkg.getFileName().toString(),
+                            robotId,
+                            null,
+                            deployer.getLastDeployDifferingCsvs(),
+                            failWarn,
+                            hasConfigs));
+                  }
+                }
+                throw deployEx;
+              }
+              String cfgWarning = deployer.getLastDeployConfigWarning();
+              boolean hasCfgWarning = cfgWarning != null && !cfgWarning.isBlank();
               store.appliedPackageHashByRobot.put(robotId, pkgHash);
               store.rejectedPackageHashByRobot.remove(robotId);
               store.rejectedPackageHashByPlatform.remove(platform);
+              if (hasCfgWarning) {
+                // Clear only when package CSVs differed from live CSVs so matching packages avoid
+                // a redundant rollback-ring rotation and second restart.
+                clearAppliedConfigsState(robotId, false);
+              }
               if (!BOOTSTRAP_ROBOT_KEY.equals(robotId)) {
                 store.hadActivePackageByRobot.put(robotId, Boolean.TRUE);
                 store.persist();
@@ -365,12 +393,62 @@ public final class DriveWatcher {
                       + ", cfg="
                       + stamp.configSha()
                       + ") and restarted robot.";
+              if (hasCfgWarning) {
+                String warnMsg =
+                    formatConfigWarningToast(
+                        stamp.packageName(),
+                        robotId,
+                        stamp.configSha(),
+                        deployer.getLastDeployDifferingCsvs(),
+                        cfgWarning,
+                        hasConfigs);
+                notifications.notify("WARN", "FluxTray Deploy Config Warning", warnMsg);
+                return new PollOutcome(ActionType.DEPLOYED_PACKAGE, warnMsg, preLogs);
+              }
               notifications.notify("INFO", "FluxTray Deploy Complete", msg);
               return new PollOutcome(ActionType.DEPLOYED_PACKAGE, msg, preLogs);
             });
     return result.action() == ActionType.NONE && result.summary().startsWith("Already ")
         ? null
         : result;
+  }
+
+  private void clearAppliedConfigsState(String robotId, boolean persistNow) {
+    store.appliedConfigsHashByRobot.remove(robotId);
+    store.hadActiveConfigsByRobot.remove(robotId);
+    pendingConfigsHash = null;
+    stableConfigsPolls = 0;
+    if (persistNow && !BOOTSTRAP_ROBOT_KEY.equals(robotId)) {
+      store.persist();
+    }
+  }
+
+  private static String formatConfigWarningToast(
+      String pkgName,
+      String robotId,
+      String configSha,
+      List<String> differingCsvs,
+      String fallbackWarning,
+      boolean hasConfigs) {
+    // Put differing filenames first so Win32 NOTIFYICONDATAW.szInfo (255 chars) does not clip them.
+    String tail =
+        hasConfigs
+            ? " code/configs/ re-pushes after 2 stable polls (unless rejected)."
+            : " Commit live CSVs and rebuild STABLE.";
+    if (differingCsvs == null || differingCsvs.isEmpty()) {
+      return fallbackWarning + tail;
+    }
+    String cfgTag =
+        (configSha != null && !configSha.isBlank()) ? " cfg=" + configSha : " (partial)";
+    return "CSV diff ("
+        + String.join(", ", differingCsvs)
+        + ") overwritten by "
+        + pkgName
+        + " on "
+        + robotId
+        + cfgTag
+        + "."
+        + tail;
   }
 
   private PollOutcome processConfigsDrop(Path configsDir, String platform, long nowMs)

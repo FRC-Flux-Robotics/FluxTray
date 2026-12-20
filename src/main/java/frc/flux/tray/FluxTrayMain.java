@@ -445,6 +445,10 @@ public final class FluxTrayMain {
               + res.seededStableStamp().gitSha()
               + " config="
               + res.seededStableStamp().configSha());
+      String cfgWarn = deployer.getLastDeployConfigWarning();
+      if (cfgWarn != null && !cfgWarn.isBlank()) {
+        System.out.println("Config Warning    : " + cfgWarn);
+      }
     }
     printStatusRecord(res.status());
     return 0;

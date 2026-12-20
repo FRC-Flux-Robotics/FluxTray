@@ -5,6 +5,7 @@ import frc.flux.tray.DriveWatcher.NotificationSink;
 import frc.flux.tray.DriveWatcher.PollOutcome;
 import frc.flux.tray.RunPullPipeline.CompletedRunBundle;
 import frc.flux.tray.RunPullPipeline.PullOptions;
+import frc.lib.fluxfig.FluxContracts;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Locale;
@@ -222,7 +223,15 @@ final class DriveWatcherApplyStep {
       return connectedRobotId;
     }
     try {
-      String resolved = normalizeRobotKey(robot.detectRobotIdentity());
+      RobotFileOps.IdentityResolution res = robot.inspectRobotIdentity();
+      if (!res.error().isEmpty()) {
+        notifyErrorOnce(
+            "invalid-robot-identity|" + res.error(),
+            "FluxTray Robot Identity Rejected",
+            res.error());
+        return null;
+      }
+      String resolved = normalizeRobotKey(res.robotId());
       if (resolved == null) {
         if (robot.isBootstrapAllowed()) {
           return BOOTSTRAP_ROBOT_KEY;
@@ -233,7 +242,9 @@ final class DriveWatcherApplyStep {
             UNIDENTIFIED_ROBOT_ERROR_MESSAGE);
         return null;
       }
-      if ("unidentified-robot".equals(lastErrorToastKey)) {
+      if ("unidentified-robot".equals(lastErrorToastKey)
+          || (lastErrorToastKey != null
+              && lastErrorToastKey.startsWith("invalid-robot-identity|"))) {
         lastErrorToastKey = null;
       }
       connectedRobotId = resolved;
@@ -290,13 +301,6 @@ final class DriveWatcherApplyStep {
   }
 
   static String normalizeRobotKey(String raw) {
-    if (RobotFileOps.isUnknownRobotIdentity(raw)) {
-      return null;
-    }
-    String cleaned = raw.trim().toUpperCase(Locale.ROOT).replaceAll("[^A-Z0-9_-]", "_");
-    if (cleaned.isEmpty() || "UNKNOWN".equals(cleaned)) {
-      return null;
-    }
-    return cleaned;
+    return FluxContracts.isKnownRobotId(raw) ? FluxContracts.normalizeRobotId(raw) : null;
   }
 }

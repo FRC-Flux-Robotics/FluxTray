@@ -266,32 +266,83 @@ public final class RobotFileOps {
     return heartbeatGuard.buildInlineShellGuard();
   }
 
-  /**
-   * Resolves the connected robot's identity from {@code robot-identity.txt} or the heartbeat file.
-   * Returns {@link #UNKNOWN_ROBOT_IDENTITY} rather than guessing when neither identifies the robot.
-   */
-  public String detectRobotIdentity() throws IOException {
-    String idFile = readRemoteText("robot-identity.txt");
-    if (idFile != null && !idFile.isBlank()) {
-      String firstLine = idFile.trim().split("\\R")[0].trim();
-      if (!isUnknownRobotIdentity(firstLine)) {
-        return firstLine;
-      }
+  /** Result of cross-checking {@code robot-identity.txt} and the live heartbeat. */
+  public record IdentityResolution(String robotId, String error) {}
+
+  /** Validates a profile or {@code <ROBOT_ID>:<overlay>} against {@link FluxContracts}. */
+  public static String validateProfileBaseOrThrow(String rawProfile) {
+    if (rawProfile == null || rawProfile.isBlank()) {
+      throw new IllegalArgumentException("Profile must not be blank");
+    }
+    String trimmed = rawProfile.trim();
+    int colon = trimmed.indexOf(':');
+    if (colon < 0) {
+      return FluxContracts.normalizeRobotId(trimmed);
+    }
+    String base = FluxContracts.normalizeRobotId(trimmed.substring(0, colon));
+    String overlay = trimmed.substring(colon + 1).trim();
+    if (overlay.isEmpty() || overlay.indexOf('\r') >= 0 || overlay.indexOf('\n') >= 0) {
+      throw new IllegalArgumentException("Invalid profile overlay: '" + trimmed + "'");
+    }
+    return base + ":" + overlay;
+  }
+
+  /** Cross-checks {@code robot-identity.txt} and heartbeat against {@link FluxContracts}. */
+  public IdentityResolution inspectRobotIdentity() throws IOException {
+    String idFile = readRemoteText(FluxContracts.ROBOT_IDENTITY_FILENAME);
+    String cleaned = idFile == null ? "" : idFile.replace("\uFEFF", "").replace("\0", "").trim();
+    String fileRaw = cleaned.isEmpty() ? null : cleaned;
+    if (fileRaw != null && !FluxContracts.isKnownRobotId(fileRaw)) {
+      return unknownIdError(fileRaw, FluxContracts.ROBOT_IDENTITY_FILENAME);
     }
     HeartbeatStatus hb = readRobotStateHeartbeat();
-    if (hb.valid() && !isUnknownRobotIdentity(hb.robotId())) {
-      return hb.robotId().trim();
+    String hbRaw =
+        (hb != null && hb.valid() && !isUnknownRobotIdentity(hb.robotId()))
+            ? hb.robotId().trim()
+            : null;
+    if (hbRaw != null && !FluxContracts.isKnownRobotId(hbRaw)) {
+      return unknownIdError(hbRaw, "heartbeat " + FluxContracts.ROBOT_STATE_HEARTBEAT_REMOTE_PATH);
     }
-    return UNKNOWN_ROBOT_IDENTITY;
+    String fileId = fileRaw != null ? FluxContracts.normalizeRobotId(fileRaw) : null;
+    String hbId = hbRaw != null ? FluxContracts.normalizeRobotId(hbRaw) : null;
+    if (fileId != null && hbId != null && !fileId.equals(hbId)) {
+      String fn = FluxContracts.ROBOT_IDENTITY_FILENAME;
+      String fmt = "Robot identity mismatch: %s says '%s', heartbeat says '%s'. Fix or restart.";
+      return new IdentityResolution(UNKNOWN_ROBOT_IDENTITY, fmt.formatted(fn, fileId, hbId));
+    }
+    String id = fileId != null ? fileId : (hbId != null ? hbId : UNKNOWN_ROBOT_IDENTITY);
+    return new IdentityResolution(id, "");
+  }
+
+  private static IdentityResolution unknownIdError(String token, String source) {
+    String fmt = "Unknown robot identity '%s' in %s (expected one of %s).";
+    String list = String.join(", ", FluxContracts.KNOWN_ROBOT_IDS);
+    return new IdentityResolution(UNKNOWN_ROBOT_IDENTITY, fmt.formatted(token, source, list));
+  }
+
+  /** Returns the validated robot ID, or {@link #UNKNOWN_ROBOT_IDENTITY} if absent/invalid. */
+  public String detectRobotIdentity() throws IOException {
+    return inspectRobotIdentity().robotId();
   }
 
   /** Fail-closed identity resolution required before any mutating config operation. */
   public String resolveIdentifiedProfileOrThrow(String explicitProfile) throws IOException {
-    if (explicitProfile != null && !explicitProfile.isBlank()) {
-      return explicitProfile.trim();
+    boolean hasExplicit = explicitProfile != null && !explicitProfile.isBlank();
+    String explicit = hasExplicit ? validateProfileBaseOrThrow(explicitProfile) : null;
+    IdentityResolution res = inspectRobotIdentity();
+    if (!res.error().isEmpty()) {
+      throw new IllegalStateException(res.error());
     }
-    String detected = detectRobotIdentity();
-    if (isUnknownRobotIdentity(detected)) {
+    if (explicit != null) {
+      int colon = explicit.indexOf(':');
+      String base = colon >= 0 ? explicit.substring(0, colon) : explicit;
+      if (!isUnknownRobotIdentity(res.robotId()) && !base.equals(res.robotId())) {
+        String fmt = "Requested profile '%s' contradicts robot identity '%s'.";
+        throw new IllegalStateException(fmt.formatted(explicit, res.robotId()));
+      }
+      return explicit;
+    }
+    if (isUnknownRobotIdentity(res.robotId())) {
       if (isBootstrapAllowed()) {
         return "DEFAULT";
       }
@@ -299,7 +350,7 @@ public final class RobotFileOps {
           "Robot identity is unknown — write the robot name (e.g. CHASSIS_3, FUEL, CORAL) to"
               + " /home/lvuser/robot-identity.txt first.");
     }
-    return detected.trim();
+    return res.robotId();
   }
 
   public String resolveActiveJarRemotePath() throws IOException {
