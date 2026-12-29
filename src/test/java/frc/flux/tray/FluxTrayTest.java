@@ -72,7 +72,7 @@ public final class FluxTrayTest {
 
   private static final List<Path> TEMP_DIRS = new ArrayList<>();
 
-  private static Path createTempDir(String prefix) throws IOException {
+  static Path createTempDir(String prefix) throws IOException {
     Path dir = Files.createTempDirectory(prefix);
     TEMP_DIRS.add(dir);
     return dir;
@@ -164,7 +164,12 @@ public final class FluxTrayTest {
               FluxTrayTest
                   ::testBootstrapRoboRioInstallsKeyWritesIdentityRestartsAndSeedsStablePackage,
               FluxTrayTest::testUt01PackageDropAfterCsvPushWarnsClearsStateAndRepushesConfigs,
-              FluxTrayTest::testUt07RejectsUnknownAndContradictingRobotIdentitiesBeforeSsh);
+              FluxTrayTest::testUt07RejectsUnknownAndContradictingRobotIdentitiesBeforeSsh,
+              TrayMenuActionsTest::testRollbackSlotsAndActivePreservation,
+              TrayMenuActionsTest::testProfileOverlayDiscovery,
+              TrayMenuActionsTest::testTrayControllerMenuActionsAndPause,
+              TrayMenuActionsTest::testBootstrapConsoleScriptAndValidation,
+              TrayMenuActionsTest::testHeadlessFilesHaveNoGuiImports);
       int ran = 0;
       for (RunnableTest suite : suites) {
         suite.run();
@@ -8460,7 +8465,7 @@ public final class FluxTrayTest {
     }
   }
 
-  private static Path writeMinimalJar(Path jarPath, String marker) throws IOException {
+  static Path writeMinimalJar(Path jarPath, String marker) throws IOException {
     if (jarPath.getParent() != null) {
       Files.createDirectories(jarPath.getParent());
     }
@@ -8475,11 +8480,11 @@ public final class FluxTrayTest {
     return jarPath;
   }
 
-  private static String readJarMarker(Path jarPath) throws IOException {
+  static String readJarMarker(Path jarPath) throws IOException {
     return readZipEntryText(jarPath, "MARKER.txt");
   }
 
-  private static String configShaOf(Path configDir) throws IOException {
+  static String configShaOf(Path configDir) throws IOException {
     return new FluxFig(configDir).getConfigSha256();
   }
 
@@ -8496,7 +8501,7 @@ public final class FluxTrayTest {
     return out.toByteArray();
   }
 
-  private static Path createSampleFluxFigConfigs(Path dir, String swerveBus, double statorLimitAmps)
+  static Path createSampleFluxFigConfigs(Path dir, String swerveBus, double statorLimitAmps)
       throws IOException {
     Files.createDirectories(dir);
     boolean isRoboRio = !"can_s0".equals(swerveBus) && !"can_s1".equals(swerveBus);
@@ -8557,13 +8562,13 @@ public final class FluxTrayTest {
     return dir;
   }
 
-  private static void assertTrue(boolean cond, String msg) {
+  static void assertTrue(boolean cond, String msg) {
     if (!cond) {
       throw new AssertionError("Assertion failed: " + msg);
     }
   }
 
-  private static void assertEquals(Object expected, Object actual, String msg) {
+  static void assertEquals(Object expected, Object actual, String msg) {
     if (expected == null ? actual != null : !expected.equals(actual)) {
       throw new AssertionError(
           "Assertion failed (" + msg + "): expected='" + expected + "', actual='" + actual + "'");

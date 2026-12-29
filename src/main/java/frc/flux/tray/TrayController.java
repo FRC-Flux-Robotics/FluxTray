@@ -14,6 +14,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
 /**
@@ -72,6 +73,7 @@ public final class TrayController implements Closeable {
   private final AtomicBoolean busySyncing = new AtomicBoolean(false);
   private final AtomicBoolean drivePollQueued = new AtomicBoolean(false);
   private final AtomicBoolean updateCheckQueued = new AtomicBoolean(false);
+  private final AtomicBoolean autoDeployPaused = new AtomicBoolean(false);
   private volatile DriveWatcher driveWatcher;
   private volatile String lastDrivePollErrorMsg = null;
 
@@ -118,6 +120,30 @@ public final class TrayController implements Closeable {
 
   public void setDriveWatcher(DriveWatcher driveWatcher) {
     this.driveWatcher = driveWatcher;
+  }
+
+  public boolean isAutoDeployPaused() {
+    return autoDeployPaused.get();
+  }
+
+  public void setAutoDeployPaused(boolean paused) {
+    if (autoDeployPaused.getAndSet(paused) != paused) {
+      appendLog(
+          "INFO", paused ? "Drive auto-deploy paused by user." : "Drive auto-deploy resumed.");
+      emitStatus();
+    }
+  }
+
+  public String robotPlatform() {
+    return robot.controllerPlatform();
+  }
+
+  public String activeHost() {
+    return robot.activeHost();
+  }
+
+  public Path logFile() {
+    return logFile;
   }
 
   /** Computes the displayed tray icon state without leaving a disconnected robot stuck Red. */
@@ -255,7 +281,7 @@ public final class TrayController implements Closeable {
 
   public Future<?> submitDrivePollIfIdle(long nowMs) {
     DriveWatcher dw = driveWatcher;
-    if (dw == null || lockout.isEnabled() || lockout.isFmsAttached()) {
+    if (dw == null || autoDeployPaused.get() || lockout.isEnabled() || lockout.isFmsAttached()) {
       return null;
     }
     if (!drivePollQueued.compareAndSet(false, true)) {
@@ -316,7 +342,12 @@ public final class TrayController implements Closeable {
   }
 
   public Future<?> submitRobotStatusCheck() {
+    return submitRobotStatusCheck(null);
+  }
+
+  public Future<?> submitRobotStatusCheck(Consumer<PackageDeployer.RobotCodeStatus> onResult) {
     return actionExecutor.submit(() -> {
+      setBusySyncing(true);
       try {
         PackageDeployer.RobotCodeStatus status = PackageDeployer.inspectRobotCode(robot);
         String level =
@@ -325,131 +356,242 @@ public final class TrayController implements Closeable {
                 ? "WARN"
                 : "INFO";
         notify.notify(level, "Robot Code Status", status.summary());
+        if (onResult != null) {
+          onResult.accept(status);
+        }
       } catch (Exception ex) {
         notify.notify("ERROR", "Robot Code Check Failed", ex.getMessage());
+      } finally {
+        setBusySyncing(false);
+      }
+    });
+  }
+
+  public Future<?> submitDeployPackage(
+      Path fluxPkgZip, boolean forceOverwriteOtherLaptop, Consumer<String> onOverwriteGuard) {
+    return actionExecutor.submit(() -> {
+      setBusySyncing(true);
+      try {
+        CompletedRunBundle preLogs =
+            pullPendingLogsBeforeMutation(
+                "predeploy", "Pre-Deploy Log Pull Skipped", "Deploy Package");
+        PackageDeployer.DeployStamp stamp =
+            deployer.deployPackage(fluxPkgZip, robot, forceOverwriteOtherLaptop);
+        String suffix = formatLogSuffix(preLogs);
+        String cfgWarn = deployer.getLastDeployConfigWarning();
+        if (cfgWarn != null && !cfgWarn.isBlank()) {
+          notify.notify("WARN", "FluxTray Deploy Config Warning", cfgWarn + suffix);
+        } else {
+          notify.notify(
+              "INFO",
+              "FluxTray Deploy Complete",
+              "Deployed "
+                  + stamp.packageName()
+                  + " ["
+                  + stamp.channel()
+                  + "] git="
+                  + stamp.gitSha()
+                  + " and restarted robot"
+                  + suffix
+                  + ".");
+        }
+      } catch (IllegalStateException ex) {
+        String msg = ex.getMessage();
+        if (!forceOverwriteOtherLaptop
+            && onOverwriteGuard != null
+            && msg != null
+            && msg.startsWith("OVERWRITE GUARD:")) {
+          onOverwriteGuard.accept(msg);
+        } else {
+          notify.notify("ERROR", "Deploy Package Failed", msg);
+        }
+      } catch (Exception ex) {
+        notify.notify("ERROR", "Deploy Package Failed", ex.getMessage());
+      } finally {
+        setBusySyncing(false);
+      }
+    });
+  }
+
+  public Future<?> submitPushConfigs(Path configDir, FluxFig.Mode mode) {
+    FluxFig.Mode effective = mode != null ? mode : FluxFig.Mode.PRODUCTION;
+    return runGuardedMutation(
+        "prepush",
+        "Pre-Push Log Pull Skipped",
+        "Push Configs",
+        "FluxTray Configs Pushed",
+        "Push Configs Failed",
+        false,
+        () -> {
+          String sha = configSwitcher.pushFluxFigConfigs(configDir, null, effective, robot);
+          return "Pushed configs (sha=" + sha + ", mode=" + effective + ") and restarted robot";
+        });
+  }
+
+  public Future<?> submitSwitchProfileOverlay(String profileOverlay, FluxFig.Mode mode) {
+    FluxFig.Mode effective = mode != null ? mode : FluxFig.Mode.PRODUCTION;
+    return runGuardedMutation(
+        "preswitch",
+        "Pre-Switch Log Pull Skipped",
+        "Switch Profile Overlay",
+        "FluxTray Profile Switched",
+        "Switch Profile Failed",
+        false,
+        () -> {
+          FluxFig.ActiveProfileDirective dir =
+              configSwitcher.switchActiveMode(profileOverlay, effective, null, robot);
+          return "Switched to " + dir.profile() + " (" + dir.mode() + ") and restarted robot";
+        });
+  }
+
+  public Future<?> submitPromoteTuning(Path targetConfigsDir, String author, String notes) {
+    return runGuardedMutation(
+        "prepromote",
+        "Pre-Promote Log Pull Skipped",
+        "Save Live Tuning",
+        "FluxTray Tuning Promoted",
+        "Save Live Tuning Failed",
+        false,
+        () -> {
+          FluxFig.ReleaseEntry entry =
+              configSwitcher.promoteRemoteTuningSnapshot(targetConfigsDir, author, notes, robot);
+          return "Saved "
+              + entry.version()
+              + " (sha="
+              + entry.configSha256()
+              + ") and restarted robot";
+        });
+  }
+
+  public Future<?> submitRollbackToSlot(int slot) {
+    return runGuardedMutation(
+        "prerollback",
+        "Pre-Rollback Log Pull Skipped",
+        "Rollback Slot " + slot,
+        "FluxTray Rollback Complete",
+        "Rollback Failed",
+        false,
+        () -> {
+          deployer.rollbackToSlot(slot, robot);
+          return "Rolled back to slot " + slot + " (previous saved to slot 1) and restarted robot";
+        });
+  }
+
+  public Future<?> submitRefreshRollbackSlots(
+      Consumer<List<PackageDeployer.RollbackSlotInfo>> onLoaded, Consumer<String> onError) {
+    return actionExecutor.submit(() -> {
+      setBusySyncing(true);
+      try {
+        List<PackageDeployer.RollbackSlotInfo> slots = PackageDeployer.listRollbackSlots(robot);
+        if (onLoaded != null) {
+          onLoaded.accept(slots);
+        }
+      } catch (Exception ex) {
+        String msg = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
+        appendLog("WARN", "Refresh rollback slots failed: " + msg);
+        if (onError != null) {
+          onError.accept(msg);
+        }
+      } finally {
+        setBusySyncing(false);
+      }
+    });
+  }
+
+  public Future<?> submitRefreshProfileOverlays(
+      Consumer<List<String>> onLoaded, Consumer<String> onError) {
+    return actionExecutor.submit(() -> {
+      setBusySyncing(true);
+      try {
+        List<String> overlays = configSwitcher.listRemoteProfileOverlays(robot);
+        if (onLoaded != null) {
+          onLoaded.accept(overlays);
+        }
+      } catch (Exception ex) {
+        String msg = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
+        appendLog("WARN", "Refresh profile overlays failed: " + msg);
+        if (onError != null) {
+          onError.accept(msg);
+        }
+      } finally {
+        setBusySyncing(false);
       }
     });
   }
 
   public Future<?> submitManualRestoreStable() {
-    return actionExecutor.submit(() -> {
-      setBusySyncing(true);
-      try {
-        CompletedRunBundle preLogs =
-            pullPendingLogsBeforeMutation(
-                "prerestore", "Pre-Restore Log Pull Skipped", "Restore STABLE", true);
-        deployer.restoreStable(robot);
-        String suffix =
-            (preLogs != null && preLogs.zipArchive() != null)
-                ? " (archived pending logs to " + preLogs.zipArchive().getFileName() + ")"
-                : "";
-        notify.notify(
-            "INFO",
-            "FluxTray Restore STABLE",
-            "Restored prev_stable.jar + deploy/ and restarted robot" + suffix + ".");
-      } catch (Exception ex) {
-        notify.notify("ERROR", "Restore STABLE Failed", ex.getMessage());
-      } finally {
-        setBusySyncing(false);
-      }
-    });
+    return runGuardedMutation(
+        "prerestore",
+        "Pre-Restore Log Pull Skipped",
+        "Restore STABLE",
+        "FluxTray Restore STABLE",
+        "Restore STABLE Failed",
+        true,
+        () -> {
+          deployer.restoreStable(robot);
+          return "Restored prev_stable.jar + deploy/ and restarted robot";
+        });
   }
 
   public Future<?> submitSwitchToStableConfig() {
-    return actionExecutor.submit(() -> {
-      setBusySyncing(true);
-      try {
-        CompletedRunBundle preLogs =
-            pullPendingLogsBeforeMutation(
-                "preswitch", "Pre-Switch Log Pull Skipped", "Switch Config (STABLE)");
-        ConfigSwitcher.ConfigSwitchResult res = configSwitcher.switchToStableConfig(robot);
-        String suffix =
-            (preLogs != null && preLogs.zipArchive() != null)
-                ? " (archived pending logs to " + preLogs.zipArchive().getFileName() + ")"
-                : "";
-        notify.notify(
-            "INFO",
-            "FluxTray Config Switched",
-            "Switched "
-                + res.robotId()
-                + " to STABLE (sha="
-                + res.configSha256()
-                + ") and restarted robot"
-                + suffix
-                + ".");
-      } catch (Exception ex) {
-        notify.notify("ERROR", "Switch Config Failed", ex.getMessage());
-      } finally {
-        setBusySyncing(false);
-      }
-    });
+    return runGuardedMutation(
+        "preswitch",
+        "Pre-Switch Log Pull Skipped",
+        "Switch Config (STABLE)",
+        "FluxTray Config Switched",
+        "Switch Config Failed",
+        false,
+        () -> {
+          ConfigSwitcher.ConfigSwitchResult res = configSwitcher.switchToStableConfig(robot);
+          return "Switched "
+              + res.robotId()
+              + " to STABLE (sha="
+              + res.configSha256()
+              + ") and restarted robot";
+        });
   }
 
   public Future<?> submitSwitchToPreset(Path presetCsv, FluxFig.Mode mode) {
-    return actionExecutor.submit(() -> {
-      setBusySyncing(true);
-      try {
-        CompletedRunBundle preLogs =
-            pullPendingLogsBeforeMutation(
-                "preswitch", "Pre-Switch Log Pull Skipped", "Switch Config preset");
-        ConfigSwitcher.ConfigSwitchResult res =
-            configSwitcher.switchToBehavioralPreset(presetCsv, mode, robot);
-        String suffix =
-            (preLogs != null && preLogs.zipArchive() != null)
-                ? " (archived pending logs to " + preLogs.zipArchive().getFileName() + ")"
-                : "";
-        notify.notify(
-            "INFO",
-            "FluxTray Preset Active",
-            "Switched "
-                + res.robotId()
-                + " to "
-                + res.preset()
-                + " ["
-                + res.channel()
-                + "] (sha="
-                + res.configSha256()
-                + ") and restarted robot"
-                + suffix
-                + ".");
-      } catch (Exception ex) {
-        notify.notify("ERROR", "Switch Config Failed", ex.getMessage());
-      } finally {
-        setBusySyncing(false);
-      }
-    });
+    return runGuardedMutation(
+        "preswitch",
+        "Pre-Switch Log Pull Skipped",
+        "Switch Config preset",
+        "FluxTray Preset Active",
+        "Switch Config Failed",
+        false,
+        () -> {
+          ConfigSwitcher.ConfigSwitchResult res =
+              configSwitcher.switchToBehavioralPreset(presetCsv, mode, robot);
+          return "Switched "
+              + res.robotId()
+              + " to "
+              + res.preset()
+              + " ["
+              + res.channel()
+              + "] (sha="
+              + res.configSha256()
+              + ") and restarted robot";
+        });
   }
 
   public Future<?> submitSwitchToLiveTuning() {
-    return actionExecutor.submit(() -> {
-      setBusySyncing(true);
-      try {
-        CompletedRunBundle preLogs =
-            pullPendingLogsBeforeMutation(
-                "preswitch", "Pre-Switch Log Pull Skipped", "Live Tuning");
-        ConfigSwitcher.ConfigSwitchResult res = configSwitcher.switchToLiveTuning(robot);
-        String suffix =
-            (preLogs != null && preLogs.zipArchive() != null)
-                ? " (archived pending logs to " + preLogs.zipArchive().getFileName() + ")"
-                : "";
-        notify.notify(
-            "INFO",
-            "FluxTray Live Tuning Enabled",
-            "Switched "
-                + res.robotId()
-                + " to Live Tuning ("
-                + res.preset()
-                + ") ["
-                + res.channel()
-                + "] and restarted robot"
-                + suffix
-                + ".");
-      } catch (Exception ex) {
-        notify.notify("ERROR", "Live Tuning Switch Failed", ex.getMessage());
-      } finally {
-        setBusySyncing(false);
-      }
-    });
+    return runGuardedMutation(
+        "preswitch",
+        "Pre-Switch Log Pull Skipped",
+        "Live Tuning",
+        "FluxTray Live Tuning Enabled",
+        "Live Tuning Switch Failed",
+        false,
+        () -> {
+          ConfigSwitcher.ConfigSwitchResult res = configSwitcher.switchToLiveTuning(robot);
+          return "Switched "
+              + res.robotId()
+              + " to Live Tuning ("
+              + res.preset()
+              + ") ["
+              + res.channel()
+              + "] and restarted robot";
+        });
   }
 
   public Future<?> submitUpdateCheckIfIdle(
@@ -501,6 +643,40 @@ public final class TrayController implements Closeable {
   public void close() {
     audioStateExecutor.shutdownNow();
     actionExecutor.shutdownNow();
+  }
+
+  @FunctionalInterface
+  private interface MutationAction {
+    String execute() throws Exception;
+  }
+
+  private Future<?> runGuardedMutation(
+      String runPrefix,
+      String warnTitle,
+      String actionLabel,
+      String okTitle,
+      String failTitle,
+      boolean allowRecoveryContinue,
+      MutationAction action) {
+    return actionExecutor.submit(() -> {
+      setBusySyncing(true);
+      try {
+        CompletedRunBundle preLogs =
+            pullPendingLogsBeforeMutation(runPrefix, warnTitle, actionLabel, allowRecoveryContinue);
+        String message = action.execute();
+        notify.notify("INFO", okTitle, message + formatLogSuffix(preLogs) + ".");
+      } catch (Exception ex) {
+        notify.notify("ERROR", failTitle, ex.getMessage());
+      } finally {
+        setBusySyncing(false);
+      }
+    });
+  }
+
+  private static String formatLogSuffix(CompletedRunBundle preLogs) {
+    return (preLogs != null && preLogs.zipArchive() != null)
+        ? " (archived pending logs to " + preLogs.zipArchive().getFileName() + ")"
+        : "";
   }
 
   private CompletedRunBundle pullPendingLogsBeforeMutation(

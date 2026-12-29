@@ -3,6 +3,7 @@ package frc.flux.tray;
 import frc.flux.tray.TrayController.TrayStatus;
 import frc.lib.fluxfig.FluxFig;
 import java.awt.AWTException;
+import java.awt.CheckboxMenuItem;
 import java.awt.Color;
 import java.awt.EventQueue;
 import java.awt.Font;
@@ -15,6 +16,7 @@ import java.awt.PopupMenu;
 import java.awt.RenderingHints;
 import java.awt.SystemTray;
 import java.awt.TrayIcon;
+import java.awt.event.ItemEvent;
 import java.awt.image.BufferedImage;
 import java.io.Closeable;
 import java.io.IOException;
@@ -28,13 +30,17 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.ZoneId;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
+import java.util.stream.Stream;
 
 /**
  * Desktop AWT SystemTray presentation adapter (status icon rendering, popup menu, toast
@@ -246,6 +252,7 @@ public final class TrayUi {
         new RunPullPipeline(
             hubDir, stateDir, lockout, audio, clockMs, ZoneId.systemDefault(), notify);
 
+    AtomicBoolean autoDeployPaused = new AtomicBoolean(false);
     TrayController.StatusSink statusSink =
         (status, host) -> {
           Image target =
@@ -255,7 +262,8 @@ public final class TrayUi {
                 case SYNCING -> iconSyncing;
                 case DISCONNECTED -> iconDisconnected;
               };
-          String tooltip = "FLUX 10413 — " + status.label() + " (" + host + ")";
+          String pausedTag = autoDeployPaused.get() ? " [Auto-Deploy Paused]" : "";
+          String tooltip = "FLUX 10413 — " + status.label() + " (" + host + ")" + pausedTag;
           runOnEdt(() -> {
             icon.setImage(target);
             icon.setToolTip(tooltip);
@@ -356,16 +364,24 @@ public final class TrayUi {
           TimeUnit.SECONDS);
     }
 
+    MenuItem checkCodeItem = new MenuItem("Check Robot Status");
     MenuItem pullLogsItem = new MenuItem("Pull Logs Now");
-    Menu switchConfigMenu = new Menu("Switch Config");
-    MenuItem checkCodeItem = new MenuItem("Check Robot Code");
-    MenuItem restoreItem = new MenuItem("Restore STABLE");
+    Menu codeMenu =
+        buildCodeMenu(codeDir, hubDir, runningJarPath, controller, autoDeployPaused, notify);
+    Menu configMenu = new Menu("Config");
+    AtomicReference<List<String>> cachedOverlays = new AtomicReference<>(List.of());
+    AtomicReference<String> cachedOverlaysEmpty = new AtomicReference<>("(Click Refresh Overlays)");
+    populateSwitchConfigMenu(configMenu, cachedOverlays, cachedOverlaysEmpty, codeDir, controller);
+    MenuItem openLogItem = new MenuItem("Open Log");
     MenuItem exitItem = new MenuItem("Exit FluxTray");
 
-    populateSwitchConfigMenu(switchConfigMenu, codeDir, controller);
+    checkCodeItem.addActionListener(e ->
+        controller.submitRobotStatusCheck(status ->
+            runOnEdt(() ->
+                TrayDialogs.showCopyableText(
+                    "Robot Code Status", FluxTrayMain.formatStatusRecord(status)))));
     pullLogsItem.addActionListener(e -> controller.submitManualPull());
-    checkCodeItem.addActionListener(e -> controller.submitRobotStatusCheck());
-    restoreItem.addActionListener(e -> controller.submitManualRestoreStable());
+    openLogItem.addActionListener(e -> runOnEdt(() -> TrayDialogs.openLogFile(logFile)));
     exitItem.addActionListener(e -> {
       FluxTrayMain.appendTrayLog(logFile, "INFO", "FluxTray exiting by user request.");
       ntClient.close();
@@ -377,10 +393,11 @@ public final class TrayUi {
       System.exit(0);
     });
 
-    menu.add(pullLogsItem);
-    menu.add(switchConfigMenu);
     menu.add(checkCodeItem);
-    menu.add(restoreItem);
+    menu.add(pullLogsItem);
+    menu.add(codeMenu);
+    menu.add(configMenu);
+    menu.add(openLogItem);
     menu.addSeparator();
     menu.add(exitItem);
 
@@ -402,37 +419,281 @@ public final class TrayUi {
     System.out.println("FluxTray running in system tray (log: " + logFile + ").");
   }
 
+  private static Menu buildCodeMenu(
+      Path codeDir,
+      Path hubDir,
+      Path runningJarPath,
+      TrayController controller,
+      AtomicBoolean autoDeployPaused,
+      DriveWatcher.NotificationSink notify) {
+    Menu codeMenu = new Menu("Code");
+    Path browseDir =
+        (runningJarPath != null && runningJarPath.getParent() != null)
+            ? runningJarPath.getParent()
+            : codeDir;
+
+    MenuItem deployItem = new MenuItem("Deploy Package...");
+    deployItem.addActionListener(e ->
+        runOnEdt(() ->
+            TrayDialogs.chooseFluxPkg("Deploy FLUX Package", browseDir)
+                .ifPresent(pkg ->
+                    controller.submitDeployPackage(
+                        pkg,
+                        false,
+                        guardMsg ->
+                            runOnEdt(() -> {
+                              if (TrayDialogs.confirmAction(
+                                  "Overwrite Other Laptop's Deploy?",
+                                  guardMsg + "\n\nDeploy anyway?",
+                                  true)) {
+                                controller.submitDeployPackage(pkg, true, null);
+                              }
+                            })))));
+
+    Menu rollbackMenu = new Menu("Rollback");
+    populateRollbackMenu(rollbackMenu, List.of(), "(Click Refresh Slots)", controller);
+
+    MenuItem restoreItem = new MenuItem("Restore STABLE");
+    restoreItem.addActionListener(e -> controller.submitManualRestoreStable());
+
+    CheckboxMenuItem pauseItem = new CheckboxMenuItem("Pause Auto-Deploy", false);
+    pauseItem.addItemListener(e -> {
+      boolean paused = e.getStateChange() == ItemEvent.SELECTED;
+      autoDeployPaused.set(paused);
+      controller.setAutoDeployPaused(paused);
+    });
+
+    MenuItem initItem = new MenuItem("Initialize Robot...");
+    initItem.addActionListener(e ->
+        runOnEdt(() -> {
+          Path defaultStable = findDefaultStablePackage(browseDir, hubDir);
+          TrayDialogs.promptInitializeRobot(controller.activeHost(), defaultStable, browseDir)
+              .ifPresent(input -> {
+                autoDeployPaused.set(true);
+                pauseItem.setState(true);
+                controller.setAutoDeployPaused(true);
+                handleInitializeRobot(runningJarPath, controller.robotPlatform(), input, notify);
+              });
+        }));
+
+    codeMenu.add(deployItem);
+    codeMenu.add(rollbackMenu);
+    codeMenu.addSeparator();
+    codeMenu.add(restoreItem);
+    codeMenu.addSeparator();
+    codeMenu.add(initItem);
+    codeMenu.add(pauseItem);
+    return codeMenu;
+  }
+
+  private static void handleInitializeRobot(
+      Path runningJarPath,
+      String platform,
+      TrayDialogs.BootstrapInput input,
+      DriveWatcher.NotificationSink notify) {
+    Path displayJar = runningJarPath != null ? runningJarPath : Path.of("FluxTray.jar");
+    Path javaExe = UpdateSwapLauncher.resolveJavaExecutable(false);
+    try {
+      if (TrayBootstrapConsole.isWindows() && runningJarPath != null) {
+        TrayBootstrapConsole.launchInWindowsConsole(
+            runningJarPath, input.robotId(), input.host(), platform, input.stablePackageZip());
+        notify.notify(
+            "INFO",
+            "Initialize Robot",
+            "Opened console window for "
+                + input.robotId()
+                + " ("
+                + input.host()
+                + "). Auto-deploy paused; uncheck Pause Auto-Deploy when done.");
+        return;
+      }
+      String cmd =
+          TrayBootstrapConsole.formatDisplayCommand(
+              javaExe,
+              displayJar,
+              input.robotId(),
+              input.host(),
+              platform,
+              input.stablePackageZip());
+      TrayDialogs.showCopyableText(
+          "Initialize Robot — Run in Terminal",
+          "Run this command in a terminal so SSH can prompt for a password:\n\n" + cmd + "\n");
+    } catch (Exception ex) {
+      notify.notify("ERROR", "Initialize Robot Failed", ex.getMessage());
+    }
+  }
+
+  private static void populateRollbackMenu(
+      Menu rollbackMenu,
+      List<PackageDeployer.RollbackSlotInfo> slots,
+      String emptyLabel,
+      TrayController controller) {
+    rollbackMenu.removeAll();
+    if (slots.isEmpty()) {
+      MenuItem empty = new MenuItem(emptyLabel);
+      empty.setEnabled(false);
+      rollbackMenu.add(empty);
+    } else {
+      for (PackageDeployer.RollbackSlotInfo slot : slots) {
+        MenuItem item = new MenuItem(slot.label());
+        item.addActionListener(e ->
+            runOnEdt(() -> {
+              if (TrayDialogs.confirmAction(
+                  "Confirm Rollback",
+                  "Restore "
+                      + slot.label()
+                      + "?\n\nThe currently active code and deploy/ will be saved to"
+                      + " Slot 1, and robot code will restart (~5 s).",
+                  true)) {
+                controller.submitRollbackToSlot(slot.slot());
+              }
+            }));
+        rollbackMenu.add(item);
+      }
+    }
+    rollbackMenu.addSeparator();
+    MenuItem refresh = new MenuItem("Refresh Slots");
+    refresh.addActionListener(e ->
+        controller.submitRefreshRollbackSlots(
+            loaded ->
+                runOnEdt(() ->
+                    populateRollbackMenu(rollbackMenu, loaded, "(No rollback slots)", controller)),
+            err ->
+                runOnEdt(() ->
+                    populateRollbackMenu(
+                        rollbackMenu, List.of(), "(Error: " + truncate(err) + ")", controller))));
+    rollbackMenu.add(refresh);
+  }
+
+  private static void populateOverlaysMenu(
+      Menu overlaysMenu,
+      AtomicReference<List<String>> cachedOverlays,
+      AtomicReference<String> cachedEmptyLabel,
+      TrayController controller) {
+    overlaysMenu.removeAll();
+    List<String> overlays = cachedOverlays.get();
+    if (overlays.isEmpty()) {
+      MenuItem empty = new MenuItem(cachedEmptyLabel.get());
+      empty.setEnabled(false);
+      overlaysMenu.add(empty);
+    } else {
+      for (String overlay : overlays) {
+        MenuItem item = new MenuItem(overlay);
+        item.addActionListener(
+            e -> controller.submitSwitchProfileOverlay(overlay, FluxFig.Mode.PRODUCTION));
+        overlaysMenu.add(item);
+      }
+    }
+    overlaysMenu.addSeparator();
+    MenuItem refresh = new MenuItem("Refresh Overlays");
+    refresh.addActionListener(e ->
+        controller.submitRefreshProfileOverlays(
+            loaded ->
+                runOnEdt(() -> {
+                  cachedOverlays.set(loaded);
+                  cachedEmptyLabel.set("(No overlays in CSV)");
+                  populateOverlaysMenu(overlaysMenu, cachedOverlays, cachedEmptyLabel, controller);
+                }),
+            err ->
+                runOnEdt(() -> {
+                  cachedOverlays.set(List.of());
+                  cachedEmptyLabel.set("(Error: " + truncate(err) + ")");
+                  populateOverlaysMenu(overlaysMenu, cachedOverlays, cachedEmptyLabel, controller);
+                })));
+    overlaysMenu.add(refresh);
+  }
+
   private static void populateSwitchConfigMenu(
-      Menu switchConfigMenu, Path codeDir, TrayController controller) {
-    switchConfigMenu.removeAll();
+      Menu configMenu,
+      AtomicReference<List<String>> cachedOverlays,
+      AtomicReference<String> cachedEmptyLabel,
+      Path codeDir,
+      TrayController controller) {
+    configMenu.removeAll();
     MenuItem stableItem = new MenuItem("STABLE (Locked Base)");
     stableItem.addActionListener(e -> controller.submitSwitchToStableConfig());
-    switchConfigMenu.add(stableItem);
-    switchConfigMenu.addSeparator();
+    configMenu.add(stableItem);
+    configMenu.addSeparator();
 
     List<ConfigSwitcher.ConfigPresetInfo> presets =
         ConfigSwitcher.discoverBehavioralPresets(codeDir);
     if (presets.isEmpty()) {
       MenuItem emptyItem = new MenuItem("(No presets in code/configs/presets/)");
       emptyItem.setEnabled(false);
-      switchConfigMenu.add(emptyItem);
+      configMenu.add(emptyItem);
     } else {
       for (ConfigSwitcher.ConfigPresetInfo preset : presets) {
         MenuItem presetItem = new MenuItem(preset.displayName());
         presetItem.addActionListener(
             e -> controller.submitSwitchToPreset(preset.filePath(), FluxFig.Mode.PRODUCTION));
-        switchConfigMenu.add(presetItem);
+        configMenu.add(presetItem);
       }
     }
 
-    switchConfigMenu.addSeparator();
+    // Create a fresh submenu instead of re-adding a removed AWT Menu peer after removeAll().
+    Menu overlaysMenu = new Menu("Overlays");
+    populateOverlaysMenu(overlaysMenu, cachedOverlays, cachedEmptyLabel, controller);
+    configMenu.addSeparator();
+    configMenu.add(overlaysMenu);
+    configMenu.addSeparator();
+
+    MenuItem pushConfigsItem = new MenuItem("Push Config Folder...");
+    pushConfigsItem.addActionListener(e ->
+        runOnEdt(() ->
+            TrayDialogs.chooseDirectory("Select Full Config Folder", codeDir.resolve("configs"))
+                .ifPresent(dir ->
+                    TrayDialogs.chooseConfigPushMode(dir)
+                        .ifPresent(mode -> controller.submitPushConfigs(dir, mode)))));
+    configMenu.add(pushConfigsItem);
+
     MenuItem liveTuningItem = new MenuItem("Live Tuning (EXPERIMENTAL)");
     liveTuningItem.addActionListener(e -> controller.submitSwitchToLiveTuning());
-    switchConfigMenu.add(liveTuningItem);
+    configMenu.add(liveTuningItem);
+
+    MenuItem saveTuningItem = new MenuItem("Save Live Tuning...");
+    saveTuningItem.addActionListener(e ->
+        runOnEdt(() ->
+            TrayDialogs.promptPromoteTuning(codeDir.resolve("configs"))
+                .ifPresent(in ->
+                    controller.submitPromoteTuning(
+                        in.targetConfigsDir(), in.author(), in.notes()))));
+    configMenu.add(saveTuningItem);
 
     MenuItem refreshItem = new MenuItem("Refresh Presets");
-    refreshItem.addActionListener(
-        e -> runOnEdt(() -> populateSwitchConfigMenu(switchConfigMenu, codeDir, controller)));
-    switchConfigMenu.add(refreshItem);
+    refreshItem.addActionListener(e ->
+        runOnEdt(() ->
+            populateSwitchConfigMenu(
+                configMenu, cachedOverlays, cachedEmptyLabel, codeDir, controller)));
+    configMenu.add(refreshItem);
+  }
+
+  private static Path findDefaultStablePackage(Path... dirs) {
+    for (Path dir : dirs) {
+      if (dir == null || !Files.isDirectory(dir)) {
+        continue;
+      }
+      try (Stream<Path> s = Files.list(dir)) {
+        Optional<Path> match =
+            s.filter(Files::isRegularFile)
+                .filter(p -> {
+                  String n = p.getFileName().toString().toLowerCase(Locale.ROOT);
+                  return n.startsWith("stable") && n.endsWith("fluxpkg.zip");
+                })
+                .sorted(Comparator.comparing(p -> p.getFileName().toString()))
+                .findFirst();
+        if (match.isPresent()) {
+          return match.get();
+        }
+      } catch (IOException ignored) {
+      }
+    }
+    return null;
+  }
+
+  private static String truncate(String text) {
+    if (text == null || text.length() <= 48) {
+      return text != null ? text : "unknown";
+    }
+    return text.substring(0, 45) + "...";
   }
 }

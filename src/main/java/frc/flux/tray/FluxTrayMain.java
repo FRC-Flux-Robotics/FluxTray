@@ -462,56 +462,75 @@ public final class FluxTrayMain {
     return status.generation() == PackageDeployer.CodeGeneration.UNREACHABLE ? 2 : 0;
   }
 
-  private static void printStatusRecord(PackageDeployer.RobotCodeStatus status) {
-    System.out.println("Robot Code Status : " + status.summary());
-    System.out.println("Generation        : " + status.generation());
-    System.out.println("Platform          : " + status.platform());
+  static String formatStatusRecord(PackageDeployer.RobotCodeStatus status) {
+    StringBuilder sb = new StringBuilder(512);
+    sb.append("Robot Code Status : ").append(status.summary()).append('\n');
+    sb.append("Generation        : ").append(status.generation()).append('\n');
+    sb.append("Platform          : ").append(status.platform()).append('\n');
     if (status.generation() != PackageDeployer.CodeGeneration.UNREACHABLE) {
-      System.out.println("Active JAR        : " + status.activeJar());
-      System.out.println(
-          "Heartbeat ("
-              + FluxContracts.ROBOT_STATE_HEARTBEAT_REMOTE_PATH
-              + "): "
-              + (status.heartbeat() != null && status.heartbeat().present()
+      sb.append("Active JAR        : ").append(status.activeJar()).append('\n');
+      sb.append("Heartbeat (")
+          .append(FluxContracts.ROBOT_STATE_HEARTBEAT_REMOTE_PATH)
+          .append("): ")
+          .append(
+              status.heartbeat() != null && status.heartbeat().present()
                   ? status.heartbeat().state() + " (robotId=" + status.heartbeat().robotId() + ")"
-                  : "ABSENT"));
-      System.out.println(
-          "Deploy Stamp      : "
-              + (status.deployStamp() != null
-                  ? status.deployStamp().packageName()
-                      + " ["
-                      + status.deployStamp().channel()
-                      + "] git="
-                      + status.deployStamp().gitSha()
-                  : "ABSENT"));
-      System.out.println("prev_stable.jar   : " + (status.hasPrevStable() ? "PRESENT" : "ABSENT"));
+                  : "ABSENT")
+          .append('\n');
+      sb.append("Deploy Stamp      : ");
+      if (status.deployStamp() != null) {
+        sb.append(status.deployStamp().packageName())
+            .append(" [")
+            .append(status.deployStamp().channel())
+            .append("] git=")
+            .append(status.deployStamp().gitSha());
+        if (status.deployStamp().configSha() != null
+            && !status.deployStamp().configSha().isBlank()) {
+          sb.append(" config=").append(status.deployStamp().configSha());
+        }
+      } else {
+        sb.append("ABSENT");
+      }
+      sb.append('\n');
+      sb.append("prev_stable.jar   : ")
+          .append(status.hasPrevStable() ? "PRESENT" : "ABSENT")
+          .append('\n');
       RobotFileOps.RobotDiagnostics d = status.diagnostics();
       if (d != null) {
-        System.out.println(
-            "Internal Storage  : "
-                + (d.internalFreeMb() >= 0L
+        sb.append("Internal Storage  : ")
+            .append(
+                d.internalFreeMb() >= 0L
                     ? d.internalFreeMb() + " MB free / " + d.internalTotalMb() + " MB total"
-                    : "unknown"));
-        System.out.println(
-            "USB Stick         : "
-                + (d.usbMounted()
+                    : "unknown")
+            .append('\n');
+        sb.append("USB Stick         : ")
+            .append(
+                d.usbMounted()
                     ? d.usbFreeMb() + " MB free / " + d.usbTotalMb() + " MB total"
-                    : "not mounted"));
-        System.out.println(
-            String.format(
-                Locale.US,
-                "Logs on Robot     : %d .wpilog (%.1f MB), %d .hoot (%.1f MB)",
-                d.wpilogCount(),
-                d.wpilogBytes() / (1024.0 * 1024.0),
-                d.hootCount(),
-                d.hootBytes() / (1024.0 * 1024.0)));
-        System.out.println(
-            "Robot Java PID    : " + (d.javaPid() > 0L ? d.javaPid() : "not running"));
+                    : "not mounted")
+            .append('\n');
+        sb.append(
+                String.format(
+                    Locale.US,
+                    "Logs on Robot     : %d .wpilog (%.1f MB), %d .hoot (%.1f MB)",
+                    d.wpilogCount(),
+                    d.wpilogBytes() / (1024.0 * 1024.0),
+                    d.hootCount(),
+                    d.hootBytes() / (1024.0 * 1024.0)))
+            .append('\n');
+        sb.append("Robot Java PID    : ")
+            .append(d.javaPid() > 0L ? d.javaPid() : "not running")
+            .append('\n');
         if (d.uptimeLine() != null && !d.uptimeLine().isBlank()) {
-          System.out.println("Uptime            : " + d.uptimeLine());
+          sb.append("Uptime            : ").append(d.uptimeLine()).append('\n');
         }
       }
     }
+    return sb.toString();
+  }
+
+  private static void printStatusRecord(PackageDeployer.RobotCodeStatus status) {
+    System.out.print(formatStatusRecord(status));
   }
 
   private static void executePullAndPackageLogs(ParsedCommand cmd, LongSupplier clockMs)

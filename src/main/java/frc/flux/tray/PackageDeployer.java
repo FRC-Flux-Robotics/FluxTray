@@ -29,8 +29,31 @@ public final class PackageDeployer {
 
   public static final int ROLLBACK_RING_SLOTS = 5;
   public static final String DEFAULT_JAR_NAME = RobotFileOps.DEFAULT_JAR_NAME;
+  private static final String ROLLBACK_STAGE_JAR = "jars/rollback_stage.jar";
+  private static final String ROLLBACK_STAGE_DEPLOY = "jars/rollback_stage_deploy";
   private static final String REMOTE_DEPLOY_STAMP_PATH =
       "deploy/" + FluxContracts.DEPLOY_STAMP_FILENAME;
+
+  /** Metadata for one populated rollback slot ({@code jars/prev_<slot>.jar}). */
+  public record RollbackSlotInfo(int slot, DeployStamp stamp) {
+    public String label() {
+      if (stamp == null || stamp.packageName().isBlank()) {
+        return "Slot " + slot + ": (unstamped)";
+      }
+      StringBuilder sb = new StringBuilder();
+      sb.append("Slot ").append(slot).append(": ").append(stamp.packageName());
+      if (!stamp.channel().isBlank()) {
+        sb.append(" [").append(stamp.channel()).append(']');
+      }
+      if (!stamp.gitSha().isBlank()) {
+        sb.append(" git=").append(stamp.gitSha());
+      }
+      if (!stamp.configSha().isBlank()) {
+        sb.append(" cfg=").append(stamp.configSha());
+      }
+      return sb.toString();
+    }
+  }
 
   /** Permanent package-validation verdict (distinct from transient local/Drive I/O failures). */
   public static class PackageValidationException extends IllegalStateException {
@@ -473,6 +496,28 @@ public final class PackageDeployer {
     }
   }
 
+  /** Lists populated rollback slots ({@code 1..5}) with their stored deploy stamp metadata. */
+  public static List<RollbackSlotInfo> listRollbackSlots(RobotFileOps robot) throws IOException {
+    if (!robot.isReachable()) {
+      throw new IOException("Robot is unreachable (" + robot.controllerPlatform() + ").");
+    }
+    List<RollbackSlotInfo> slots = new ArrayList<>();
+    for (int slot = 1; slot <= ROLLBACK_RING_SLOTS; slot++) {
+      String jarPath = "jars/prev_" + slot + ".jar";
+      if (!robot.remoteFileExists(jarPath)) {
+        continue;
+      }
+      String stampPath = "jars/prev_" + slot + "_deploy/" + FluxContracts.DEPLOY_STAMP_FILENAME;
+      DeployStamp stamp = DeployStamp.fromJson(robot.readRemoteText(stampPath));
+      slots.add(new RollbackSlotInfo(slot, stamp));
+    }
+    return List.copyOf(slots);
+  }
+
+  /**
+   * Restores rollback slot {@code 1..5} after staging it and rotating the currently active JAR and
+   * {@code deploy/} into {@code prev_1} so a rollback can itself be undone.
+   */
   public synchronized void rollbackToSlot(int slot, RobotFileOps robot) throws IOException {
     if (slot < 1 || slot > ROLLBACK_RING_SLOTS) {
       throw new IllegalArgumentException(
@@ -486,13 +531,38 @@ public final class PackageDeployer {
       if (!robot.remoteFileExists(slotPath)) {
         throw new IOException("Rollback slot " + slotPath + " does not exist on robot.");
       }
-      String activeJarTarget = robot.resolveActiveJarRemotePath();
-      if (!robot.copyRemoteFile(slotPath, activeJarTarget)) {
-        throw new IOException("Failed to restore " + slotPath + " onto " + activeJarTarget);
-      }
       String deploySlot = "jars/prev_" + slot + "_deploy";
-      if (!robot.copyRemoteDirectory(deploySlot, "deploy")) {
-        throw new IOException("Failed to restore " + deploySlot + " onto deploy/");
+      try {
+        if (!robot.copyRemoteFile(slotPath, ROLLBACK_STAGE_JAR)) {
+          throw new IOException("Failed to stage " + slotPath + " for rollback.");
+        }
+        if (!robot.copyRemoteDirectory(deploySlot, ROLLBACK_STAGE_DEPLOY)) {
+          throw new IOException("Failed to stage " + deploySlot + " for rollback.");
+        }
+        String activeJarTarget = robot.resolveActiveJarRemotePath();
+        boolean hadActiveJar = robot.remoteFileExists(activeJarTarget);
+        rotateRollbackRing(robot, activeJarTarget);
+        if (!robot.copyRemoteFile(ROLLBACK_STAGE_JAR, activeJarTarget)) {
+          throw new IOException("Failed to restore " + slotPath + " onto " + activeJarTarget);
+        }
+        if (!robot.copyRemoteDirectory(ROLLBACK_STAGE_DEPLOY, "deploy")) {
+          try {
+            if (hadActiveJar) {
+              robot.copyRemoteFile("jars/prev_1.jar", activeJarTarget);
+            } else {
+              robot.deleteRemoteFile(activeJarTarget);
+            }
+          } catch (Exception ignored) {
+          }
+          throw new IOException("Failed to restore " + deploySlot + " onto deploy/");
+        }
+      } finally {
+        try {
+          // Delete the ~8 MB staged JAR; the small deploy staging dir is overwritten in place on
+          // the next rollback because RobotFileOps does not expose recursive directory delete.
+          robot.deleteRemoteFile(ROLLBACK_STAGE_JAR);
+        } catch (Exception ignored) {
+        }
       }
       robot.deleteRemoteFile(FluxContracts.TUNED_SNAPSHOT_REMOTE_PATH);
       inProgressByTarget.clear();

@@ -1,0 +1,150 @@
+package frc.flux.tray;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Objects;
+import java.util.regex.Pattern;
+
+/**
+ * Headless helper building and launching a visible console command for {@code --bootstrap-roborio}.
+ * Required because the Windows tray shortcut runs under {@code javaw.exe} (no attached console),
+ * which hides the interactive SSH password prompt in {@link RobotBootstrapper}.
+ */
+final class TrayBootstrapConsole {
+
+  private static final Pattern SAFE_HOST_PATTERN = Pattern.compile("^[A-Za-z0-9][A-Za-z0-9._:-]*$");
+
+  private TrayBootstrapConsole() {}
+
+  static boolean isWindows() {
+    return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+  }
+
+  /** Builds validated {@code FluxTray.jar --bootstrap-roborio ...} arguments without executing. */
+  static List<String> buildBootstrapArgs(
+      Path jarPath, String robotId, String host, String platform, Path stablePackageZip) {
+    Objects.requireNonNull(jarPath, "jarPath must not be null");
+    String normalizedId = RobotBootstrapper.normalizeAndValidateRobotId(robotId);
+    List<String> args = new ArrayList<>();
+    args.add("-jar");
+    args.add(jarPath.toAbsolutePath().toString());
+    args.add("--bootstrap-roborio");
+    args.add(normalizedId);
+    if (host != null && !host.isBlank()) {
+      String trimmedHost = host.trim();
+      if (!SAFE_HOST_PATTERN.matcher(trimmedHost).matches()) {
+        throw new IllegalArgumentException("Invalid robot host: '" + trimmedHost + "'");
+      }
+      args.add("--host");
+      args.add(trimmedHost);
+    }
+    args.add("systemcore-2027".equalsIgnoreCase(platform) ? "--systemcore" : "--roborio");
+    if (stablePackageZip != null && !stablePackageZip.toString().isBlank()) {
+      args.add("--package");
+      args.add(stablePackageZip.toAbsolutePath().toString());
+    }
+    return List.copyOf(args);
+  }
+
+  /** Formats a copy-pasteable command line for non-Windows hosts or unpacked runs. */
+  static String formatDisplayCommand(
+      Path javaExe,
+      Path jarPath,
+      String robotId,
+      String host,
+      String platform,
+      Path stablePackageZip) {
+    List<String> args = buildBootstrapArgs(jarPath, robotId, host, platform, stablePackageZip);
+    StringBuilder sb = new StringBuilder();
+    sb.append(quoteForDisplay(javaExe.toString()));
+    for (String arg : args) {
+      sb.append(' ').append(quoteForDisplay(arg));
+    }
+    return sb.toString();
+  }
+
+  static String buildWindowsRunScript(Path javaExe, List<String> args) {
+    StringBuilder argLine = new StringBuilder();
+    for (String arg : args) {
+      argLine.append(' ').append(UpdateSwapLauncher.quoteWindowsBatchArg(arg));
+    }
+    return "@echo off\r\n"
+        + "chcp 65001 >nul\r\n"
+        + "setlocal DisableDelayedExpansion\r\n"
+        + "set \"JAVA_EXE="
+        + UpdateSwapLauncher.escapeWindowsBatchSetValue(javaExe.toString())
+        + "\"\r\n"
+        + "echo FLUX 10413 - Initialize Robot\r\n"
+        + "echo If prompted for the virgin roboRIO lvuser password, press Enter.\r\n"
+        + "echo.\r\n"
+        + "\"%JAVA_EXE%\""
+        + argLine
+        + "\r\n"
+        + "echo.\r\n"
+        + "echo Finished (exit code %ERRORLEVEL%). Close this window when done.\r\n";
+  }
+
+  static String buildWindowsLauncherScript() {
+    // Runs from tempDir via ProcessBuilder.directory so neither script path passes through
+    // cmd.exe quoting or %VAR% re-expansion.
+    return "@echo off\r\n"
+        + "setlocal DisableDelayedExpansion\r\n"
+        + "start \"FLUX 10413 Initialize Robot\" cmd.exe /d /k call \"run-bootstrap.cmd\"\r\n";
+  }
+
+  /** Opens a new visible Windows Command Prompt running {@code --bootstrap-roborio}. */
+  static Process launchInWindowsConsole(
+      Path jarPath, String robotId, String host, String platform, Path stablePackageZip)
+      throws IOException {
+    if (!isWindows()) {
+      throw new UnsupportedOperationException("Visible console launch is only wired for Windows.");
+    }
+    if (stablePackageZip != null && !Files.isRegularFile(stablePackageZip)) {
+      throw new IOException("STABLE package not found: " + stablePackageZip);
+    }
+    Path javaExe = UpdateSwapLauncher.resolveJavaExecutable(false);
+    List<String> args = buildBootstrapArgs(jarPath, robotId, host, platform, stablePackageZip);
+    Path tempDir = Files.createTempDirectory("fluxtray-init-");
+    Path runScript = tempDir.resolve("run-bootstrap.cmd");
+    Path launchScript = tempDir.resolve("launch-bootstrap.cmd");
+    Files.writeString(runScript, buildWindowsRunScript(javaExe, args), StandardCharsets.UTF_8);
+    Files.writeString(launchScript, buildWindowsLauncherScript(), StandardCharsets.UTF_8);
+    Process proc =
+        new ProcessBuilder("cmd.exe", "/d", "/c", "launch-bootstrap.cmd")
+            .directory(tempDir.toFile())
+            .redirectInput(ProcessBuilder.Redirect.from(new java.io.File("NUL")))
+            .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+            .redirectError(ProcessBuilder.Redirect.DISCARD)
+            .start();
+    try {
+      if (proc.waitFor(5L, java.util.concurrent.TimeUnit.SECONDS) && proc.exitValue() != 0) {
+        throw new IOException(
+            "Windows console launcher exited with code " + proc.exitValue() + ".");
+      }
+    } catch (InterruptedException ie) {
+      Thread.currentThread().interrupt();
+      throw new IOException("Interrupted waiting for console launcher.", ie);
+    }
+    return proc;
+  }
+
+  private static String quoteForDisplay(String token) {
+    if (token.isEmpty()) {
+      return "\"\"";
+    }
+    boolean needsQuotes = false;
+    for (int i = 0; i < token.length(); i++) {
+      char c = token.charAt(i);
+      if (Character.isWhitespace(c) || c == '"' || c == '\'' || c == '&' || c == ';') {
+        needsQuotes = true;
+        break;
+      }
+    }
+    return needsQuotes ? '"' + token.replace("\"", "\\\"") + '"' : token;
+  }
+}

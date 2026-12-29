@@ -12,6 +12,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.stream.Stream;
 
 /**
@@ -72,6 +74,57 @@ public final class ConfigSwitcher {
     } catch (IOException ignored) {
     }
     return presets;
+  }
+
+  /** Parses sorted {@code <ROBOT_ID>:<overlay>} header columns matching {@code robotId}. */
+  public static List<String> discoverProfileOverlays(String parametersCsvText, String robotId) {
+    if (parametersCsvText == null || parametersCsvText.isBlank()) {
+      return List.of();
+    }
+    String baseId = FluxContracts.normalizeRobotId(robotId);
+    String header = null;
+    for (String line : parametersCsvText.split("\\R")) {
+      String trimmed = line.replace("\uFEFF", "").trim();
+      if (!trimmed.isEmpty() && !trimmed.startsWith("#")) {
+        header = trimmed;
+        break;
+      }
+    }
+    if (header == null) {
+      return List.of();
+    }
+    Set<String> overlays = new TreeSet<>();
+    String[] cols = header.split(",", -1);
+    for (int i = 1; i < cols.length; i++) {
+      String cell = cols[i].trim();
+      if (cell.length() >= 2 && cell.startsWith("\"") && cell.endsWith("\"")) {
+        cell = cell.substring(1, cell.length() - 1).trim();
+      }
+      if (cell.indexOf(':') < 0) {
+        continue;
+      }
+      try {
+        String validated = RobotFileOps.validateProfileBaseOrThrow(cell);
+        if (validated.startsWith(baseId + ":")) {
+          overlays.add(validated);
+        }
+      } catch (IllegalArgumentException ignored) {
+      }
+    }
+    return List.copyOf(overlays);
+  }
+
+  /** Reads {@code deploy/configs/parameters.csv} and returns overlays for the connected robot. */
+  public List<String> listRemoteProfileOverlays(RobotFileOps robot) throws IOException {
+    if (!robot.isReachable()) {
+      throw new IOException("Robot is unreachable (" + robot.controllerPlatform() + ").");
+    }
+    String robotId = robot.resolveIdentifiedProfileOrThrow(null);
+    String paramsCsv = robot.readRemoteText("deploy/configs/parameters.csv");
+    if (paramsCsv == null || paramsCsv.isBlank()) {
+      return List.of();
+    }
+    return discoverProfileOverlays(paramsCsv, robotId);
   }
 
   /**
