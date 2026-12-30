@@ -270,6 +270,7 @@ final class RobotHeartbeatGuard {
             + "else printf 'HEARTBEAT_PRESENT=0\\n'; fi";
     String out = commandRunner.run(cmd);
     long remoteEpochSec = -1L;
+    boolean sawHeartbeatMarker = false;
     boolean present = false;
     boolean robotJvmRunning = true;
     StringBuilder body = new StringBuilder();
@@ -281,10 +282,21 @@ final class RobotHeartbeatGuard {
       } else if (line.startsWith("ROBOT_JVM_RUNNING=")) {
         robotJvmRunning = !"0".equals(line.substring("ROBOT_JVM_RUNNING=".length()).trim());
       } else if (line.startsWith("HEARTBEAT_PRESENT=")) {
+        sawHeartbeatMarker = true;
         present = "1".equals(line.substring("HEARTBEAT_PRESENT=".length()).trim());
       } else {
         body.append(line).append('\n');
       }
+    }
+    if (!sawHeartbeatMarker) {
+      String snippet = out.trim().replaceAll("\\s+", " ");
+      if (snippet.length() > 160) {
+        snippet = snippet.substring(0, 160) + "...";
+      }
+      throw new IOException(
+          "Heartbeat probe returned unexpected output (missing HEARTBEAT_PRESENT marker): '"
+              + snippet
+              + "'");
     }
     if (!present) {
       return new HeartbeatSample(false, remoteEpochSec, HeartbeatStatus.absent(), robotJvmRunning);

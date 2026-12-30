@@ -451,13 +451,15 @@ public final class RobotFileOps {
     String target = resolveRemote(remoteRelativeDir);
     String staged = target + ".fluxtray.tmp";
     String backupOld = target + ".fluxtray.old";
+    String clearStaged = buildClearOrSidelineDirSnippet(staged);
+    String clearBackupOld = buildClearOrSidelineDirSnippet(backupOld);
     byte[] tarBytes = UstarTarWriter.buildArchive(localDir);
     String guard = buildInlineHeartbeatGuard();
     if (tarBytes.length > 0) {
       runCheckedExec(
           guard
-              + " && rm -rf "
-              + shQuote(staged)
+              + " && "
+              + clearStaged
               + " && mkdir -p "
               + shQuote(staged)
               + " && tar -xf - -C "
@@ -466,15 +468,13 @@ public final class RobotFileOps {
           TRANSFER_TIMEOUT);
     } else {
       runCheckedExec(
-          guard + " && rm -rf " + shQuote(staged) + " && mkdir -p " + shQuote(staged),
-          null,
-          COMMAND_TIMEOUT);
+          guard + " && " + clearStaged + " && mkdir -p " + shQuote(staged), null, COMMAND_TIMEOUT);
     }
     assertRobotDisabledForTransfer("swapRemoteDirectory:" + remoteRelativeDir);
     runCheckedExec(
         buildInlineHeartbeatGuard()
-            + " && rm -rf "
-            + shQuote(backupOld)
+            + " && "
+            + clearBackupOld
             + " && (if [ -d "
             + shQuote(target)
             + " ]; then mv "
@@ -485,11 +485,31 @@ public final class RobotFileOps {
             + shQuote(staged)
             + " "
             + shQuote(target)
-            + " && rm -rf "
-            + shQuote(backupOld),
+            + " && (rm -rf "
+            + shQuote(backupOld)
+            + " 2>/dev/null || true)",
         null,
         COMMAND_TIMEOUT);
     createdRemoteDirs.clear();
+  }
+
+  /**
+   * Removes a scratch/backup path, or sidelines it to {@code <path>.stale.<pid>} when a prior
+   * GradleRIO {@code admin} deploy left files that {@code lvuser} can move inside its home
+   * directory but cannot unlink.
+   */
+  static String buildClearOrSidelineDirSnippet(String remotePath) {
+    String q = shQuote(remotePath);
+    String stalePrefix = shQuote(remotePath + ".stale.");
+    return "(if [ -e "
+        + q
+        + " ]; then rm -rf "
+        + q
+        + " 2>/dev/null || mv "
+        + q
+        + " "
+        + stalePrefix
+        + "$$; fi)";
   }
 
   public boolean copyRemoteFile(String fromRelativePath, String toRelativePath) throws IOException {
@@ -536,10 +556,9 @@ public final class RobotFileOps {
                 + shQuote(src)
                 + " ]; then "
                 + mkdir
-                + "rm -rf "
-                + shQuote(dstTmp)
-                + " "
-                + shQuote(dstOld)
+                + buildClearOrSidelineDirSnippet(dstTmp)
+                + " && "
+                + buildClearOrSidelineDirSnippet(dstOld)
                 + " && cp -r "
                 + shQuote(src)
                 + " "
@@ -554,9 +573,9 @@ public final class RobotFileOps {
                 + shQuote(dstTmp)
                 + " "
                 + shQuote(dst)
-                + " && rm -rf "
+                + " && (rm -rf "
                 + shQuote(dstOld)
-                + " && echo COPIED; fi",
+                + " 2>/dev/null || true) && echo COPIED; fi",
             null,
             COMMAND_TIMEOUT);
     return out.contains("COPIED");

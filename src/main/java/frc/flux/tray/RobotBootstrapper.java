@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 /**
  * Single-command virgin controller bootstrapper ({@code --bootstrap-roborio <ROBOT_ID>}). Ensures a
@@ -85,24 +86,68 @@ public final class RobotBootstrapper {
       Path stablePackageZip,
       boolean forceDeploy)
       throws IOException {
+    return bootstrap(
+        rawRobotId,
+        robot,
+        deployer,
+        sshPrivateKeyPath,
+        skipSshKey,
+        stablePackageZip,
+        forceDeploy,
+        msg -> {});
+  }
+
+  /**
+   * Bootstraps a virgin or re-imaged controller while emitting live human-readable step updates to
+   * {@code progress}.
+   */
+  public BootstrapResult bootstrap(
+      String rawRobotId,
+      RobotFileOps robot,
+      PackageDeployer deployer,
+      Path sshPrivateKeyPath,
+      boolean skipSshKey,
+      Path stablePackageZip,
+      boolean forceDeploy,
+      Consumer<String> progress)
+      throws IOException {
     Objects.requireNonNull(robot, "robot must not be null");
+    Consumer<String> emit = progress != null ? progress : msg -> {};
     String robotId = normalizeAndValidateRobotId(rawRobotId);
     RobotFileOps recoveryOps = robot.forRecoveryRestore();
+    int totalSteps = (stablePackageZip != null) ? 6 : 5;
+    int step = 0;
 
     boolean sshKeyInstalled = false;
     boolean usedInteractive = false;
+    step++;
     if (!skipSshKey) {
+      emit.accept(
+          "["
+              + step
+              + "/"
+              + totalSteps
+              + "] Checking passwordless SSH on "
+              + recoveryOps.activeHost()
+              + "...");
       Path keyPath = sshPrivateKeyPath != null ? sshPrivateKeyPath : defaultEd25519KeyPath();
       String pubKey =
           RobotFileOps.validateSshPublicKeyLine(keyInstaller.ensureLocalEd25519PublicKey(keyPath));
       if (recoveryOps.isReachable()) {
         recoveryOps.installSshPublicKey(pubKey);
+        emit.accept("    SSH key verified.");
       } else {
         usedInteractive = true;
         String user =
             "systemcore-2027".equalsIgnoreCase(recoveryOps.controllerPlatform())
                 ? "systemcore"
                 : "lvuser";
+        emit.accept(
+            "    Installing Ed25519 key interactively for "
+                + user
+                + "@"
+                + recoveryOps.activeHost()
+                + "...");
         keyInstaller.installKeyInteractively(
             recoveryOps.activeHost(), user, recoveryOps.transport().remoteHomeDir(), pubKey);
         if (!recoveryOps.isReachable()) {
@@ -115,25 +160,71 @@ public final class RobotBootstrapper {
                   + keyPath.getFileName()
                   + ".pub");
         }
+        emit.accept("    SSH key installed and verified.");
       }
       sshKeyInstalled = true;
+    } else {
+      emit.accept("[" + step + "/" + totalSteps + "] Skipping SSH key setup (--skip-ssh-key).");
     }
 
+    step++;
+    emit.accept(
+        "["
+            + step
+            + "/"
+            + totalSteps
+            + "] Writing "
+            + FluxContracts.ROBOT_IDENTITY_FILENAME
+            + " = "
+            + robotId
+            + "...");
     recoveryOps.assertRobotDisabledForTransfer("bootstrapRoboRio:" + robotId);
     recoveryOps.writeRemoteText(FluxContracts.ROBOT_IDENTITY_FILENAME, robotId + "\n");
+
+    step++;
+    emit.accept("[" + step + "/" + totalSteps + "] Restarting robot code...");
     recoveryOps.restartRobotCode();
 
-    boolean heartbeatConfirmed = waitForMatchingDisabledHeartbeat(recoveryOps, robotId);
+    step++;
+    emit.accept(
+        "["
+            + step
+            + "/"
+            + totalSteps
+            + "] Waiting up to "
+            + Math.max(1L, heartbeatWaitMs / 1_000L)
+            + "s for "
+            + robotId
+            + " DISABLED heartbeat...");
+    boolean heartbeatConfirmed = waitForMatchingDisabledHeartbeat(recoveryOps, robotId, emit);
+    emit.accept(
+        heartbeatConfirmed
+            ? "    Heartbeat confirmed DISABLED (" + robotId + ")."
+            : "    Heartbeat not confirmed yet"
+                + (stablePackageZip != null ? " — continuing to deploy STABLE package." : "."));
 
     DeployStamp seededStamp = null;
     if (stablePackageZip != null) {
+      step++;
+      emit.accept(
+          "["
+              + step
+              + "/"
+              + totalSteps
+              + "] Deploying & seeding STABLE package "
+              + stablePackageZip.getFileName()
+              + "...");
       Objects.requireNonNull(deployer, "deployer must not be null when --package is provided");
       seededStamp = deployer.deployPackage(stablePackageZip, recoveryOps, forceDeploy);
       if (!heartbeatConfirmed) {
-        heartbeatConfirmed = waitForMatchingDisabledHeartbeat(recoveryOps, robotId);
+        emit.accept("    Waiting for " + robotId + " DISABLED heartbeat after package restart...");
+        heartbeatConfirmed = waitForMatchingDisabledHeartbeat(recoveryOps, robotId, emit);
       }
     }
 
+    step++;
+    emit.accept(
+        "[" + step + "/" + totalSteps + "] Reading hardware serial and final robot status...");
     String hardwareSerial = "";
     try {
       hardwareSerial = recoveryOps.readHardwareSerial();
@@ -151,8 +242,11 @@ public final class RobotBootstrapper {
         status);
   }
 
-  private boolean waitForMatchingDisabledHeartbeat(RobotFileOps robot, String expectedRobotId) {
-    long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(heartbeatWaitMs);
+  private boolean waitForMatchingDisabledHeartbeat(
+      RobotFileOps robot, String expectedRobotId, Consumer<String> emit) {
+    long startNs = System.nanoTime();
+    long deadlineNs = startNs + TimeUnit.MILLISECONDS.toNanos(heartbeatWaitMs);
+    long nextReportMs = 2_000L;
     while (true) {
       try {
         HeartbeatStatus hb = robot.readRobotStateHeartbeat();
@@ -165,8 +259,14 @@ public final class RobotBootstrapper {
         }
       } catch (IOException ignored) {
       }
-      if (System.nanoTime() >= deadlineNs) {
+      long nowNs = System.nanoTime();
+      if (nowNs >= deadlineNs) {
         return false;
+      }
+      long elapsedMs = TimeUnit.NANOSECONDS.toMillis(nowNs - startNs);
+      if (elapsedMs >= nextReportMs) {
+        emit.accept("    ...still waiting (" + (elapsedMs / 1_000L) + "s)");
+        nextReportMs += 2_000L;
       }
       try {
         Thread.sleep(pollIntervalMs);
@@ -221,7 +321,8 @@ public final class RobotBootstrapper {
       argv.add("-o");
       argv.add("UserKnownHostsFile=" + SshRobotTransport.nullKnownHostsPath());
       argv.add(user + "@" + host);
-      argv.add(remoteCmd);
+      argv.add(
+          SshRobotTransport.formatRemoteCommandForOs(remoteCmd, SshRobotTransport.isWindowsOs()));
       System.out.println(
           "Installing SSH key on "
               + user

@@ -420,7 +420,18 @@ public final class FluxTrayMain {
     PackageDeployer deployer = new PackageDeployer(lockout, resolveLaptopId(), clockMs);
     RobotBootstrapper bootstrapper = new RobotBootstrapper();
     RobotBootstrapper.BootstrapResult res =
-        bootstrapper.bootstrap(robotId, robot, deployer, sshKey, skipSshKey, stablePkg, force);
+        bootstrapper.bootstrap(
+            robotId,
+            robot,
+            deployer,
+            sshKey,
+            skipSshKey,
+            stablePkg,
+            force,
+            line -> {
+              System.out.println(line);
+              System.out.flush();
+            });
 
     System.out.println("Bootstrap Complete: " + res.robotId() + " (" + res.host() + ")");
     System.out.println(

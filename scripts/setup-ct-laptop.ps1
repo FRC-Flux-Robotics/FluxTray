@@ -111,11 +111,60 @@ if (Test-Path $dsExe) {
   Add-Warn "NI FRC Driver Station not found at $dsExe — install NI FRC 2026 Game Tools and reboot."
 }
 
-$tunerApp = Get-AppxPackage -Name "*Phoenix*Tuner*" -ErrorAction SilentlyContinue
+$tunerFoundLabel = $null
+$tunerApp = Get-AppxPackage -ErrorAction SilentlyContinue |
+  Where-Object { $_.Name -like "*Phoenix*Tuner*" -or $_.Name -like "*TunerX*" -or $_.Name -like "*CTRE*Phoenix*" } |
+  Select-Object -First 1
 if ($tunerApp) {
-  Write-Host "Phoenix Tuner X   : FOUND ($($tunerApp.Version))" -ForegroundColor Green
+  $tunerFoundLabel = "$($tunerApp.Name) $($tunerApp.Version)"
+}
+if (-not $tunerFoundLabel) {
+  $tunerExeCandidates = @(
+    (Join-Path $env:LOCALAPPDATA "Programs\Phoenix Tuner X\Phoenix Tuner X.exe"),
+    "C:\Program Files\CTR Electronics\Phoenix Tuner X\Phoenix Tuner X.exe",
+    "C:\Program Files (x86)\CTR Electronics\Phoenix Tuner X\Phoenix Tuner X.exe"
+  )
+  foreach ($cand in $tunerExeCandidates) {
+    if (Test-Path $cand) {
+      $tunerFoundLabel = $cand
+      break
+    }
+  }
+}
+if (-not $tunerFoundLabel) {
+  $regPaths = @(
+    "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*",
+    "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*",
+    "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
+  )
+  $tunerReg = Get-ItemProperty -Path $regPaths -ErrorAction SilentlyContinue |
+    Where-Object { $_.DisplayName -like "*Phoenix*Tuner*" -or $_.DisplayName -like "*Tuner X*" } |
+    Select-Object -First 1
+  if ($tunerReg) {
+    $tunerFoundLabel = "$($tunerReg.DisplayName) $($tunerReg.DisplayVersion)".Trim()
+  }
+}
+if (-not $tunerFoundLabel) {
+  $startMenus = @(
+    (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"),
+    (Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs")
+  )
+  foreach ($sm in $startMenus) {
+    if (Test-Path $sm) {
+      $lnk = Get-ChildItem -Path $sm -Recurse -Filter "*Tuner*.lnk" -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -like "*Phoenix*" -or $_.Name -like "*Tuner X*" } |
+        Select-Object -First 1
+      if ($lnk) {
+        $tunerFoundLabel = $lnk.FullName
+        break
+      }
+    }
+  }
+}
+if ($tunerFoundLabel) {
+  Write-Host "Phoenix Tuner X   : FOUND ($tunerFoundLabel)" -ForegroundColor Green
 } else {
-  Add-Warn "Phoenix Tuner X UWP package not detected — verify Phoenix Tuner X is installed."
+  Add-Warn "Phoenix Tuner X not detected in Appx/Program Files/Registry/Start Menu — verify Phoenix Tuner X is installed."
 }
 
 Write-Section "3. Clone/Update Flux-RoboRIO-2027 (LF) & Warm Gradle Cache"

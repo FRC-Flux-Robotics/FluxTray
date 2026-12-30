@@ -139,13 +139,65 @@ public final class SshRobotTransport implements RobotTransport {
     return new SshRobotTransport(ROBORIO_CANDIDATE_HOSTS, false);
   }
 
+  static boolean isWindowsOs() {
+    return isWindowsOs(System.getProperty("os.name", ""));
+  }
+
+  static boolean isWindowsOs(String osName) {
+    return osName != null && osName.toLowerCase(Locale.ROOT).contains("win");
+  }
+
   /**
    * Returns OS-appropriate null known-hosts sink ({@code NUL} on Windows, {@code /dev/null} on
    * POSIX).
    */
   public static String nullKnownHostsPath() {
-    String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
-    return os.contains("win") ? "NUL" : "/dev/null";
+    return isWindowsOs() ? "NUL" : "/dev/null";
+  }
+
+  /**
+   * Formats a remote POSIX shell command for {@link ProcessBuilder} on the host OS. On Windows,
+   * OpenJDK 17 {@code ProcessImpl.createCommandLine} wraps spaced arguments in double quotes
+   * without escaping interior double quotes (JDK-8131908), causing {@code ssh.exe}'s Win32 {@code
+   * CommandLineToArgvW} parser to strip quotes from remote shell commands.
+   */
+  static String formatRemoteCommandForOs(String remoteCmd, boolean isWindows) {
+    if (!isWindows || remoteCmd == null || remoteCmd.isEmpty()) {
+      return remoteCmd;
+    }
+    return escapeWindowsRemoteCommandForJdkProcessBuilder(remoteCmd);
+  }
+
+  static String escapeWindowsRemoteCommandForJdkProcessBuilder(String remoteCmd) {
+    if (remoteCmd == null || remoteCmd.isEmpty()) {
+      return remoteCmd;
+    }
+    StringBuilder out = new StringBuilder(remoteCmd.length() + 16);
+    int backslashes = 0;
+    for (int i = 0; i < remoteCmd.length(); i++) {
+      char c = remoteCmd.charAt(i);
+      if (c == '\\') {
+        backslashes++;
+      } else if (c == '"') {
+        for (int b = 0; b < backslashes * 2 + 1; b++) {
+          out.append('\\');
+        }
+        out.append('"');
+        backslashes = 0;
+      } else {
+        for (int b = 0; b < backslashes; b++) {
+          out.append('\\');
+        }
+        backslashes = 0;
+        out.append(c);
+      }
+    }
+    for (int b = 0; b < backslashes; b++) {
+      out.append('\\');
+    }
+    String escaped = out.toString();
+    // Avoid OpenJDK ProcessImpl appending a single '\' when a quoted arg ends with '\'.
+    return escaped.endsWith("\\") ? escaped + " " : escaped;
   }
 
   /** Builds standard OpenSSH arguments without legacy {@code -O}. */
@@ -318,7 +370,7 @@ public final class SshRobotTransport implements RobotTransport {
     cmd.add("ssh");
     cmd.addAll(buildSshOptions());
     cmd.add(user + "@" + host);
-    cmd.add(remoteCmd);
+    cmd.add(formatRemoteCommandForOs(remoteCmd, isWindowsOs()));
     return cmd;
   }
 

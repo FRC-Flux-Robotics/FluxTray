@@ -169,7 +169,11 @@ public final class FluxTrayTest {
               TrayMenuActionsTest::testProfileOverlayDiscovery,
               TrayMenuActionsTest::testTrayControllerMenuActionsAndPause,
               TrayMenuActionsTest::testBootstrapConsoleScriptAndValidation,
-              TrayMenuActionsTest::testHeadlessFilesHaveNoGuiImports);
+              TrayMenuActionsTest::testHeadlessFilesHaveNoGuiImports,
+              TrayMenuActionsTest::testWindowsSshQuotingAndHeartbeatMarkerValidation,
+              TrayMenuActionsTest::testAtomicDirectorySwapHandlesUnremovableBackupDir,
+              TrayMenuActionsTest::testBootstrapEmitsOrderedProgressSteps,
+              TrayMenuActionsTest::testSetupScriptBroadensPhoenixTunerXDetection);
       int ran = 0;
       for (RunnableTest suite : suites) {
         suite.run();
