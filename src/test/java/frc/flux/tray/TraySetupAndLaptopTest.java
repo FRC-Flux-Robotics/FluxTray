@@ -164,6 +164,10 @@ final class TraySetupAndLaptopTest {
             && ps1.contains("Laptop Setup (rev "),
         "Unexpected catch block records ScriptLineNumber/ScriptStackTrace and startup prints rev");
     assertTrue(
+        !ps1.contains("Join-Path $HubDir"),
+        "PS 5.1 Join-Path throws DriveNotFoundException when G: is unmounted; use"
+            + " [System.IO.Path]::Combine");
+    assertTrue(
         cmd.contains("-SyncStatusFile \"%SYNC_FILE%\"")
             && cmd.contains("Drive report sync: !LAST_SYNC!")
             && cmd.contains("else if not \"%PS_RC%\"==\"0\""),

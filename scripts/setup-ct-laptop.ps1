@@ -706,7 +706,7 @@ $savedSharePath = ""
 $exitCode = 1
 
 try {
-  Write-Host "FLUX 10413 Laptop Setup (rev 2026-12-31c)" -ForegroundColor Cyan
+  Write-Host "FLUX 10413 Laptop Setup (rev 2026-12-31d)" -ForegroundColor Cyan
   Write-Section "1. Required Tools (Java 17+, OpenSSH & Driver Station)"
 
   $wpilibJdkBin = "C:\Users\Public\wpilib\2026\jdk\bin"
@@ -789,7 +789,7 @@ try {
   $trayStaged = $false
   $trayStopBlocked = $false
   if (Should-RunCheck "fluxtray_jar") {
-    $hubTray = Join-Path $HubDir "FluxTray.jar"
+    $hubTray = [System.IO.Path]::Combine($HubDir, "FluxTray.jar")
     $localSiblingTray = Join-Path $scriptRootDir "FluxTray.jar"
     $srcTray = Select-StagedSourceFile $hubTray $localSiblingTray $dstTray "FluxTray.jar"
 
@@ -838,7 +838,7 @@ try {
     if (-not $CheckOnly) {
       foreach ($helperName in @("setup-ct-laptop.ps1", "check-laptop.cmd")) {
         $hDst = Join-Path $InstallDir $helperName
-        $hSrc = Select-StagedSourceFile (Join-Path $HubDir $helperName) (Join-Path $scriptRootDir $helperName) $hDst $helperName
+        $hSrc = Select-StagedSourceFile ([System.IO.Path]::Combine($HubDir, $helperName)) (Join-Path $scriptRootDir $helperName) $hDst $helperName
         if ($hSrc -and -not (Test-SameFilePath $hSrc $hDst)) {
           try { Copy-Item $hSrc $hDst -Force } catch { }
         }
@@ -849,8 +849,8 @@ try {
   }
 
   $javawExe = Resolve-JavawPath $javawExe
-  $codeDir = Join-Path $HubDir "code"
-  $logsDir = Join-Path $HubDir "logs"
+  $codeDir = [System.IO.Path]::Combine($HubDir, "code")
+  $logsDir = [System.IO.Path]::Combine($HubDir, "logs")
   $trayLaunchArgs = "-jar `"{0}`" --tray --code-dir `"{1}`" --logs-dir `"{2}`"" -f $dstTray, $codeDir, $logsDir
   $startupDir = [Environment]::GetFolderPath("Startup")
   $shortcutPath = Join-Path $startupDir "FluxTray 10413.lnk"
@@ -992,7 +992,7 @@ try {
     }
     if ($stableCandidate) {
       $dstStable = Join-Path $InstallDir $stableCandidate.Name
-      $stableHubPath = if ($hubExists) { Join-Path $HubDir $stableCandidate.Name } else { "" }
+      $stableHubPath = if ($hubExists) { [System.IO.Path]::Combine($HubDir, $stableCandidate.Name) } else { "" }
       $stableSiblingPath = Join-Path $scriptRootDir $stableCandidate.Name
       $chosenStable = Select-StagedSourceFile $stableHubPath $stableSiblingPath $dstStable $stableCandidate.Name
       if ($chosenStable -and (-not $CheckOnly) -and (-not (Test-SameFilePath $chosenStable $dstStable))) {
@@ -1025,7 +1025,7 @@ try {
       Add-CheckResult "drive_code_clean" "OPTIONAL" "SKIP" "Drive code/ & presets" "Skipped because Drive Hub folder is not mounted." "" $false
     } elseif (Test-Path $codeDir) {
       $strayZips = Get-ChildItem -Path $codeDir -Filter "*fluxpkg.zip" -File -ErrorAction SilentlyContinue
-      $presetsDir = Join-Path $codeDir "configs\presets"
+      $presetsDir = [System.IO.Path]::Combine($codeDir, "configs\presets")
       $presetInfo = if (Test-Path $presetsDir) {
         $presets = Get-ChildItem -Path $presetsDir -Filter "*.csv" -File -ErrorAction SilentlyContinue
         if ($presets) { "presets: $(($presets | ForEach-Object { $_.Name }) -join ', ')" } else { "0 presets" }
