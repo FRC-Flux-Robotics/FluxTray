@@ -165,6 +165,7 @@ public final class FluxTrayTest {
                   ::testBootstrapRoboRioInstallsKeyWritesIdentityRestartsAndSeedsStablePackage,
               FluxTrayTest::testUt01PackageDropAfterCsvPushWarnsClearsStateAndRepushesConfigs,
               FluxTrayTest::testUt07RejectsUnknownAndContradictingRobotIdentitiesBeforeSsh,
+              FluxTrayTest::testUt06InterruptRecoveryUt09BuildBatAndSc12DefaultLoop,
               TrayMenuActionsTest::testRollbackSlotsAndActivePreservation,
               TrayMenuActionsTest::testProfileOverlayDiscovery,
               TrayMenuActionsTest::testTrayControllerMenuActionsAndPause,
@@ -185,7 +186,10 @@ public final class FluxTrayTest {
               TrayP0UsabilityTest
                   ::testDriveWatcherStagedDefaultPartialEmptyBackupHoldAndPostRestartVerify,
               TrayP0UsabilityTest
-                  ::testFmsPitSyncTiedTimestampsIdentityMatchEvidenceVerifyAndZeroDup);
+                  ::testFmsPitSyncTiedTimestampsIdentityMatchEvidenceVerifyAndZeroDup,
+              TrayPracticeUxTest::testTrayUx09PlainPresetsSpeedCapsVerificationAndResetVsRestore,
+              TrayPracticeUxTest::testTrayUx10FindRunMetadataAndRetryOnlyMissing,
+              TrayPracticeUxTest::testTrayUx12AlertGroupingDisableSurfaceAndMicLevelCheck);
       int ran = 0;
       for (RunnableTest suite : suites) {
         suite.run();
@@ -8587,6 +8591,443 @@ public final class FluxTrayTest {
           Files.readString(promoteHub.resolve("parameters.csv"), StandardCharsets.UTF_8),
           "Rejected snapshot must not mutate parameters.csv for " + badSnapProfile);
     }
+  }
+
+  private static void testUt06InterruptRecoveryUt09BuildBatAndSc12DefaultLoop() throws Exception {
+    Path temp = createTempDir("fluxtray-ut06-ut09-sc12-");
+    Path cfgV0 = createSampleFluxFigConfigs(temp.resolve("cfg-v0"), "Drivetrain", 40.0);
+    Path cfgV1 = createSampleFluxFigConfigs(temp.resolve("cfg-v1"), "Drivetrain", 45.0);
+    Path cfgV1b = createSampleFluxFigConfigs(temp.resolve("cfg-v1b"), "Drivetrain", 50.0);
+    Path cfgV2 = createSampleFluxFigConfigs(temp.resolve("cfg-v2"), "Drivetrain", 55.0);
+    Path jarV0 = writeMinimalJar(temp.resolve("v0.jar"), "JAR_V0");
+    Path jarV1 = writeMinimalJar(temp.resolve("v1.jar"), "JAR_V1");
+    Path jarV2 = writeMinimalJar(temp.resolve("v2.jar"), "JAR_V2");
+    Path pkgV0 =
+        PackageDeployer.createFluxPkgZip(
+            temp.resolve("STABLE_v0_roborio-2026_fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_v0", "roborio-2026", "STABLE", "a0000000", false, configShaOf(cfgV0), "a"),
+            jarV0,
+            cfgV0);
+    Path pkgV1 =
+        PackageDeployer.createFluxPkgZip(
+            temp.resolve("STABLE_v1_roborio-2026_fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_v1", "roborio-2026", "STABLE", "11111111", false, configShaOf(cfgV1), "a"),
+            jarV1,
+            cfgV1);
+    Path pkgV2 =
+        PackageDeployer.createFluxPkgZip(
+            temp.resolve("STABLE_v2_roborio-2026_fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_v2", "roborio-2026", "STABLE", "22222222", false, configShaOf(cfgV2), "a"),
+            jarV2,
+            cfgV2);
+
+    // Cut permanently at every transport op so even in-flight rollback fails before retry.
+    MockRobotServer cleanServer = new MockRobotServer(temp.resolve("clean"), "roborio-2026");
+    cleanServer.setRobotIdentityFile("FUEL");
+    RobotSafetyLockout cleanLockout = new RobotSafetyLockout();
+    RobotFileOps cleanOps = cleanServer.fileOps(cleanLockout, CLOCK);
+    new PackageDeployer(cleanLockout, "a", CLOCK).deployPackage(pkgV1, cleanOps, true);
+    AtomicInteger cleanCount = new AtomicInteger(0);
+    RobotTransport countingTransport =
+        new DelegatingRobotTransport(cleanServer) {
+          @Override
+          public ExecResult exec(String c, byte[] s, Duration t) throws IOException {
+            cleanCount.incrementAndGet();
+            return super.exec(c, s, t);
+          }
+
+          @Override
+          public ExecResult put(Path l, String r, String p, Duration t) throws IOException {
+            cleanCount.incrementAndGet();
+            return super.put(l, r, p, t);
+          }
+
+          @Override
+          public ExecResult get(String r, Path l, String p, Duration t) throws IOException {
+            cleanCount.incrementAndGet();
+            return super.get(r, l, p, t);
+          }
+        };
+    new PackageDeployer(cleanLockout, "a", CLOCK)
+        .deployPackage(
+            pkgV2, new RobotFileOps(countingTransport, cleanLockout, CLOCK, false), true);
+    int totalOps = cleanCount.get();
+    String expectedActiveJar = "JAR_V2";
+    String expectedPrev1Params =
+        Files.readString(
+            cleanServer.rootDir().resolve("jars/prev_1_deploy/configs/parameters.csv"),
+            StandardCharsets.UTF_8);
+    String expectedActiveParams =
+        Files.readString(
+            cleanServer.rootDir().resolve("deploy/configs/parameters.csv"), StandardCharsets.UTF_8);
+    String expectedPrev1Mech =
+        Files.readString(
+            cleanServer.rootDir().resolve("jars/prev_1_deploy/configs/mechanisms.csv"),
+            StandardCharsets.UTF_8);
+    String expectedActiveMech =
+        Files.readString(
+            cleanServer.rootDir().resolve("deploy/configs/mechanisms.csv"), StandardCharsets.UTF_8);
+    assertTrue(!expectedPrev1Mech.equals(expectedActiveMech), "V1 and V2 mechanisms.csv differ");
+    assertTrue(totalOps >= 20, "Expected realistic deploy op count (got " + totalOps + ")");
+
+    for (int cutAt = 1; cutAt <= totalOps; cutAt++) {
+      MockRobotServer cutServer = new MockRobotServer(temp.resolve("cut-" + cutAt), "roborio-2026");
+      cutServer.setRobotIdentityFile("FUEL");
+      RobotSafetyLockout lockout = new RobotSafetyLockout();
+      RobotFileOps healthyOps = cutServer.fileOps(lockout, CLOCK);
+      new PackageDeployer(lockout, "a", CLOCK).deployPackage(pkgV1, healthyOps, true);
+
+      final int limit = cutAt;
+      AtomicInteger seen = new AtomicInteger(0);
+      RobotTransport cutTransport =
+          new DelegatingRobotTransport(cutServer) {
+            private void checkCut() throws IOException {
+              if (seen.incrementAndGet() >= limit) {
+                throw new IOException("Simulated power cut at op " + limit);
+              }
+            }
+
+            @Override
+            public ExecResult exec(String c, byte[] s, Duration t) throws IOException {
+              checkCut();
+              return super.exec(c, s, t);
+            }
+
+            @Override
+            public ExecResult put(Path l, String r, String p, Duration t) throws IOException {
+              checkCut();
+              return super.put(l, r, p, t);
+            }
+
+            @Override
+            public ExecResult get(String r, Path l, String p, Duration t) throws IOException {
+              checkCut();
+              return super.get(r, l, p, t);
+            }
+          };
+      boolean cutThrew = false;
+      try {
+        new PackageDeployer(lockout, "a", CLOCK)
+            .deployPackage(pkgV2, new RobotFileOps(cutTransport, lockout, CLOCK, false), true);
+      } catch (IOException expected) {
+        cutThrew = true;
+      }
+      assertTrue(cutThrew, "Cut at op " + cutAt + " must throw");
+
+      new PackageDeployer(lockout, "a", CLOCK).deployPackage(pkgV2, healthyOps, true);
+      assertEquals(
+          expectedActiveJar,
+          readJarMarker(cutServer.rootDir().resolve("Flux-RoboRIO-2027.jar")),
+          "Cut " + cutAt + ": active JAR is V2");
+      assertEquals(
+          expectedActiveParams,
+          Files.readString(
+              cutServer.rootDir().resolve("deploy/configs/parameters.csv"), StandardCharsets.UTF_8),
+          "Cut " + cutAt + ": active deploy params match clean deploy");
+      assertEquals(
+          expectedActiveMech,
+          Files.readString(
+              cutServer.rootDir().resolve("deploy/configs/mechanisms.csv"), StandardCharsets.UTF_8),
+          "Cut " + cutAt + ": active deploy mechanisms.csv is V2");
+      assertEquals(
+          "JAR_V1",
+          readJarMarker(cutServer.rootDir().resolve("jars/prev_1.jar")),
+          "Cut " + cutAt + ": prev_1.jar is V1");
+      assertEquals(
+          expectedPrev1Params,
+          Files.readString(
+              cutServer.rootDir().resolve("jars/prev_1_deploy/configs/parameters.csv"),
+              StandardCharsets.UTF_8),
+          "Cut " + cutAt + ": prev_1_deploy matches V1");
+      assertEquals(
+          expectedPrev1Mech,
+          Files.readString(
+              cutServer.rootDir().resolve("jars/prev_1_deploy/configs/mechanisms.csv"),
+              StandardCharsets.UTF_8),
+          "Cut " + cutAt + ": prev_1_deploy mechanisms.csv is V1");
+      assertTrue(
+          !Files.exists(cutServer.rootDir().resolve("jars/prev_2.jar")),
+          "Cut " + cutAt + ": prev_2 must remain absent (no double shift)");
+    }
+
+    // Populated-ring cuts across slot-1/slot-2 boundaries must resume without double-shifting V0.
+    for (int phase : new int[] {0, 1, 2, 3}) {
+      MockRobotServer srv = new MockRobotServer(temp.resolve("pop-" + phase), "roborio-2026");
+      srv.setRobotIdentityFile("FUEL");
+      RobotSafetyLockout lockout = new RobotSafetyLockout();
+      RobotFileOps ops = srv.fileOps(lockout, CLOCK);
+      PackageDeployer d = new PackageDeployer(lockout, "a", CLOCK);
+      d.deployPackage(pkgV0, ops, true);
+      d.deployPackage(pkgV1, ops, true);
+
+      AtomicBoolean armed = new AtomicBoolean(false);
+      AtomicBoolean cut = new AtomicBoolean(false);
+      RobotTransport flaky =
+          new DelegatingRobotTransport(srv) {
+            @Override
+            public ExecResult exec(String c, byte[] s, Duration t) throws IOException {
+              if (armed.get()) {
+                if (phase != 2
+                    || (c != null
+                        && c.contains("prev_1_deploy.fluxtray.tmp")
+                        && c.contains("cp -r "))) {
+                  cut.set(true);
+                }
+                if (cut.get()) {
+                  throw new IOException("Cut during populated-ring rotation (phase " + phase + ")");
+                }
+              }
+              ExecResult res = super.exec(c, s, t);
+              if (c != null) {
+                if (phase == 0 && c.contains("prev_2.jar.fluxtray.tmp") && c.contains("cp -f ")) {
+                  armed.set(true);
+                } else if ((phase == 1 || phase == 2)
+                    && c.contains("prev_1.jar.fluxtray.tmp")
+                    && c.contains("cp -f ")) {
+                  armed.set(true);
+                } else if (phase == 3
+                    && c.contains("prev_2_deploy.fluxtray.tmp")
+                    && c.contains("cp -r ")) {
+                  armed.set(true);
+                }
+              }
+              return res;
+            }
+          };
+      boolean threw = false;
+      try {
+        new PackageDeployer(lockout, "a", CLOCK)
+            .deployPackage(pkgV2, new RobotFileOps(flaky, lockout, CLOCK, false), true);
+      } catch (IOException expected) {
+        threw = true;
+      }
+      assertTrue(threw, "Populated-ring cut phase " + phase + " must fail");
+      new PackageDeployer(lockout, "a", CLOCK).deployPackage(pkgV2, ops, true);
+      assertEquals(
+          "JAR_V1",
+          readJarMarker(srv.rootDir().resolve("jars/prev_1.jar")),
+          "Populated phase " + phase + ": prev_1 JAR is V1");
+      assertEquals(
+          expectedPrev1Mech,
+          Files.readString(
+              srv.rootDir().resolve("jars/prev_1_deploy/configs/mechanisms.csv"),
+              StandardCharsets.UTF_8),
+          "Populated phase " + phase + ": prev_1 deploy is V1 (not stale V0)");
+      assertEquals(
+          "JAR_V0",
+          readJarMarker(srv.rootDir().resolve("jars/prev_2.jar")),
+          "Populated phase " + phase + ": prev_2 JAR stays V0");
+      assertTrue(
+          Files.readString(
+                  srv.rootDir().resolve("jars/prev_2_deploy/configs/mechanisms.csv"),
+                  StandardCharsets.UTF_8)
+              .contains(",40.0,"),
+          "Populated phase " + phase + ": prev_2 deploy stays V0");
+      assertTrue(
+          !Files.exists(srv.rootDir().resolve("jars/prev_3.jar")),
+          "Populated phase " + phase + ": prev_3 stays absent (no double shift)");
+    }
+
+    // Distinct config-only history (same JAR, deploy differs from prev_2) must still rotate.
+    MockRobotServer cfgSrv = new MockRobotServer(temp.resolve("cfg-only"), "roborio-2026");
+    cfgSrv.setRobotIdentityFile("FUEL");
+    RobotSafetyLockout cfgLockout = new RobotSafetyLockout();
+    RobotFileOps cfgOps = cfgSrv.fileOps(cfgLockout, CLOCK);
+    PackageDeployer cfgDeployer = new PackageDeployer(cfgLockout, "a", CLOCK);
+    cfgDeployer.deployPackage(pkgV0, cfgOps, true);
+    cfgDeployer.deployPackage(pkgV1, cfgOps, true);
+    new ConfigSwitcher(cfgLockout)
+        .pushFluxFigConfigs(cfgV1b, "FUEL", FluxFig.Mode.PRODUCTION, cfgOps);
+    String v1bMech =
+        Files.readString(
+            cfgSrv.rootDir().resolve("deploy/configs/mechanisms.csv"), StandardCharsets.UTF_8);
+    assertTrue(v1bMech.contains(",50.0,"), "V1b mechanisms.csv carries 50.0 A");
+    cfgDeployer.deployPackage(pkgV2, cfgOps, true);
+    assertEquals(
+        "JAR_V1",
+        readJarMarker(cfgSrv.rootDir().resolve("jars/prev_1.jar")),
+        "Config-only history: prev_1 JAR is V1");
+    assertEquals(
+        v1bMech,
+        Files.readString(
+            cfgSrv.rootDir().resolve("jars/prev_1_deploy/configs/mechanisms.csv"),
+            StandardCharsets.UTF_8),
+        "Config-only history: prev_1 deploy holds V1b");
+    assertEquals(
+        "JAR_V1",
+        readJarMarker(cfgSrv.rootDir().resolve("jars/prev_2.jar")),
+        "Config-only history: prev_2 preserves V1 JAR");
+    assertEquals(
+        expectedPrev1Mech,
+        Files.readString(
+            cfgSrv.rootDir().resolve("jars/prev_2_deploy/configs/mechanisms.csv"),
+            StandardCharsets.UTF_8),
+        "Config-only history: prev_2 deploy preserves V1");
+    assertEquals(
+        "JAR_V0",
+        readJarMarker(cfgSrv.rootDir().resolve("jars/prev_3.jar")),
+        "Config-only history: prev_3 preserves V0 JAR");
+
+    int restartsBefore = cfgSrv.restartCount();
+    Files.deleteIfExists(cfgSrv.rootDir().resolve("jars/prev_1_deploy/configs/parameters.csv"));
+    for (int mode = 0; mode < 2; mode++) {
+      if (mode == 1) {
+        PackageDeployer.deleteRecursively(cfgSrv.rootDir().resolve("jars/prev_1_deploy"));
+      }
+      boolean refused = false;
+      try {
+        cfgDeployer.rollbackToSlot(1, cfgOps);
+      } catch (IOException expected) {
+        refused = expected.getMessage() != null && expected.getMessage().contains("parameters.csv");
+      }
+      assertTrue(refused, "rollbackToSlot must refuse missing parameters.csv (mode " + mode + ")");
+      assertEquals(restartsBefore, cfgSrv.restartCount(), "No restart on refused rollback");
+      assertEquals(
+          "JAR_V2",
+          readJarMarker(cfgSrv.rootDir().resolve("Flux-RoboRIO-2027.jar")),
+          "Active JAR untouched on refused rollback");
+      assertTrue(
+          Files.isRegularFile(cfgSrv.rootDir().resolve("deploy/configs/parameters.csv")),
+          "Live parameters.csv untouched on refused rollback");
+      assertTrue(
+          !Files.exists(cfgSrv.rootDir().resolve("jars/rollback_stage.jar")),
+          "No rollback stage JAR left behind");
+    }
+
+    Path shDir = temp.resolve("sh-manifest/deploy");
+    Files.createDirectories(shDir.resolve("sub dir"));
+    Files.writeString(shDir.resolve("sub dir/a file.txt"), "hello", StandardCharsets.UTF_8);
+    Files.writeString(shDir.resolve("root.csv"), "k,v\n1,2\n", StandardCharsets.UTF_8);
+    Path emptyDir = Files.createDirectories(temp.resolve("sh-manifest/empty"));
+    if (Files.isExecutable(Path.of("/bin/sh"))) {
+      Process proc =
+          new ProcessBuilder(
+                  "/bin/sh", "-c", RobotFileOps.buildDirectoryManifestCommand(shDir.toString()))
+              .start();
+      String stdout = new String(proc.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+      assertEquals(0, proc.waitFor(), "Manifest shell command exits 0");
+      assertTrue(
+          stdout.contains("  ./root.csv") && stdout.contains("  ./sub dir/a file.txt"),
+          "Manifest lists nested files with spaces: " + stdout);
+      MockRobotServer paritySrv = new MockRobotServer(temp.resolve("parity"), "roborio-2026");
+      Files.createDirectories(paritySrv.rootDir().resolve("deploy/sub dir"));
+      Files.writeString(
+          paritySrv.rootDir().resolve("deploy/sub dir/a file.txt"),
+          "hello",
+          StandardCharsets.UTF_8);
+      Files.writeString(
+          paritySrv.rootDir().resolve("deploy/root.csv"), "k,v\n1,2\n", StandardCharsets.UTF_8);
+      RobotFileOps parityOps = paritySrv.fileOps(new RobotSafetyLockout(), CLOCK);
+      String mockHash = parityOps.remoteDirectorySha256("deploy");
+      RobotTransport shTransport =
+          new DelegatingRobotTransport(paritySrv) {
+            @Override
+            public ExecResult exec(String c, byte[] s, Duration t) {
+              return new ExecResult(0, stdout, "");
+            }
+          };
+      String shHash =
+          new RobotFileOps(shTransport, new RobotSafetyLockout(), CLOCK, false)
+              .remoteDirectorySha256("deploy");
+      assertEquals(shHash, mockHash, "MockRobotServer and real /bin/sh directory hashes match");
+
+      Process emptyProc =
+          new ProcessBuilder(
+                  "/bin/sh", "-c", RobotFileOps.buildDirectoryManifestCommand(emptyDir.toString()))
+              .start();
+      String emptyOut =
+          new String(emptyProc.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+      assertEquals(0, emptyProc.waitFor(), "Empty dir manifest exits 0");
+      assertEquals("", emptyOut, "Empty dir yields empty output");
+
+      Process missingProc =
+          new ProcessBuilder(
+                  "/bin/sh",
+                  "-c",
+                  RobotFileOps.buildDirectoryManifestCommand(
+                      temp.resolve("sh-manifest/does-not-exist").toString()))
+              .start();
+      assertEquals(0, missingProc.waitFor(), "Missing dir manifest exits 0");
+      assertEquals(
+          "",
+          new String(missingProc.getInputStream().readAllBytes(), StandardCharsets.UTF_8),
+          "Missing dir yields empty output");
+
+      RobotTransport badManifestTransport =
+          new DelegatingRobotTransport(paritySrv) {
+            @Override
+            public ExecResult exec(String c, byte[] s, Duration t) {
+              return new ExecResult(0, "not-a-valid-sha-line\n", "");
+            }
+          };
+      boolean badManifestThrew = false;
+      try {
+        new RobotFileOps(badManifestTransport, new RobotSafetyLockout(), CLOCK, false)
+            .remoteDirectorySha256("deploy");
+      } catch (IOException expected) {
+        badManifestThrew = true;
+      }
+      assertTrue(badManifestThrew, "Malformed sha256sum manifest line must throw IOException");
+    }
+
+    Path buildBat = Path.of("scripts/build.bat");
+    if (Files.isRegularFile(buildBat)) {
+      String batText = Files.readString(buildBat, StandardCharsets.UTF_8);
+      assertTrue(
+          !batText.contains("echo \"%%~fF\""),
+          "build.bat must not write quoted backslash paths into javac @argfiles");
+      assertTrue(
+          batText.contains("!SRC_PATH:\\=/!"),
+          "build.bat must convert backslashes to forward slashes for javac @argfiles");
+    }
+
+    MockRobotServer scSrv = new MockRobotServer(temp.resolve("sc-loop"), "systemcore-2027");
+    RobotFileOps scOps = scSrv.fileOps(new RobotSafetyLockout(), CLOCK);
+    RunMetaJson.TrayRunMetadata guessed =
+        RunMetaJson.buildTrayRunMetadata(
+            "run-1",
+            "COMP_2027",
+            "abc",
+            "def",
+            Map.of(),
+            Map.of(),
+            scOps,
+            false,
+            "COMPLETE",
+            0,
+            "PASS",
+            0L,
+            0L,
+            0L);
+    assertEquals(20, guessed.contract().loopPeriodMs(), "SC-12: SystemCore default loop is 20 ms");
+    assertEquals(
+        FluxContracts.SOURCE_GUESSED,
+        guessed.loopPeriodMsSource(),
+        "SC-12: omitted loopPeriodMs tagged GUESSED");
+    RunMetaJson.TrayRunMetadata explicit =
+        RunMetaJson.buildTrayRunMetadata(
+            "run-2",
+            "COMP_2027",
+            "abc",
+            "def",
+            Map.of("loopPeriodMs", "5"),
+            Map.of(),
+            scOps,
+            false,
+            "COMPLETE",
+            0,
+            "PASS",
+            0L,
+            0L,
+            0L);
+    assertEquals(5, explicit.contract().loopPeriodMs(), "Explicit robot loopPeriodMs preserved");
+    assertEquals(
+        FluxContracts.SOURCE_ROBOT,
+        explicit.loopPeriodMsSource(),
+        "Explicit robot loopPeriodMs tagged ROBOT");
   }
 
   private static void assertThrowsLockout(ThrowingRunnable action, String message)

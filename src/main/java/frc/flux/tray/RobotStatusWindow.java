@@ -14,22 +14,31 @@ import java.awt.GridLayout;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.function.Consumer;
 import javax.swing.BorderFactory;
+import javax.swing.DefaultListModel;
 import javax.swing.JButton;
 import javax.swing.JCheckBox;
 import javax.swing.JDialog;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
+import javax.swing.JList;
 import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
+import javax.swing.JSplitPane;
 import javax.swing.JTabbedPane;
 import javax.swing.JTextArea;
 import javax.swing.JTextField;
+import javax.swing.ListSelectionModel;
+import javax.swing.SwingUtilities;
 import javax.swing.WindowConstants;
+import javax.swing.event.DocumentEvent;
+import javax.swing.event.DocumentListener;
 
 /**
  * Single non-focus-stealing Swing <b>Robot</b> window and preview dialogs ({@code M6.4}, {@code
@@ -42,6 +51,7 @@ final class RobotStatusWindow {
 
   private final TrayController controller;
   private final Path logFile;
+  private final Runnable onResetSettings;
   private final Runnable onRestoreStable;
   private final Runnable onOpenProblemReport;
   private final JFrame frame;
@@ -50,28 +60,45 @@ final class RobotStatusWindow {
   private final JLabel robotLabel = new JLabel("Robot: unknown");
   private final JLabel contactLabel = new JLabel("Last contact: none");
   private final JLabel codeLabel = new JLabel("Running code: unknown");
-  private final JLabel presetLabel = new JLabel("Driving preset: unknown");
+  private final JLabel presetLabel = new JLabel("Driving settings: Unknown");
   private final JLabel micLabel = new JLabel("Microphone: unknown");
+  private final JButton checkMicBtn = new JButton("Check Mic Level");
   private final JLabel phaseLabel = new JLabel("Capture: IDLE");
   private final JLabel nextActionLabel = new JLabel("Next action: connect robot");
   private final JLabel journalWarnLabel = new JLabel("");
-  private final JTextArea receiptArea = new JTextArea(12, 68);
+  private final JTextField runFilterField = new JTextField(32);
+  private final DefaultListModel<String> runListModel = new DefaultListModel<>();
+  private final JList<String> runList = new JList<>(runListModel);
+  private final JTextArea receiptArea = new JTextArea(10, 68);
+  private final JTextArea settingsArea = new JTextArea(12, 68);
   private final JTextArea updatesArea = new JTextArea(12, 68);
   private final JTextArea attemptsArea = new JTextArea(12, 68);
   private final JButton applyStagedBtn = new JButton("Review & Apply Staged Update...");
   private final JButton dismissStagedBtn = new JButton("Dismiss Staged");
-  private final JButton retryReceiptBtn = new JButton("Retry Pull & Resolve");
+  private final JButton openArchiveBtn = new JButton("Open Archive");
+  private final JButton attachNoteBtn = new JButton("Attach Note...");
+  private final JButton linkVideoBtn = new JButton("Link Phone Video...");
+  private final JButton retryReceiptBtn = new JButton("Retry Missing Files");
   private final JButton dismissReceiptBtn = new JButton("Dismiss Alert");
+  private final JButton dismissAlertsBtn = new JButton("Dismiss Alerts");
   private volatile StagedChange currentStaged = null;
-  private volatile String currentAttentionReceiptId = null;
+  private List<RunReceipt> displayedRuns = List.of();
+  private String selectedReceiptId = null;
+  private boolean micCheckInFlight = false;
+  private boolean updatingRunList = false;
+  private Boolean lastSeenMicAvailable = null;
+  private MultiMicAudioRecorder.MicLevelResult lastRenderedMicCheck = null;
+  private boolean showLastMicCheck = false;
 
   RobotStatusWindow(
       TrayController controller,
       Path logFile,
+      Runnable onResetSettings,
       Runnable onRestoreStable,
       Runnable onOpenProblemReport) {
     this.controller = controller;
     this.logFile = logFile;
+    this.onResetSettings = onResetSettings;
     this.onRestoreStable = onRestoreStable;
     this.onOpenProblemReport = onOpenProblemReport;
 
@@ -90,38 +117,120 @@ final class RobotStatusWindow {
     header.add(contactLabel);
     header.add(codeLabel);
     header.add(presetLabel);
-    header.add(micLabel);
+    JPanel micRow = new JPanel(new BorderLayout(8, 0));
+    micRow.add(micLabel, BorderLayout.CENTER);
+    checkMicBtn.setFocusable(false);
+    checkMicBtn.addActionListener(e -> {
+      if (micCheckInFlight) {
+        return;
+      }
+      micCheckInFlight = true;
+      checkMicBtn.setEnabled(false);
+      micLabel.setText("Microphone: Checking level (speak)...");
+      controller.submitHeadsetLevelCheck(res ->
+          SwingUtilities.invokeLater(() -> {
+            micCheckInFlight = false;
+            checkMicBtn.setEnabled(!controller.isDriving());
+            micLabel.setText("Microphone: " + res.summary());
+          }));
+    });
+    micRow.add(checkMicBtn, BorderLayout.EAST);
+    header.add(micRow);
     header.add(phaseLabel);
     header.add(nextActionLabel);
     header.add(journalWarnLabel);
 
     configureReadOnly(receiptArea);
+    configureReadOnly(settingsArea);
     configureReadOnly(updatesArea);
     configureReadOnly(attemptsArea);
 
     JTabbedPane tabs = new JTabbedPane();
     JPanel receiptsPanel = new JPanel(new BorderLayout(6, 6));
-    receiptsPanel.add(new JScrollPane(receiptArea), BorderLayout.CENTER);
+    JPanel filterRow = new JPanel(new BorderLayout(6, 0));
+    filterRow.setBorder(BorderFactory.createEmptyBorder(4, 6, 0, 6));
+    filterRow.add(new JLabel("Find run (robot, preset, match, note):"), BorderLayout.WEST);
+    runFilterField
+        .getDocument()
+        .addDocumentListener(
+            new DocumentListener() {
+              @Override
+              public void insertUpdate(DocumentEvent e) {
+                refreshRunList();
+              }
+
+              @Override
+              public void removeUpdate(DocumentEvent e) {
+                refreshRunList();
+              }
+
+              @Override
+              public void changedUpdate(DocumentEvent e) {
+                refreshRunList();
+              }
+            });
+    filterRow.add(runFilterField, BorderLayout.CENTER);
+    receiptsPanel.add(filterRow, BorderLayout.NORTH);
+
+    runList.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+    runList.setVisibleRowCount(6);
+    runList.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
+    runList.addListSelectionListener(e -> {
+      if (!e.getValueIsAdjusting() && !updatingRunList) {
+        int idx = runList.getSelectedIndex();
+        selectedReceiptId =
+            (idx >= 0 && idx < displayedRuns.size()) ? displayedRuns.get(idx).receiptId() : null;
+        renderSelectedRun();
+      }
+    });
+    JSplitPane runSplit =
+        new JSplitPane(
+            JSplitPane.VERTICAL_SPLIT, new JScrollPane(runList), new JScrollPane(receiptArea));
+    runSplit.setResizeWeight(0.42);
+    receiptsPanel.add(runSplit, BorderLayout.CENTER);
+
     JPanel receiptBtns = new JPanel(new FlowLayout(FlowLayout.LEFT));
+    openArchiveBtn.setEnabled(false);
+    attachNoteBtn.setEnabled(false);
+    linkVideoBtn.setEnabled(false);
     retryReceiptBtn.setEnabled(false);
     dismissReceiptBtn.setEnabled(false);
+    openArchiveBtn.addActionListener(e -> openSelectedArchive());
+    attachNoteBtn.addActionListener(e -> promptAttachNote());
+    linkVideoBtn.addActionListener(e -> promptLinkVideo());
     retryReceiptBtn.addActionListener(e -> {
-      String id = currentAttentionReceiptId;
-      if (id != null) {
-        controller.submitManualPullAndResolve(id);
+      RunReceipt sel = selectedRun();
+      if (sel != null) {
+        controller.submitRetryMissingForReceipt(sel.receiptId());
       }
     });
     dismissReceiptBtn.addActionListener(e -> {
-      String id = currentAttentionReceiptId;
-      if (id != null) {
-        controller.receiptStore().acknowledge(id);
+      RunReceipt sel = selectedRun();
+      if (sel != null) {
+        controller.receiptStore().acknowledge(sel.receiptId());
         refreshNow(System.currentTimeMillis());
       }
     });
+    receiptBtns.add(openArchiveBtn);
+    receiptBtns.add(attachNoteBtn);
+    receiptBtns.add(linkVideoBtn);
     receiptBtns.add(retryReceiptBtn);
     receiptBtns.add(dismissReceiptBtn);
     receiptsPanel.add(receiptBtns, BorderLayout.SOUTH);
     tabs.addTab("Runs & Receipts", receiptsPanel);
+
+    JPanel settingsPanel = new JPanel(new BorderLayout(6, 6));
+    settingsPanel.add(new JScrollPane(settingsArea), BorderLayout.CENTER);
+    JPanel settingsBtns = new JPanel(new FlowLayout(FlowLayout.LEFT));
+    JButton resetSettingsBtn = new JButton("Reset Settings to STABLE (keeps code)...");
+    resetSettingsBtn.addActionListener(e -> {
+      if (this.onResetSettings != null) {
+        this.onResetSettings.run();
+      }
+    });
+    settingsBtns.add(resetSettingsBtn);
+    settingsPanel.add(settingsBtns, BorderLayout.SOUTH);
+    tabs.addTab("Driving Settings", settingsPanel);
 
     JPanel updatesPanel = new JPanel(new BorderLayout(6, 6));
     updatesPanel.add(new JScrollPane(updatesArea), BorderLayout.CENTER);
@@ -155,6 +264,12 @@ final class RobotStatusWindow {
     openAttemptsBtn.addActionListener(e -> openFolder(controller.attemptJournal().attemptsRoot()));
     JButton openLogBtn = new JButton("Open Log");
     openLogBtn.addActionListener(e -> TrayDialogs.openLogFile(this.logFile));
+    dismissAlertsBtn.setEnabled(false);
+    dismissAlertsBtn.addActionListener(e -> {
+      controller.dismissUnresolvedAlerts();
+      refreshNow(System.currentTimeMillis());
+    });
+    helpBtns.add(dismissAlertsBtn);
     helpBtns.add(openAttemptsBtn);
     helpBtns.add(openLogBtn);
     helpPanel.add(helpBtns, BorderLayout.SOUTH);
@@ -210,12 +325,28 @@ final class RobotStatusWindow {
             ? "Last contact: " + (snap.lastContactAgeMs() / 1_000L) + " s ago"
             : "Last contact: none");
     codeLabel.setText("Running code: " + snap.runningCode());
-    presetLabel.setText("Driving preset: " + snap.drivingPreset());
-    micLabel.setText(
-        "Microphone: "
-            + (snap.micRecording()
-                ? "Recording"
-                : (snap.micAvailable() ? "Attached (idle)" : "Not detected")));
+    presetLabel.setText("Driving settings: " + snap.drivingSettings().formatHeaderLine());
+    if (lastSeenMicAvailable != null && lastSeenMicAvailable != snap.micAvailable()) {
+      showLastMicCheck = false;
+    }
+    lastSeenMicAvailable = snap.micAvailable();
+    if (snap.lastMicCheck() != null && !snap.lastMicCheck().equals(lastRenderedMicCheck)) {
+      lastRenderedMicCheck = snap.lastMicCheck();
+      showLastMicCheck = true;
+    }
+    if (snap.micRecording()) {
+      micLabel.setText("Microphone: Recording");
+      checkMicBtn.setEnabled(false);
+    } else if (micCheckInFlight) {
+      micLabel.setText("Microphone: Checking level (speak)...");
+      checkMicBtn.setEnabled(false);
+    } else if (showLastMicCheck && snap.lastMicCheck() != null) {
+      micLabel.setText("Microphone: " + snap.lastMicCheck().summary());
+      checkMicBtn.setEnabled(!controller.isDriving());
+    } else {
+      micLabel.setText("Microphone: " + (snap.micAvailable() ? "Attached (idle)" : "Not detected"));
+      checkMicBtn.setEnabled(!controller.isDriving());
+    }
     String phaseText = "Capture: " + snap.capturePhase();
     if (snap.debriefRemainingMs() > 0L) {
       phaseText += " (" + ((snap.debriefRemainingMs() + 999L) / 1_000L) + " s debrief left)";
@@ -227,27 +358,8 @@ final class RobotStatusWindow {
     AttemptJournal.SaveStatus js = snap.lastJournalSaveStatus();
     journalWarnLabel.setText(js != null && !js.saved() ? js.warning() : "");
 
-    StringBuilder rb = new StringBuilder();
-    if (!snap.attentionReceipts().isEmpty()) {
-      rb.append("ATTENTION — Incomplete / Failed Captures (")
-          .append(snap.attentionReceipts().size())
-          .append(")\n========================================\n");
-      for (RunReceipt r : snap.attentionReceipts()) {
-        rb.append(r.formatPlainSummary()).append('\n');
-      }
-    }
-    if (snap.latestReceipt() != null) {
-      rb.append("Latest Receipt\n--------------\n")
-          .append(snap.latestReceipt().formatPlainSummary());
-    } else if (rb.length() == 0) {
-      rb.append("No run receipts recorded yet.\n");
-    }
-    receiptArea.setText(rb.toString());
-    receiptArea.setCaretPosition(0);
-    currentAttentionReceiptId =
-        snap.attentionReceipts().isEmpty() ? null : snap.attentionReceipts().get(0).receiptId();
-    retryReceiptBtn.setEnabled(currentAttentionReceiptId != null);
-    dismissReceiptBtn.setEnabled(currentAttentionReceiptId != null);
+    refreshRunList();
+    setTextIfChanged(settingsArea, snap.drivingSettings().formatPlainSummary());
 
     currentStaged = snap.stagedChange();
     applyStagedBtn.setEnabled(currentStaged != null);
@@ -273,6 +385,16 @@ final class RobotStatusWindow {
     updatesArea.setCaretPosition(0);
 
     StringBuilder ab = new StringBuilder();
+    ZoneId zone = ZoneId.systemDefault();
+    List<AlertGrouper.AlertGroup> alerts = snap.unresolvedAlerts();
+    dismissAlertsBtn.setEnabled(!alerts.isEmpty());
+    if (!alerts.isEmpty()) {
+      ab.append("Unresolved Alerts (").append(alerts.size()).append(")\n---------------------\n");
+      for (AlertGrouper.AlertGroup ag : alerts) {
+        ab.append(ag.formatLine(zone)).append('\n');
+      }
+      ab.append('\n');
+    }
     ab.append("Last verified change: ")
         .append(controller.attemptJournal().readLastVerifiedChange())
         .append("\n\nRecent Attempts\n---------------\n");
@@ -464,5 +586,149 @@ final class RobotStatusWindow {
     } catch (Exception ignored) {
     }
     TrayDialogs.showCopyableText("Attempts Folder", "Folder: " + dir);
+  }
+
+  private void refreshRunList() {
+    ZoneId zone = ZoneId.systemDefault();
+    displayedRuns = controller.receiptStore().searchReceipts(runFilterField.getText(), zone, 50);
+    List<String> rows = new ArrayList<>(displayedRuns.size());
+    int newSel = -1;
+    for (int i = 0; i < displayedRuns.size(); i++) {
+      RunReceipt r = displayedRuns.get(i);
+      rows.add(r.formatListRow(zone));
+      if (selectedReceiptId != null && selectedReceiptId.equals(r.receiptId())) {
+        newSel = i;
+      }
+    }
+    boolean modelChanged = rows.size() != runListModel.getSize();
+    if (!modelChanged) {
+      for (int i = 0; i < rows.size(); i++) {
+        if (!rows.get(i).equals(runListModel.getElementAt(i))) {
+          modelChanged = true;
+          break;
+        }
+      }
+    }
+    updatingRunList = true;
+    try {
+      if (modelChanged) {
+        runListModel.clear();
+        for (String row : rows) {
+          runListModel.addElement(row);
+        }
+      }
+      if (newSel < 0 && !displayedRuns.isEmpty()) {
+        newSel = 0;
+        selectedReceiptId = displayedRuns.get(0).receiptId();
+      } else if (displayedRuns.isEmpty()) {
+        selectedReceiptId = null;
+      }
+      if (newSel >= 0 && runList.getSelectedIndex() != newSel) {
+        runList.setSelectedIndex(newSel);
+      }
+    } finally {
+      updatingRunList = false;
+    }
+    renderSelectedRun();
+  }
+
+  private static void setTextIfChanged(JTextArea area, String text) {
+    if (!text.equals(area.getText())) {
+      area.setText(text);
+      area.setCaretPosition(0);
+    }
+  }
+
+  private RunReceipt selectedRun() {
+    if (selectedReceiptId == null) {
+      return null;
+    }
+    for (RunReceipt r : displayedRuns) {
+      if (selectedReceiptId.equals(r.receiptId())) {
+        return r;
+      }
+    }
+    return null;
+  }
+
+  private void renderSelectedRun() {
+    RunReceipt sel = selectedRun();
+    if (sel == null) {
+      setTextIfChanged(receiptArea, "No matching run receipts recorded yet.\n");
+      openArchiveBtn.setEnabled(false);
+      attachNoteBtn.setEnabled(false);
+      linkVideoBtn.setEnabled(false);
+      retryReceiptBtn.setEnabled(false);
+      dismissReceiptBtn.setEnabled(false);
+      return;
+    }
+    setTextIfChanged(receiptArea, sel.formatPlainSummary());
+    openArchiveBtn.setEnabled(controller.resolveRunArchivePath(sel).isPresent());
+    attachNoteBtn.setEnabled(true);
+    linkVideoBtn.setEnabled(true);
+    retryReceiptBtn.setEnabled(sel.hasRetryableMissing());
+    dismissReceiptBtn.setEnabled(sel.needsAttention() && !sel.dismissed());
+  }
+
+  private void openSelectedArchive() {
+    RunReceipt sel = selectedRun();
+    Optional<Path> zip = controller.resolveRunArchivePath(sel);
+    if (zip.isEmpty()) {
+      JOptionPane.showMessageDialog(
+          frame,
+          "Archive ZIP is not present on disk yet.",
+          "Open Archive",
+          JOptionPane.INFORMATION_MESSAGE);
+      return;
+    }
+    try {
+      if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.OPEN)) {
+        Desktop.getDesktop().open(zip.get().toFile());
+        return;
+      }
+    } catch (Exception ignored) {
+    }
+    TrayDialogs.showCopyableText("Run Archive", zip.get().toAbsolutePath().toString());
+  }
+
+  private void promptAttachNote() {
+    RunReceipt sel = selectedRun();
+    if (sel == null) {
+      return;
+    }
+    Object res =
+        JOptionPane.showInputDialog(
+            frame,
+            "Short note for " + sel.runId() + " (private paths and secrets are redacted):",
+            "Attach Run Note",
+            JOptionPane.PLAIN_MESSAGE,
+            null,
+            null,
+            sel.note());
+    if (res instanceof String text) {
+      controller.receiptStore().attachNote(sel.receiptId(), text);
+      refreshRunList();
+    }
+  }
+
+  private void promptLinkVideo() {
+    RunReceipt sel = selectedRun();
+    if (sel == null) {
+      return;
+    }
+    Path startDir = controller.logsDir().resolve("video");
+    if (!Files.isDirectory(startDir)) {
+      startDir = controller.logsDir();
+    }
+    TrayDialogs.chooseVideoFile("Link Phone Video to " + sel.runId(), startDir)
+        .ifPresent(file -> {
+          try {
+            controller.receiptStore().linkPhoneVideo(sel.receiptId(), file);
+            refreshRunList();
+          } catch (IOException ex) {
+            JOptionPane.showMessageDialog(
+                frame, ex.getMessage(), "Link Phone Video Failed", JOptionPane.ERROR_MESSAGE);
+          }
+        });
   }
 }

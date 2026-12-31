@@ -14,6 +14,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 /**
@@ -32,8 +33,168 @@ public final class ConfigSwitcher {
 
   private static final String PREV_STABLE_CONFIGS_DIR = "jars/prev_stable_deploy/configs";
 
+  public static final double MIN_LINEAR_SPEED_MPS = 0.25;
+  public static final double MAX_LINEAR_SPEED_MPS = 6.0;
+  public static final double MIN_ANGULAR_SPEED_RAD_PER_SEC = 0.5;
+  public static final double MAX_ANGULAR_SPEED_RAD_PER_SEC = 12.0;
+
+  private static final Pattern LEADING_ORDER_PREFIX = Pattern.compile("^\\d+[_-]+");
+  private static final Pattern TRAILING_SPEED_TOKEN =
+      Pattern.compile("(?i)[_-]+\\d+(?:[p.]\\d+)?(?:mps|radps)$");
+  private static final Pattern WORD_SPLIT = Pattern.compile("[_-]+");
+
+  /** Validated driving speed limits shown in plain language ({@code TRAY-UX-09}). */
+  public record SpeedCaps(
+      Double maxLinearSpeedMps, Double maxAngularSpeedRadPerSec, Double joystickSensitivity) {
+
+    public boolean isEmpty() {
+      return maxLinearSpeedMps == null
+          && maxAngularSpeedRadPerSec == null
+          && joystickSensitivity == null;
+    }
+
+    public Double effectiveFullStickMps() {
+      if (maxLinearSpeedMps == null) {
+        return null;
+      }
+      double scale = joystickSensitivity != null ? joystickSensitivity : 1.0;
+      return maxLinearSpeedMps * scale;
+    }
+
+    public String formatPlain() {
+      if (isEmpty()) {
+        return "base speed cap";
+      }
+      List<String> parts = new ArrayList<>();
+      if (maxLinearSpeedMps != null) {
+        parts.add(String.format(Locale.ROOT, "max %.1f m/s", maxLinearSpeedMps));
+      }
+      if (maxAngularSpeedRadPerSec != null) {
+        parts.add(String.format(Locale.ROOT, "%.1f rad/s turn", maxAngularSpeedRadPerSec));
+      }
+      String base = String.join(", ", parts);
+      if (maxLinearSpeedMps != null
+          && joystickSensitivity != null
+          && Math.abs(joystickSensitivity - 1.0) > 1e-6) {
+        base += String.format(Locale.ROOT, " (~%.1f m/s full stick)", effectiveFullStickMps());
+      } else if (base.isEmpty() && joystickSensitivity != null) {
+        base = String.format(Locale.ROOT, "stick scale %.2f", joystickSensitivity);
+      }
+      return base;
+    }
+  }
+
+  /** Whether the displayed active driving settings were confirmed from the robot. */
+  public enum ValueVerification {
+    VERIFIED("Verified on robot"),
+    UNVERIFIED("Unverified — not confirmed after restart"),
+    UNKNOWN("Unknown — connect robot to read");
+
+    private final String label;
+
+    ValueVerification(String label) {
+      this.label = label;
+    }
+
+    public String label() {
+      return label;
+    }
+  }
+
+  /** Active vs proposed driving settings snapshot rendered without raw CSV filenames. */
+  public record DrivingSettingsSnapshot(
+      String activePresetRaw,
+      String activePresetPlain,
+      String activeChannel,
+      ValueVerification activeVerification,
+      SpeedCaps activeCaps,
+      String activeSourceDetail,
+      String proposedPresetPlain,
+      SpeedCaps proposedCaps,
+      String proposedSourceDetail,
+      String restartImpactNote) {
+
+    public boolean hasProposed() {
+      return proposedPresetPlain != null && !proposedPresetPlain.isBlank();
+    }
+
+    public String formatHeaderLine() {
+      StringBuilder sb = new StringBuilder();
+      if (activeVerification == ValueVerification.UNKNOWN) {
+        sb.append("Unknown (connect robot to read current cap)");
+      } else {
+        sb.append(activePresetPlain);
+        if (activeCaps != null && !activeCaps.isEmpty()) {
+          sb.append(" — ").append(activeCaps.formatPlain());
+        } else {
+          sb.append(" — cap not read");
+        }
+        sb.append(
+            activeVerification == ValueVerification.VERIFIED ? " [Verified]" : " [Unverified]");
+      }
+      if (hasProposed()) {
+        sb.append(" | Proposed: ").append(proposedPresetPlain);
+        if (proposedCaps != null && !proposedCaps.isEmpty()) {
+          sb.append(" (").append(proposedCaps.formatPlain()).append(')');
+        }
+      }
+      return sb.toString();
+    }
+
+    public String formatPlainSummary() {
+      StringBuilder sb = new StringBuilder(320);
+      sb.append("Active (on robot): ").append(activePresetPlain).append('\n');
+      sb.append("  Status         : ").append(activeVerification.label()).append('\n');
+      if (activeChannel != null && !activeChannel.isBlank()) {
+        sb.append("  Channel        : ").append(activeChannel).append('\n');
+      }
+      sb.append("  Speed cap      : ")
+          .append(
+              activeCaps != null && !activeCaps.isEmpty()
+                  ? activeCaps.formatPlain()
+                  : "Not read yet")
+          .append('\n');
+      if (activeSourceDetail != null && !activeSourceDetail.isBlank()) {
+        sb.append("  Detail         : ").append(activeSourceDetail).append('\n');
+      }
+      if (hasProposed()) {
+        sb.append("\nProposed (not active yet): ").append(proposedPresetPlain).append('\n');
+        if (proposedCaps != null && !proposedCaps.isEmpty()) {
+          sb.append("  Proposed cap   : ").append(proposedCaps.formatPlain()).append('\n');
+        }
+        if (proposedSourceDetail != null && !proposedSourceDetail.isBlank()) {
+          sb.append("  Detail         : ").append(proposedSourceDetail).append('\n');
+        }
+      }
+      sb.append("\nRestart & reset guide:\n");
+      sb.append("  - Changing a preset restarts robot code (~5 s); keeps the robot program.\n");
+      sb.append(
+          "  - Settings reset (Reset Settings to STABLE): resets driving settings only, keeps"
+              + " current robot code (~5 s restart).\n");
+      sb.append(
+          "  - Full restore (Restore Stable Code and Settings): replaces BOTH robot code and"
+              + " settings from prev_stable (~5 s restart).\n");
+      if (restartImpactNote != null && !restartImpactNote.isBlank()) {
+        sb.append("  - Note: ").append(restartImpactNote).append('\n');
+      }
+      return sb.toString();
+    }
+  }
+
   /** Behavioral delta preset CSV discovered under {@code code/configs/presets/*.csv}. */
-  public record ConfigPresetInfo(String name, String displayName, Path filePath) {}
+  public record ConfigPresetInfo(
+      String name,
+      String plainName,
+      String displayName,
+      Path filePath,
+      SpeedCaps speedCaps,
+      boolean valid,
+      String validationError) {
+
+    public ConfigPresetInfo(String name, String displayName, Path filePath) {
+      this(name, formatPlainPresetName(name), displayName, filePath, null, true, "");
+    }
+  }
 
   /** Outcome of switching the connected robot's active config channel or behavioral preset. */
   public record ConfigSwitchResult(
@@ -69,11 +230,297 @@ public final class ConfigSwitcher {
           continue;
         }
         String stem = fileName.substring(0, fileName.length() - 4);
-        presets.add(new ConfigPresetInfo(stem, stem + " (EXPERIMENTAL)", p));
+        presets.add(inspectPresetFile(stem, p));
       }
     } catch (IOException ignored) {
     }
     return presets;
+  }
+
+  /** Converts a preset CSV filename stem or directive name into a plain-English label. */
+  public static String formatPlainPresetName(String rawName) {
+    if (rawName == null || rawName.isBlank() || "unknown".equalsIgnoreCase(rawName.trim())) {
+      return "Unknown";
+    }
+    String trimmed = rawName.trim();
+    if ("STABLE".equalsIgnoreCase(trimmed)) {
+      return "Stable (Locked Base)";
+    }
+    if ("live-tuning".equalsIgnoreCase(trimmed)) {
+      return "Live Tuning";
+    }
+    String stripped = LEADING_ORDER_PREFIX.matcher(trimmed).replaceFirst("");
+    stripped = TRAILING_SPEED_TOKEN.matcher(stripped).replaceFirst("").trim();
+    if (stripped.isEmpty()) {
+      return trimmed;
+    }
+    StringBuilder out = new StringBuilder();
+    for (String token : WORD_SPLIT.split(stripped)) {
+      if (token.isEmpty()) {
+        continue;
+      }
+      if (out.length() > 0) {
+        out.append(' ');
+      }
+      out.append(Character.toUpperCase(token.charAt(0)));
+      if (token.length() > 1) {
+        out.append(token.substring(1).toLowerCase(Locale.ROOT));
+      }
+    }
+    return out.length() > 0 ? out.toString() : trimmed;
+  }
+
+  /** Inspects a preset CSV offline, validating behavioral keys and FluxFig speed bounds. */
+  public static ConfigPresetInfo inspectPresetFile(String stem, Path filePath) {
+    String plain = formatPlainPresetName(stem);
+    try {
+      String text = Files.readString(filePath, StandardCharsets.UTF_8);
+      Map<String, String> deltas = parseSimpleKeyValueCsv(text);
+      if (deltas.isEmpty()) {
+        return invalidPreset(stem, plain, filePath, "preset has no parameter rows");
+      }
+      Double maxLin = null;
+      Double maxAng = null;
+      Double joySens = null;
+      for (Map.Entry<String, String> e : deltas.entrySet()) {
+        String key = e.getKey();
+        String val = e.getValue();
+        if (FluxFig.isStructuralParameterKey(key)) {
+          return invalidPreset(stem, plain, filePath, "cannot modify hardware parameter " + key);
+        }
+        String norm = normalizeKey(key);
+        if ("maxlinearspeedmps".equals(norm)) {
+          maxLin = parseBounded(key, val, MIN_LINEAR_SPEED_MPS, MAX_LINEAR_SPEED_MPS, "m/s");
+        } else if ("maxangularspeedradpersec".equals(norm)) {
+          maxAng =
+              parseBounded(
+                  key, val, MIN_ANGULAR_SPEED_RAD_PER_SEC, MAX_ANGULAR_SPEED_RAD_PER_SEC, "rad/s");
+        } else if ("joysticksensitivity".equals(norm)) {
+          joySens = parsePositive(key, val);
+        }
+      }
+      SpeedCaps caps = new SpeedCaps(maxLin, maxAng, joySens);
+      String display = plain + " — " + caps.formatPlain() + " [Practice]";
+      return new ConfigPresetInfo(stem, plain, display, filePath, caps, true, "");
+    } catch (IOException | IllegalArgumentException ex) {
+      String err = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
+      return invalidPreset(stem, plain, filePath, err);
+    }
+  }
+
+  /** Parses effective validated speed caps from a robot's {@code parameters.csv}. */
+  public static SpeedCaps parseEffectiveSpeedCaps(String parametersCsvText, String profile) {
+    if (parametersCsvText == null || parametersCsvText.isBlank()) {
+      return null;
+    }
+    List<String> lines = new ArrayList<>();
+    for (String raw : parametersCsvText.split("\\R")) {
+      String t = raw.replace("\uFEFF", "").trim();
+      if (!t.isEmpty() && !t.startsWith("#")) {
+        lines.add(t);
+      }
+    }
+    if (lines.size() < 2) {
+      return null;
+    }
+    String[] headers = splitCsvRow(lines.get(0));
+    int defaultIdx = -1;
+    int baseIdx = -1;
+    int overlayIdx = -1;
+    String normProf = profile == null ? "" : profile.trim();
+    String baseProf =
+        normProf.contains(":") ? normProf.substring(0, normProf.indexOf(':')) : normProf;
+    for (int i = 1; i < headers.length; i++) {
+      String h = headers[i].trim();
+      if ("DEFAULT".equalsIgnoreCase(h)) {
+        defaultIdx = i;
+      } else if (!normProf.isEmpty() && h.equalsIgnoreCase(normProf)) {
+        overlayIdx = i;
+      } else if (!baseProf.isEmpty() && h.equalsIgnoreCase(baseProf)) {
+        baseIdx = i;
+      }
+    }
+    if (defaultIdx < 0 && baseIdx < 0 && overlayIdx < 0) {
+      return null;
+    }
+    Map<String, String> resolved = new LinkedHashMap<>();
+    for (int r = 1; r < lines.size(); r++) {
+      String[] cols = splitCsvRow(lines.get(r));
+      if (cols.length < 2) {
+        continue;
+      }
+      String key = cols[0].trim();
+      if (key.isEmpty()) {
+        continue;
+      }
+      String val = "";
+      if (defaultIdx >= 0 && defaultIdx < cols.length && !cols[defaultIdx].trim().isEmpty()) {
+        val = cols[defaultIdx].trim();
+      }
+      if (baseIdx >= 0 && baseIdx < cols.length && !cols[baseIdx].trim().isEmpty()) {
+        val = cols[baseIdx].trim();
+      }
+      if (overlayIdx >= 0 && overlayIdx < cols.length && !cols[overlayIdx].trim().isEmpty()) {
+        val = cols[overlayIdx].trim();
+      }
+      if (!val.isEmpty()) {
+        resolved.put(normalizeKey(key), val);
+      }
+    }
+    try {
+      Double lin =
+          resolved.containsKey("maxlinearspeedmps")
+              ? parseBounded(
+                  "maxLinearSpeedMps",
+                  resolved.get("maxlinearspeedmps"),
+                  MIN_LINEAR_SPEED_MPS,
+                  MAX_LINEAR_SPEED_MPS,
+                  "m/s")
+              : null;
+      Double ang =
+          resolved.containsKey("maxangularspeedradpersec")
+              ? parseBounded(
+                  "maxAngularSpeedRadPerSec",
+                  resolved.get("maxangularspeedradpersec"),
+                  MIN_ANGULAR_SPEED_RAD_PER_SEC,
+                  MAX_ANGULAR_SPEED_RAD_PER_SEC,
+                  "rad/s")
+              : null;
+      Double joy =
+          resolved.containsKey("joysticksensitivity")
+              ? parsePositive("joystickSensitivity", resolved.get("joysticksensitivity"))
+              : null;
+      SpeedCaps caps = new SpeedCaps(lin, ang, joy);
+      return caps.isEmpty() ? null : caps;
+    } catch (IllegalArgumentException invalid) {
+      return null;
+    }
+  }
+
+  public static String previewPresetSwitch(
+      ConfigPresetInfo preset, DrivingSettingsSnapshot current) {
+    String activeDesc =
+        current != null ? current.formatHeaderLine() : "Unknown (connect robot first)";
+    String capDesc =
+        preset.speedCaps() != null ? preset.speedCaps().formatPlain() : "base speed cap";
+    return "Switch driving settings to: "
+        + preset.plainName()
+        + "?\n\n"
+        + "Current (active): "
+        + activeDesc
+        + "\nProposed        : "
+        + preset.plainName()
+        + " — "
+        + capDesc
+        + " [Practice / EXPERIMENTAL]\n"
+        + "What changes    : Settings only (keeps the currently installed robot code).\n"
+        + "Restart impact  : Restarts robot code (~5 s). Robot must be Disabled and off FMS.\n\n"
+        + "Pending logs are backed up first. Use 'Reset Settings to STABLE' to undo settings, or"
+        + " 'Restore Stable Code and Settings' for a full code + settings restore.";
+  }
+
+  public static String previewSettingsReset(DrivingSettingsSnapshot current) {
+    String activeDesc =
+        current != null ? current.formatHeaderLine() : "Unknown (connect robot first)";
+    return "Reset driving settings to Stable (Locked Base)?\n\n"
+        + "Current (active): "
+        + activeDesc
+        + "\nWhat changes    : Settings reset ONLY — keeps the currently installed robot code JAR."
+        + " Clears any practice preset and locks dashboard tuning off.\n"
+        + "Full restore    : To replace BOTH robot code and settings, cancel and choose 'Restore"
+        + " Stable Code and Settings'.\n"
+        + "Restart impact  : Restarts robot code (~5 s). Robot must be Disabled and off FMS.";
+  }
+
+  private static ConfigPresetInfo invalidPreset(
+      String stem, String plain, Path filePath, String error) {
+    return new ConfigPresetInfo(
+        stem, plain, plain + " — INVALID: " + error, filePath, null, false, error);
+  }
+
+  private static Map<String, String> parseSimpleKeyValueCsv(String text) {
+    Map<String, String> out = new LinkedHashMap<>();
+    boolean sawHeader = false;
+    for (String raw : text.split("\\R")) {
+      String line = raw.replace("\uFEFF", "").trim();
+      if (line.isEmpty() || line.startsWith("#")) {
+        continue;
+      }
+      String[] cols = splitCsvRow(line);
+      if (cols.length < 2) {
+        throw new IllegalArgumentException("expected 'key,DEFAULT' or 'key,value' CSV");
+      }
+      String key = cols[0].trim();
+      String val = cols[1].trim();
+      if (!sawHeader) {
+        if (!"key".equalsIgnoreCase(key) && !"parameter".equalsIgnoreCase(key)) {
+          throw new IllegalArgumentException("missing 'key,DEFAULT' or 'key,value' header");
+        }
+        sawHeader = true;
+        continue;
+      }
+      if (!key.isEmpty() && !val.isEmpty()) {
+        out.put(key, val);
+      }
+    }
+    return out;
+  }
+
+  private static String[] splitCsvRow(String line) {
+    List<String> cells = new ArrayList<>();
+    StringBuilder cur = new StringBuilder();
+    boolean inQuotes = false;
+    for (int i = 0; i < line.length(); i++) {
+      char c = line.charAt(i);
+      if (c == '"') {
+        if (inQuotes && i + 1 < line.length() && line.charAt(i + 1) == '"') {
+          cur.append('"');
+          i++;
+        } else {
+          inQuotes = !inQuotes;
+        }
+      } else if (c == ',' && !inQuotes) {
+        cells.add(cur.toString());
+        cur.setLength(0);
+      } else {
+        cur.append(c);
+      }
+    }
+    cells.add(cur.toString());
+    return cells.toArray(new String[0]);
+  }
+
+  private static String normalizeKey(String key) {
+    return key.replace("_", "").replace(" ", "").toLowerCase(Locale.ROOT);
+  }
+
+  private static double parseBounded(String key, String raw, double min, double max, String unit) {
+    double v = parseFinite(key, raw);
+    if (v < min || v > max) {
+      throw new IllegalArgumentException(
+          key + "=" + raw + " outside " + min + "–" + max + " " + unit);
+    }
+    return v;
+  }
+
+  private static double parsePositive(String key, String raw) {
+    double v = parseFinite(key, raw);
+    if (v <= 0.0) {
+      throw new IllegalArgumentException(key + "=" + raw + " must be > 0");
+    }
+    return v;
+  }
+
+  private static double parseFinite(String key, String raw) {
+    try {
+      double v = Double.parseDouble(raw.trim());
+      if (!Double.isFinite(v)) {
+        throw new IllegalArgumentException(key + " must be finite");
+      }
+      return v;
+    } catch (NumberFormatException ex) {
+      throw new IllegalArgumentException(key + "=" + raw + " is not a number");
+    }
   }
 
   /** Parses sorted {@code <ROBOT_ID>:<overlay>} header columns matching {@code robotId}. */

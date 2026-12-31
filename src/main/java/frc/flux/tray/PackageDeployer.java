@@ -375,12 +375,27 @@ public final class PackageDeployer {
 
       if (!progress.ringRotated) {
         String prev1JarSha = robot.remoteFileSha256("jars/prev_1.jar");
-        boolean alreadyBackedUpInPrev1 =
+        boolean jarBackedUpInPrev1 =
             remoteActiveJarSha != null && remoteActiveJarSha.equalsIgnoreCase(prev1JarSha);
         boolean activeAlreadyMatchesIncoming =
             remoteActiveJarSha != null && remoteActiveJarSha.equalsIgnoreCase(incomingJarSha);
-        if (!alreadyBackedUpInPrev1 && !activeAlreadyMatchesIncoming) {
-          rotateRollbackRing(robot, activeJarTarget);
+        if (!activeAlreadyMatchesIncoming) {
+          if (jarBackedUpInPrev1) {
+            String liveDeploySha = robot.remoteDirectorySha256("deploy");
+            String prev1DeploySha = robot.remoteDirectorySha256("jars/prev_1_deploy");
+            if (!Objects.equals(liveDeploySha, prev1DeploySha)) {
+              // Complete an interrupted cut between prev_1.jar and prev_1_deploy without shifting
+              // slots 2..5 twice; rotate normally when prev_1 holds distinct uncopied config state.
+              String prev2DeploySha = robot.remoteDirectorySha256("jars/prev_2_deploy");
+              if (prev1DeploySha == null || prev1DeploySha.equals(prev2DeploySha)) {
+                copyLiveDeployToPrev1(robot);
+              } else {
+                rotateRollbackRing(robot, activeJarTarget);
+              }
+            }
+          } else {
+            rotateRollbackRing(robot, activeJarTarget);
+          }
         }
         progress.ringRotated = true;
       }
@@ -543,6 +558,12 @@ public final class PackageDeployer {
         throw new IOException("Rollback slot " + slotPath + " does not exist on robot.");
       }
       String deploySlot = "jars/prev_" + slot + "_deploy";
+      if (!robot.remoteFileExists(deploySlot + "/configs/parameters.csv")) {
+        throw new IOException(
+            "Rollback slot "
+                + deploySlot
+                + "/configs/parameters.csv is missing; refusing incomplete rollback.");
+      }
       try {
         if (!robot.copyRemoteFile(slotPath, ROLLBACK_STAGE_JAR)) {
           throw new IOException("Failed to stage " + slotPath + " for rollback.");
@@ -591,27 +612,48 @@ public final class PackageDeployer {
   private static void rotateRollbackRing(RobotFileOps robot, String activeJarTarget)
       throws IOException {
     try {
-      for (int i = ROLLBACK_RING_SLOTS - 1; i >= 1; i--) {
-        String srcJar = "jars/prev_" + i + ".jar";
-        String dstJar = "jars/prev_" + (i + 1) + ".jar";
-        if (robot.remoteFileExists(srcJar) && !robot.copyRemoteFile(srcJar, dstJar)) {
-          throw new BackupFailedException(
-              "Backup failed rotating " + srcJar + " to " + dstJar + "; no live files changed.");
+      String[] jarShas = new String[ROLLBACK_RING_SLOTS + 1];
+      for (int i = 1; i <= ROLLBACK_RING_SLOTS; i++) {
+        jarShas[i] = robot.remoteFileSha256("jars/prev_" + i + ".jar");
+      }
+      int resumeSlot = ROLLBACK_RING_SLOTS - 1;
+      boolean resumeDeployOnly = false;
+      boolean skipSlotLoop = false;
+      for (int k = 1; k < ROLLBACK_RING_SLOTS; k++) {
+        if (jarShas[k] == null || !jarShas[k].equalsIgnoreCase(jarShas[k + 1])) {
+          continue;
         }
-        String srcDeploy = "jars/prev_" + i + "_deploy";
-        String dstDeploy = "jars/prev_" + (i + 1) + "_deploy";
-        if (robot.remoteFileExists(srcDeploy + "/configs/parameters.csv")
-            || robot.remoteFileExists(srcDeploy + "/" + FluxContracts.DEPLOY_STAMP_FILENAME)) {
-          if (!robot.copyRemoteDirectory(srcDeploy, dstDeploy)) {
-            throw new BackupFailedException(
-                "Backup failed rotating "
-                    + srcDeploy
-                    + " to "
-                    + dstDeploy
-                    + "; no live files changed.");
+        String srcDeploySha = robot.remoteDirectorySha256("jars/prev_" + k + "_deploy");
+        String dstDeploySha = robot.remoteDirectorySha256("jars/prev_" + (k + 1) + "_deploy");
+        if (Objects.equals(srcDeploySha, dstDeploySha)) {
+          if (k == 1) {
+            skipSlotLoop = true;
+          } else {
+            resumeSlot = k - 1;
           }
-        } else {
-          robot.copyRemoteDirectory(srcDeploy, dstDeploy);
+          break;
+        }
+        String nextDeploySha =
+            (k + 2 <= ROLLBACK_RING_SLOTS)
+                ? robot.remoteDirectorySha256("jars/prev_" + (k + 2) + "_deploy")
+                : null;
+        if (dstDeploySha == null || dstDeploySha.equals(nextDeploySha)) {
+          resumeSlot = k;
+          resumeDeployOnly = true;
+          break;
+        }
+      }
+      if (!skipSlotLoop) {
+        for (int i = resumeSlot; i >= 1; i--) {
+          String srcJar = "jars/prev_" + i + ".jar";
+          String dstJar = "jars/prev_" + (i + 1) + ".jar";
+          if (!(i == resumeSlot && resumeDeployOnly)
+              && jarShas[i] != null
+              && !robot.copyRemoteFile(srcJar, dstJar)) {
+            throw new BackupFailedException(
+                "Backup failed rotating " + srcJar + " to " + dstJar + "; no live files changed.");
+          }
+          copySlotDeploy(robot, "jars/prev_" + i + "_deploy", "jars/prev_" + (i + 1) + "_deploy");
         }
       }
       if (robot.remoteFileExists(activeJarTarget)
@@ -621,6 +663,34 @@ public final class PackageDeployer {
                 + activeJarTarget
                 + " to jars/prev_1.jar; no live files changed.");
       }
+      copyLiveDeployToPrev1(robot);
+    } catch (BackupFailedException bfe) {
+      throw bfe;
+    } catch (IOException ioEx) {
+      throw new BackupFailedException(
+          "Backup before write failed (" + ioEx.getMessage() + "); no live files changed.", ioEx);
+    }
+  }
+
+  private static void copySlotDeploy(RobotFileOps robot, String srcDeploy, String dstDeploy)
+      throws IOException {
+    if (robot.remoteFileExists(srcDeploy + "/configs/parameters.csv")
+        || robot.remoteFileExists(srcDeploy + "/" + FluxContracts.DEPLOY_STAMP_FILENAME)) {
+      if (!robot.copyRemoteDirectory(srcDeploy, dstDeploy)) {
+        throw new BackupFailedException(
+            "Backup failed rotating "
+                + srcDeploy
+                + " to "
+                + dstDeploy
+                + "; no live files changed.");
+      }
+    } else {
+      robot.copyRemoteDirectory(srcDeploy, dstDeploy);
+    }
+  }
+
+  private static void copyLiveDeployToPrev1(RobotFileOps robot) throws IOException {
+    try {
       boolean hasLiveDeploy =
           robot.remoteFileExists("deploy/configs/parameters.csv")
               || robot.remoteFileExists(REMOTE_DEPLOY_STAMP_PATH);

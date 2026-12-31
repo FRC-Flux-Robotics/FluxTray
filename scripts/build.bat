@@ -38,13 +38,22 @@ if not exist "dist" mkdir "dist"
 if exist "..\FluxFig\dist\fluxfig.jar" copy /y "..\FluxFig\dist\fluxfig.jar" "libs\fluxfig-1.0.0.jar" >nul
 
 echo [1/3] Compiling FluxTray (Java 17+ compatible bytecode)...
+rem Forward slashes avoid backslash escape sequences inside quoted javac @argfile entries.
 if exist "build\sources.txt" del /f /q "build\sources.txt"
-for /r "src\main\java" %%F in (*.java) do echo "%%~fF">> "build\sources.txt"
+for /r "src\main\java" %%F in (*.java) do (
+    set "SRC_PATH=%%~fF"
+    set "SRC_PATH=!SRC_PATH:\=/!"
+    >> "build\sources.txt" echo "!SRC_PATH!"
+)
 "%JAVAC_CMD%" --release 17 -encoding UTF-8 -Xlint:all,-serial -Werror -cp "libs\fluxfig-1.0.0.jar" -d "build\classes\main" @"build\sources.txt"
 if errorlevel 1 exit /b 1
 
 if exist "build\test-sources.txt" del /f /q "build\test-sources.txt"
-for /r "src\test\java" %%F in (*.java) do echo "%%~fF">> "build\test-sources.txt"
+for /r "src\test\java" %%F in (*.java) do (
+    set "SRC_PATH=%%~fF"
+    set "SRC_PATH=!SRC_PATH:\=/!"
+    >> "build\test-sources.txt" echo "!SRC_PATH!"
+)
 "%JAVAC_CMD%" --release 17 -encoding UTF-8 -Xlint:all,-serial -Werror -cp "build\classes\main;libs\fluxfig-1.0.0.jar" -d "build\classes\test" @"build\test-sources.txt"
 if errorlevel 1 exit /b 1
 

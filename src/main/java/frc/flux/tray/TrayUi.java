@@ -248,8 +248,6 @@ public final class TrayUi {
           runOnEdt(() -> icon.displayMessage(title, message, type));
         };
 
-    audio.setErrorListener(msg -> notify.notify("WARN", "FluxTray Audio Warning", msg));
-
     RunPullPipeline pullPipeline =
         new RunPullPipeline(
             hubDir, stateDir, lockout, audio, clockMs, ZoneId.systemDefault(), notify);
@@ -360,7 +358,7 @@ public final class TrayUi {
             deployer,
             pullPipeline,
             lockout,
-            notify,
+            controller::recordBackgroundAlert,
             stateDir,
             DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
             controller::setBusySyncing);
@@ -408,9 +406,11 @@ public final class TrayUi {
         () ->
             runOnEdt(() -> {
               if (TrayDialogs.confirmAction(
-                  "Restore Stable Code and Settings?",
-                  "Restore prev_stable.jar and locked deploy/configs and restart robot code (~5"
-                      + " s)?\n\n"
+                  "Full Restore — Code and Settings?",
+                  "FULL RESTORE: Replace BOTH robot code (prev_stable.jar) AND driving settings"
+                      + " (deploy/configs), then restart robot code (~5 s)?\n\n"
+                      + "To reset driving settings only while keeping current robot code, cancel"
+                      + " and choose 'Reset Settings to STABLE'.\n\n"
                       + "Pending logs are backed up first. If backup fails during crash recovery,"
                       + " restore continues with an evidence warning. Enabled/FMS lockouts stay"
                       + " active.",
@@ -418,11 +418,24 @@ public final class TrayUi {
                 controller.submitManualRestoreStable();
               }
             });
+    Runnable confirmResetSettings =
+        () ->
+            runOnEdt(() -> {
+              ConfigSwitcher.DrivingSettingsSnapshot cur =
+                  controller.liveStatusSnapshot(clockMs.getAsLong()).drivingSettings();
+              if (TrayDialogs.confirmAction(
+                  "Reset Driving Settings Only?",
+                  ConfigSwitcher.previewSettingsReset(cur),
+                  false)) {
+                controller.submitSwitchToStableConfig();
+              }
+            });
     Runnable openProblemReport =
         () -> runOnEdt(() -> RobotStatusWindow.showProblemReportDialog(controller, hubDir));
     runOnEdt(() ->
         windowRef.set(
-            new RobotStatusWindow(controller, logFile, confirmRestore, openProblemReport)));
+            new RobotStatusWindow(
+                controller, logFile, confirmResetSettings, confirmRestore, openProblemReport)));
 
     scheduler.scheduleWithFixedDelay(
         () -> {
@@ -483,7 +496,14 @@ public final class TrayUi {
     Menu configMenu = new Menu("Config");
     AtomicReference<List<String>> cachedOverlays = new AtomicReference<>(List.of());
     AtomicReference<String> cachedOverlaysEmpty = new AtomicReference<>("(Click Refresh Overlays)");
-    populateSwitchConfigMenu(configMenu, cachedOverlays, cachedOverlaysEmpty, codeDir, controller);
+    populateSwitchConfigMenu(
+        configMenu,
+        cachedOverlays,
+        cachedOverlaysEmpty,
+        codeDir,
+        controller,
+        confirmResetSettings,
+        clockMs);
     MenuItem restoreTopItem = new MenuItem("Restore Stable Code and Settings...");
     MenuItem openLogItem = new MenuItem("Open Log");
     MenuItem exitItem = new MenuItem("Exit FluxTray");
@@ -806,10 +826,12 @@ public final class TrayUi {
       AtomicReference<List<String>> cachedOverlays,
       AtomicReference<String> cachedEmptyLabel,
       Path codeDir,
-      TrayController controller) {
+      TrayController controller,
+      Runnable confirmResetSettings,
+      LongSupplier clockMs) {
     configMenu.removeAll();
-    MenuItem stableItem = new MenuItem("STABLE (Locked Base)");
-    stableItem.addActionListener(e -> controller.submitSwitchToStableConfig());
+    MenuItem stableItem = new MenuItem("Reset Settings to STABLE (keeps code, ~5 s)...");
+    stableItem.addActionListener(e -> confirmResetSettings.run());
     configMenu.add(stableItem);
     configMenu.addSeparator();
 
@@ -822,8 +844,21 @@ public final class TrayUi {
     } else {
       for (ConfigSwitcher.ConfigPresetInfo preset : presets) {
         MenuItem presetItem = new MenuItem(preset.displayName());
-        presetItem.addActionListener(
-            e -> controller.submitSwitchToPreset(preset.filePath(), FluxFig.Mode.PRODUCTION));
+        if (!preset.valid()) {
+          presetItem.setEnabled(false);
+        } else {
+          presetItem.addActionListener(e ->
+              runOnEdt(() -> {
+                ConfigSwitcher.DrivingSettingsSnapshot cur =
+                    controller.liveStatusSnapshot(clockMs.getAsLong()).drivingSettings();
+                if (TrayDialogs.confirmAction(
+                    "Switch Driving Preset?",
+                    ConfigSwitcher.previewPresetSwitch(preset, cur),
+                    false)) {
+                  controller.submitSwitchToPreset(preset.filePath(), FluxFig.Mode.PRODUCTION);
+                }
+              }));
+        }
         configMenu.add(presetItem);
       }
     }
@@ -861,7 +896,13 @@ public final class TrayUi {
     refreshItem.addActionListener(e ->
         runOnEdt(() ->
             populateSwitchConfigMenu(
-                configMenu, cachedOverlays, cachedEmptyLabel, codeDir, controller)));
+                configMenu,
+                cachedOverlays,
+                cachedEmptyLabel,
+                codeDir,
+                controller,
+                confirmResetSettings,
+                clockMs)));
     configMenu.add(refreshItem);
   }
 

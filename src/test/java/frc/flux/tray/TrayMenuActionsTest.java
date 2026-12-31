@@ -447,6 +447,7 @@ final class TrayMenuActionsTest {
             "RunPullPipeline.java",
             "LocalFileSupport.java",
             "AttemptJournal.java",
+            "AlertGrouper.java",
             "ProblemReportStore.java",
             "RunReceiptStore.java",
             "PostRestartVerifier.java",

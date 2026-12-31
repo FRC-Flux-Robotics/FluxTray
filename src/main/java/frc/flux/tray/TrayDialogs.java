@@ -104,6 +104,26 @@ final class TrayDialogs {
     return withAnchor(anchor -> chooseDirectory(anchor, title, initialDir));
   }
 
+  static Optional<Path> chooseVideoFile(String title, Path initialDir) {
+    return withAnchor(anchor -> {
+      JFileChooser chooser = new JFileChooser(existingDir(initialDir).toFile());
+      chooser.setDialogTitle(title);
+      chooser.setFileSelectionMode(JFileChooser.FILES_ONLY);
+      chooser.setFileFilter(
+          new FileNameExtensionFilter(
+              "Phone Video (*.mp4, *.mov, *.mkv, *.avi, *.webm, *.m4v)",
+              "mp4",
+              "mov",
+              "mkv",
+              "avi",
+              "webm",
+              "m4v"));
+      return chooser.showOpenDialog(anchor) == JFileChooser.APPROVE_OPTION
+          ? Optional.of(chooser.getSelectedFile().toPath())
+          : Optional.empty();
+    });
+  }
+
   private static Optional<Path> chooseDirectory(Component parent, String title, Path initialDir) {
     JFileChooser chooser = new JFileChooser(existingDir(initialDir).toFile());
     chooser.setDialogTitle(title);

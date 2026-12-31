@@ -6,6 +6,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -15,8 +16,11 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.LongSupplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 /**
@@ -33,6 +37,12 @@ public final class RunReceiptStore {
   private static final int MAX_COMPLETED_RETAINED = 50;
   private static final DateTimeFormatter ID_FMT =
       DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS", Locale.ROOT).withZone(ZoneOffset.UTC);
+  private static final DateTimeFormatter LIST_TIME_FMT =
+      DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.ROOT);
+  private static final Pattern MATCH_LABEL_PATTERN =
+      Pattern.compile("(?i)(Qual|Practice|Playoff|Elim|Match|SF|QF|F)[-_ ]?(\\d+(?:[-_]\\d+)?)");
+  static final Set<String> VIDEO_EXTENSIONS =
+      Set.of(".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v");
 
   public enum ArtifactState {
     VERIFIED,
@@ -69,7 +79,102 @@ public final class RunReceiptStore {
       String retryWhen,
       String errorSummary,
       String zipFileName,
-      boolean dismissed) {
+      boolean dismissed,
+      String matchLabel,
+      String note,
+      String linkedVideoPath) {
+
+    public RunReceipt {
+      matchLabel =
+          (matchLabel == null || matchLabel.isBlank())
+              ? inferMatchLabel(runId, kind)
+              : matchLabel.trim();
+      note = note != null ? note : "";
+      linkedVideoPath = linkedVideoPath != null ? linkedVideoPath : "";
+    }
+
+    public String linkedVideoFileName() {
+      if (linkedVideoPath.isBlank()) {
+        return "";
+      }
+      int slash = Math.max(linkedVideoPath.lastIndexOf('/'), linkedVideoPath.lastIndexOf('\\'));
+      return slash >= 0 ? linkedVideoPath.substring(slash + 1) : linkedVideoPath;
+    }
+
+    public String completenessLabel() {
+      ArtifactStatus[] all = {robotLogs, laptopLogs, audio, snapshot, archive, upload};
+      int verified = 0;
+      int applicable = 0;
+      int missing = 0;
+      int pending = 0;
+      for (ArtifactStatus st : all) {
+        if (st.state() == ArtifactState.SKIPPED) {
+          continue;
+        }
+        applicable++;
+        if (st.state() == ArtifactState.VERIFIED) {
+          verified++;
+        } else if (st.state() == ArtifactState.MISSING || st.state() == ArtifactState.FAILED) {
+          missing++;
+        } else if (st.state() == ArtifactState.PENDING) {
+          pending++;
+        }
+      }
+      if ("FMS_FIELD_CAPTURE".equals(kind) && missing == 0 && pending > 0 && !dismissed) {
+        return "Pending pit sync (" + verified + "/" + applicable + ")";
+      }
+      if (!needsAttention && missing == 0) {
+        return "Complete (" + verified + "/" + applicable + ")";
+      }
+      if (dismissed) {
+        return "Dismissed (" + verified + "/" + applicable + ")";
+      }
+      return "Incomplete (" + verified + "/" + applicable + ", " + missing + " missing)";
+    }
+
+    public boolean hasRetryableMissing() {
+      if ("FMS_FIELD_CAPTURE".equals(kind)
+          && (robotLogs.state() == ArtifactState.PENDING
+              || archive.state() == ArtifactState.PENDING)) {
+        return true;
+      }
+      return isMissingOrFailed(robotLogs)
+          || isMissingOrFailed(laptopLogs)
+          || isMissingOrFailed(audio)
+          || isMissingOrFailed(snapshot)
+          || isMissingOrFailed(archive)
+          || isMissingOrFailed(upload);
+    }
+
+    public String formatListRow(ZoneId zone) {
+      ZoneId z = zone != null ? zone : ZoneId.systemDefault();
+      String when =
+          createdAtEpochMs > 0L
+              ? LIST_TIME_FMT.format(Instant.ofEpochMilli(createdAtEpochMs).atZone(z))
+              : "unknown-time";
+      String robot = robotId.isBlank() ? "unknown" : robotId;
+      String presetPlain =
+          preset.isBlank() ? "default" : ConfigSwitcher.formatPlainPresetName(preset);
+      StringBuilder sb = new StringBuilder();
+      sb.append(when)
+          .append(" | ")
+          .append(robot)
+          .append(" | ")
+          .append(presetPlain)
+          .append(" | ")
+          .append(matchLabel)
+          .append(" | ")
+          .append(completenessLabel());
+      if (!note.isBlank()) {
+        String snippet = note.length() <= 36 ? note : note.substring(0, 33) + "...";
+        sb.append(" | \"").append(snippet).append('"');
+      }
+      String videoName = linkedVideoFileName();
+      if (!videoName.isBlank()) {
+        sb.append(" | video: ").append(videoName);
+      }
+      return sb.toString();
+    }
 
     public List<String> missingItems() {
       List<String> out = new ArrayList<>();
@@ -91,6 +196,23 @@ public final class RunReceiptStore {
           .append(") — ")
           .append(needsAttention && !dismissed ? "INCOMPLETE" : "SAVED")
           .append('\n');
+      if (createdAtEpochMs > 0L) {
+        sb.append("Time       : ")
+            .append(
+                LIST_TIME_FMT.format(
+                    Instant.ofEpochMilli(createdAtEpochMs).atZone(ZoneId.systemDefault())))
+            .append('\n');
+      }
+      if (!robotId.isBlank()) {
+        sb.append("Robot      : ").append(robotId).append('\n');
+      }
+      if (!preset.isBlank()) {
+        sb.append("Preset     : ")
+            .append(ConfigSwitcher.formatPlainPresetName(preset))
+            .append('\n');
+      }
+      sb.append("Match      : ").append(matchLabel).append('\n');
+      sb.append("Status     : ").append(completenessLabel()).append('\n');
       sb.append("Robot logs : ").append(fmt(robotLogs)).append('\n');
       sb.append("Laptop logs: ").append(fmt(laptopLogs)).append('\n');
       sb.append("Audio      : ").append(fmt(audio)).append('\n');
@@ -103,6 +225,20 @@ public final class RunReceiptStore {
       }
       if (!errorSummary.isBlank()) {
         sb.append("Reason            : ").append(errorSummary).append('\n');
+      }
+      if (!note.isBlank()) {
+        sb.append("Note              : ").append(note).append('\n');
+      }
+      if (!linkedVideoPath.isBlank()) {
+        boolean exists = false;
+        try {
+          exists = Files.isRegularFile(Path.of(linkedVideoPath));
+        } catch (RuntimeException ignored) {
+        }
+        sb.append("Phone video       : ")
+            .append(linkedVideoFileName())
+            .append(exists ? " (linked)" : " (linked — file missing on disk)")
+            .append('\n');
       }
       return sb.toString();
     }
@@ -118,9 +254,12 @@ public final class RunReceiptStore {
     }
   }
 
+  private record CachedReceipts(String signature, List<RunReceipt> receipts) {}
+
   private final Path receiptsRoot;
   private final LongSupplier clockMs;
   private final LocalFileSupport.WritePort writer;
+  private volatile CachedReceipts cachedReceipts = null;
 
   public RunReceiptStore(Path stateDir, LongSupplier clockMs) {
     this(stateDir, clockMs, LocalFileSupport.DEFAULT_WRITER);
@@ -152,6 +291,7 @@ public final class RunReceiptStore {
       writer.createDirectories(receiptsRoot);
       writer.writeStringAtomic(
           receiptsRoot.resolve(receipt.receiptId() + ".json"), formatJson(receipt), true);
+      cachedReceipts = null;
       pruneOldCompletedQuietly();
     } catch (IOException ex) {
       System.err.println(
@@ -165,39 +305,140 @@ public final class RunReceiptStore {
     return receipt;
   }
 
-  public Optional<RunReceipt> acknowledge(String receiptId) {
-    if (receiptId == null || receiptId.isBlank()) {
-      return Optional.empty();
+  public static String inferMatchLabel(String runId, String kind) {
+    if (runId != null && !runId.isBlank()) {
+      Matcher m = MATCH_LABEL_PATTERN.matcher(runId);
+      if (m.find()) {
+        String raw = m.group(1);
+        String prefix =
+            Character.toUpperCase(raw.charAt(0))
+                + (raw.length() > 1 ? raw.substring(1).toLowerCase(Locale.ROOT) : "");
+        if ("Sf".equals(prefix) || "Qf".equals(prefix) || "F".equals(prefix)) {
+          prefix = prefix.toUpperCase(Locale.ROOT);
+        }
+        return prefix + "-" + m.group(2).replace('_', '-');
+      }
     }
-    Path file = receiptsRoot.resolve(receiptId.trim() + ".json");
-    Optional<RunReceipt> existing = read(file);
+    return (kind != null && kind.startsWith("FMS")) ? "FMS Match" : "Practice";
+  }
+
+  public static boolean isMissingOrFailed(ArtifactStatus st) {
+    return st != null
+        && (st.state() == ArtifactState.MISSING || st.state() == ArtifactState.FAILED);
+  }
+
+  public Optional<RunReceipt> findById(String receiptId) {
+    Path file = resolveReceiptFile(receiptId);
+    return file != null ? read(file) : Optional.empty();
+  }
+
+  public Optional<RunReceipt> acknowledge(String receiptId) {
+    Optional<RunReceipt> existing = findById(receiptId);
     if (existing.isEmpty()) {
       return Optional.empty();
     }
     RunReceipt r = existing.get();
-    RunReceipt updated =
-        new RunReceipt(
-            r.receiptId(),
-            r.runId(),
-            r.attemptId(),
-            r.kind(),
-            r.robotId(),
-            r.preset(),
-            r.createdAtEpochMs(),
-            clockMs.getAsLong(),
-            r.robotLogs(),
-            r.laptopLogs(),
-            r.audio(),
-            r.snapshot(),
-            r.archive(),
-            r.upload(),
-            r.needsAttention(),
-            r.robotPowerNeeded(),
-            r.retryWhen(),
-            r.errorSummary(),
-            r.zipFileName(),
-            true);
-    return Optional.of(save(updated));
+    return Optional.of(save(copyWith(r, r.matchLabel(), r.note(), r.linkedVideoPath(), true)));
+  }
+
+  /** Attaches a sanitized offline note so crew can distinguish similar runs without audio. */
+  public Optional<RunReceipt> attachNote(String receiptId, String note) {
+    Optional<RunReceipt> existing = findById(receiptId);
+    if (existing.isEmpty()) {
+      return Optional.empty();
+    }
+    String sanitized =
+        LocalFileSupport.sanitizeForSharing(
+                note == null ? "" : note.replace('\r', ' ').replace('\n', ' '),
+                System.getProperty("user.home", ""),
+                "")
+            .trim();
+    RunReceipt r = existing.get();
+    return Optional.of(
+        save(copyWith(r, r.matchLabel(), sanitized, r.linkedVideoPath(), r.dismissed())));
+  }
+
+  /** Links a local phone video file to the receipt without copying large media bytes. */
+  public Optional<RunReceipt> linkPhoneVideo(String receiptId, Path videoFile) throws IOException {
+    if (videoFile == null || !Files.isRegularFile(videoFile)) {
+      throw new IOException("Selected phone video file does not exist: " + videoFile);
+    }
+    String name = videoFile.getFileName().toString().toLowerCase(Locale.ROOT);
+    boolean allowed = VIDEO_EXTENSIONS.stream().anyMatch(name::endsWith);
+    if (!allowed) {
+      throw new IOException(
+          "Unsupported video file type (" + videoFile.getFileName() + "); choose a video file.");
+    }
+    Optional<RunReceipt> existing = findById(receiptId);
+    if (existing.isEmpty()) {
+      return Optional.empty();
+    }
+    RunReceipt r = existing.get();
+    String normalized = videoFile.toAbsolutePath().normalize().toString();
+    return Optional.of(save(copyWith(r, r.matchLabel(), r.note(), normalized, r.dismissed())));
+  }
+
+  /** Offline case-insensitive search across time, robot, preset, match, note, zip, and status. */
+  public List<RunReceipt> searchReceipts(String query, ZoneId zone, int limit) {
+    List<RunReceipt> all = listReceipts(Math.max(limit, 200));
+    if (query == null || query.isBlank()) {
+      return all.size() <= limit ? all : List.copyOf(all.subList(0, limit));
+    }
+    String needle = query.trim().toLowerCase(Locale.ROOT);
+    List<RunReceipt> matched = new ArrayList<>();
+    for (RunReceipt r : all) {
+      String hay =
+          (r.formatListRow(zone) + " " + r.runId() + " " + r.preset() + " " + r.zipFileName())
+              .toLowerCase(Locale.ROOT);
+      if (hay.contains(needle)) {
+        matched.add(r);
+        if (matched.size() >= limit) {
+          break;
+        }
+      }
+    }
+    return List.copyOf(matched);
+  }
+
+  private RunReceipt copyWith(
+      RunReceipt r, String matchLabel, String note, String linkedVideoPath, boolean dismissed) {
+    return new RunReceipt(
+        r.receiptId(),
+        r.runId(),
+        r.attemptId(),
+        r.kind(),
+        r.robotId(),
+        r.preset(),
+        r.createdAtEpochMs(),
+        clockMs.getAsLong(),
+        r.robotLogs(),
+        r.laptopLogs(),
+        r.audio(),
+        r.snapshot(),
+        r.archive(),
+        r.upload(),
+        r.needsAttention(),
+        r.robotPowerNeeded(),
+        r.retryWhen(),
+        r.errorSummary(),
+        r.zipFileName(),
+        dismissed,
+        matchLabel,
+        note,
+        linkedVideoPath);
+  }
+
+  private Path resolveReceiptFile(String receiptId) {
+    if (receiptId == null || receiptId.isBlank()) {
+      return null;
+    }
+    String id = receiptId.trim();
+    if (id.contains("/") || id.contains("\\") || id.contains("..")) {
+      return null;
+    }
+    Path root = receiptsRoot.toAbsolutePath().normalize();
+    Path file = root.resolve(id + ".json").normalize();
+    return file.startsWith(root) ? file : null;
   }
 
   public Optional<RunReceipt> latestReceipt() {
@@ -210,30 +451,55 @@ public final class RunReceiptStore {
   }
 
   public List<RunReceipt> listReceipts(int limit) {
-    if (!Files.isDirectory(receiptsRoot)) {
+    if (limit <= 0 || !Files.isDirectory(receiptsRoot)) {
       return List.of();
     }
-    List<RunReceipt> list = new ArrayList<>();
+    List<Path> files;
     try (Stream<Path> s = Files.list(receiptsRoot)) {
-      for (Path p :
+      files =
           s.filter(Files::isRegularFile)
               .filter(f -> f.getFileName().toString().endsWith(".json"))
-              .toList()) {
-        read(p).ifPresent(list::add);
-      }
+              .sorted(Comparator.comparing(f -> f.getFileName().toString()))
+              .toList();
     } catch (IOException ignored) {
       return List.of();
+    }
+    StringBuilder sig = new StringBuilder(files.size() * 48);
+    for (Path p : files) {
+      try {
+        sig.append(p.getFileName())
+            .append(':')
+            .append(Files.size(p))
+            .append(':')
+            .append(Files.getLastModifiedTime(p).toMillis())
+            .append(';');
+      } catch (IOException ignored) {
+        sig.append(p.getFileName()).append(":err;");
+      }
+    }
+    String fingerprint = sig.toString();
+    CachedReceipts cached = cachedReceipts;
+    if (cached != null && fingerprint.equals(cached.signature())) {
+      List<RunReceipt> all = cached.receipts();
+      return all.size() <= limit ? all : List.copyOf(all.subList(0, limit));
+    }
+    List<RunReceipt> list = new ArrayList<>(files.size());
+    for (Path p : files) {
+      read(p).ifPresent(list::add);
     }
     list.sort(
         Comparator.comparingLong(RunReceipt::createdAtEpochMs)
             .reversed()
             .thenComparing(RunReceipt::receiptId, Comparator.reverseOrder()));
-    return list.size() <= limit ? List.copyOf(list) : List.copyOf(list.subList(0, limit));
+    List<RunReceipt> immutable = List.copyOf(list);
+    cachedReceipts = new CachedReceipts(fingerprint, immutable);
+    return immutable.size() <= limit ? immutable : List.copyOf(immutable.subList(0, limit));
   }
 
   private void pruneOldCompletedQuietly() {
     List<RunReceipt> all = listReceipts(500);
     int completedSeen = 0;
+    boolean deleted = false;
     for (RunReceipt r : all) {
       if (r.needsAttention() && !r.dismissed()) {
         continue;
@@ -241,10 +507,15 @@ public final class RunReceiptStore {
       completedSeen++;
       if (completedSeen > MAX_COMPLETED_RETAINED) {
         try {
-          Files.deleteIfExists(receiptsRoot.resolve(r.receiptId() + ".json"));
+          if (Files.deleteIfExists(receiptsRoot.resolve(r.receiptId() + ".json"))) {
+            deleted = true;
+          }
         } catch (IOException ignored) {
         }
       }
+    }
+    if (deleted) {
+      cachedReceipts = null;
     }
   }
 
@@ -276,7 +547,10 @@ public final class RunReceiptStore {
               FluxJson.optionalString(m, "retryWhen", ""),
               FluxJson.optionalString(m, "errorSummary", ""),
               FluxJson.optionalString(m, "zipFileName", ""),
-              "true".equalsIgnoreCase(FluxJson.optionalString(m, "dismissed", "false"))));
+              "true".equalsIgnoreCase(FluxJson.optionalString(m, "dismissed", "false")),
+              FluxJson.optionalString(m, "matchLabel", ""),
+              FluxJson.optionalString(m, "note", ""),
+              FluxJson.optionalString(m, "linkedVideoPath", "")));
     } catch (IOException | IllegalArgumentException ex) {
       return Optional.empty();
     }
@@ -311,7 +585,11 @@ public final class RunReceiptStore {
     field(sb, "retryWhen", r.retryWhen(), true);
     field(sb, "errorSummary", r.errorSummary(), true);
     field(sb, "zipFileName", r.zipFileName(), true);
-    sb.append("  \"dismissed\": ").append(r.dismissed()).append("\n}\n");
+    sb.append("  \"dismissed\": ").append(r.dismissed()).append(",\n");
+    field(sb, "matchLabel", r.matchLabel(), true);
+    field(sb, "note", r.note(), true);
+    field(sb, "linkedVideoPath", r.linkedVideoPath(), false);
+    sb.append("}\n");
     return sb.toString();
   }
 
@@ -490,7 +768,10 @@ public final class RunReceiptStore {
               retryWhen,
               errorSummary,
               zipFileName,
-              false);
+              false,
+              inferMatchLabel(runId, kind),
+              "",
+              "");
       return store.save(receipt);
     }
 

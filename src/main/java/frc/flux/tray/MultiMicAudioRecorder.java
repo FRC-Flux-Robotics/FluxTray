@@ -12,12 +12,14 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import javax.sound.sampled.AudioFormat;
@@ -84,6 +86,33 @@ public final class MultiMicAudioRecorder implements Closeable {
   private final long postDisableAutoStopDelayMs;
   private final long maxRecordingBytes;
   private final long maxRecordingDurationMs;
+  public static final long DEFAULT_LEVEL_CHECK_DURATION_MS = 400L;
+  public static final double MIN_SIGNAL_PEAK_NORMALIZED = 0.02;
+
+  /** Outcome classification for the pre-practice headset level check ({@code TRAY-UX-12}). */
+  public enum MicLevelStatus {
+    SIGNAL_OK,
+    TOO_QUIET,
+    NO_MICROPHONE,
+    BUSY_RECORDING,
+    CANCELLED,
+    ERROR
+  }
+
+  /** Summary of a brief non-recording microphone input probe. */
+  public record MicLevelResult(
+      MicLevelStatus status,
+      double peakNormalized,
+      double rmsNormalized,
+      int sampleRateHz,
+      int channels,
+      long sampledMs,
+      String summary) {}
+
+  private final AtomicBoolean levelCheckActive = new AtomicBoolean(false);
+  private final Object levelProbeLock = new Object();
+  private volatile boolean levelProbeAborted = false;
+  private PcmCapturePort activeLevelProbePort = null;
   private final AtomicBoolean captureActive = new AtomicBoolean(false);
   private volatile Path spoolRootDir = null;
   private volatile Consumer<String> errorListener = null;
@@ -147,6 +176,256 @@ public final class MultiMicAudioRecorder implements Closeable {
     return activeFormat;
   }
 
+  /**
+   * Samples the configured {@link PcmCaptureFactory} briefly without holding the recorder monitor
+   * so {@link #onRobotStateChanged} is never blocked. Cancels immediately if {@code shouldCancel}
+   * flips true (for example, robot enters Enabled) or recording starts.
+   */
+  public MicLevelResult sampleHeadsetLevel(long durationMs, BooleanSupplier shouldCancel) {
+    long clampedMs = Math.max(50L, Math.min(2_000L, durationMs));
+    BooleanSupplier cancel = shouldCancel != null ? shouldCancel : () -> false;
+    if (isRecording() || !levelCheckActive.compareAndSet(false, true)) {
+      return new MicLevelResult(
+          MicLevelStatus.BUSY_RECORDING,
+          0.0,
+          0.0,
+          0,
+          0,
+          0L,
+          "Microphone is busy recording or already checking.");
+    }
+    try {
+      synchronized (levelProbeLock) {
+        levelProbeAborted = false;
+      }
+      if (cancel.getAsBoolean() || isRecording() || levelProbeAborted) {
+        return new MicLevelResult(
+            MicLevelStatus.CANCELLED, 0.0, 0.0, 0, 0, 0L, "Headset check skipped while driving.");
+      }
+      OpenedCapture opened = openWithFallbackNegotiation();
+      if (opened == null) {
+        if (cancel.getAsBoolean() || isRecording() || levelProbeAborted) {
+          return new MicLevelResult(
+              MicLevelStatus.CANCELLED, 0.0, 0.0, 0, 0, 0L, "Headset check skipped while driving.");
+        }
+        updateMicAvailableIfIdle(false);
+        return new MicLevelResult(
+            MicLevelStatus.NO_MICROPHONE,
+            0.0,
+            0.0,
+            0,
+            0,
+            0L,
+            "No microphone detected. Check USB headset connection.");
+      }
+      if (!registerLevelProbePort(opened.port(), cancel) || isRecording()) {
+        clearActiveLevelProbePort(opened.port());
+        closePortQuietly(opened.port());
+        return new MicLevelResult(
+            MicLevelStatus.CANCELLED,
+            0.0,
+            0.0,
+            0,
+            0,
+            0L,
+            "Headset check cancelled (robot enabled).");
+      }
+      AudioFormat fmt = opened.format();
+      int sampleRate = Math.max(1, Math.round(fmt.getSampleRate()));
+      int channels = Math.max(1, fmt.getChannels());
+      int frameSize = Math.max(2, fmt.getFrameSize());
+      int chunkBytes = Math.max(frameSize, (2048 / frameSize) * frameSize);
+      long targetBytes = Math.max(frameSize, (sampleRate * (long) frameSize * clampedMs) / 1_000L);
+      long startNs = System.nanoTime();
+      long deadlineNs = startNs + TimeUnit.MILLISECONDS.toNanos(clampedMs + 500L);
+      byte[] buf = new byte[chunkBytes];
+      long totalBytes = 0L;
+      int maxAbs = 0;
+      double sumSq = 0.0;
+      long sampleCount = 0L;
+      int zeroReads = 0;
+      boolean cancelled = false;
+      try (PcmCapturePort port = opened.port()) {
+        while (totalBytes < targetBytes && System.nanoTime() < deadlineNs) {
+          if (cancel.getAsBoolean() || isRecording() || levelProbeAborted) {
+            cancelled = true;
+            break;
+          }
+          if (!port.isHealthy()) {
+            if (cancel.getAsBoolean() || isRecording() || levelProbeAborted) {
+              cancelled = true;
+            }
+            break;
+          }
+          int want = (int) Math.min(buf.length, targetBytes - totalBytes);
+          want = Math.max(frameSize, (want / frameSize) * frameSize);
+          int n = port.read(buf, 0, want);
+          if (n < 0) {
+            if (cancel.getAsBoolean() || isRecording() || levelProbeAborted) {
+              cancelled = true;
+            }
+            break;
+          }
+          if (n == 0) {
+            zeroReads++;
+            if (zeroReads >= MAX_CONSECUTIVE_ZERO_READS) {
+              break;
+            }
+            try {
+              Thread.sleep(ZERO_READ_BACKOFF_MS);
+            } catch (InterruptedException ie) {
+              Thread.currentThread().interrupt();
+              cancelled = true;
+              break;
+            }
+            continue;
+          }
+          zeroReads = 0;
+          int aligned = (n / 2) * 2;
+          for (int i = 0; i < aligned; i += 2) {
+            int sample = (short) ((buf[i] & 0xFF) | ((buf[i + 1] & 0xFF) << 8));
+            int abs = Math.abs(sample);
+            if (abs > maxAbs) {
+              maxAbs = abs;
+            }
+            sumSq += (double) sample * sample;
+            sampleCount++;
+          }
+          totalBytes += aligned;
+        }
+      } finally {
+        clearActiveLevelProbePort(opened.port());
+      }
+      long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+      if (cancelled) {
+        return new MicLevelResult(
+            MicLevelStatus.CANCELLED,
+            0.0,
+            0.0,
+            sampleRate,
+            channels,
+            elapsedMs,
+            "Headset check cancelled (robot enabled).");
+      }
+      updateMicAvailableIfIdle(true);
+      double peak = Math.min(1.0, maxAbs / 32_768.0);
+      double rms = sampleCount > 0 ? Math.min(1.0, Math.sqrt(sumSq / sampleCount) / 32_768.0) : 0.0;
+      if (sampleCount == 0 || peak < MIN_SIGNAL_PEAK_NORMALIZED) {
+        String msg =
+            String.format(
+                Locale.ROOT,
+                "Mic detected, very quiet (peak %d%%). Check mute switch or speak.",
+                Math.round(peak * 100.0));
+        return new MicLevelResult(
+            MicLevelStatus.TOO_QUIET, peak, rms, sampleRate, channels, elapsedMs, msg);
+      }
+      String msg =
+          String.format(
+              Locale.ROOT,
+              "Headset OK (peak %d%%, RMS %d%%, %d Hz %d-ch).",
+              Math.round(peak * 100.0),
+              Math.round(rms * 100.0),
+              sampleRate,
+              channels);
+      return new MicLevelResult(
+          MicLevelStatus.SIGNAL_OK, peak, rms, sampleRate, channels, elapsedMs, msg);
+    } catch (Exception ex) {
+      if (cancel.getAsBoolean() || isRecording() || levelProbeAborted) {
+        return new MicLevelResult(
+            MicLevelStatus.CANCELLED,
+            0.0,
+            0.0,
+            0,
+            0,
+            0L,
+            "Headset check cancelled (robot enabled).");
+      }
+      updateMicAvailableIfIdle(false);
+      String detail =
+          ex.getMessage() != null && !ex.getMessage().isBlank()
+              ? LocalFileSupport.sanitizeForSharing(
+                  ex.getMessage(), System.getProperty("user.home", ""), "")
+              : ex.getClass().getSimpleName();
+      return new MicLevelResult(
+          MicLevelStatus.ERROR, 0.0, 0.0, 0, 0, 0L, "Headset check failed: " + detail);
+    } finally {
+      levelCheckActive.set(false);
+    }
+  }
+
+  private boolean registerLevelProbePort(PcmCapturePort port, BooleanSupplier cancel) {
+    // Never acquire this monitor inside levelProbeLock; onRobotStateChanged takes this -> probe.
+    synchronized (levelProbeLock) {
+      if (levelProbeAborted || cancel.getAsBoolean()) {
+        return false;
+      }
+      activeLevelProbePort = port;
+      return true;
+    }
+  }
+
+  private void clearActiveLevelProbePort(PcmCapturePort port) {
+    synchronized (levelProbeLock) {
+      if (activeLevelProbePort == port) {
+        activeLevelProbePort = null;
+      }
+    }
+  }
+
+  private void abortActiveLevelProbeQuietly() {
+    PcmCapturePort port;
+    synchronized (levelProbeLock) {
+      levelProbeAborted = true;
+      port = activeLevelProbePort;
+      activeLevelProbePort = null;
+    }
+    closePortQuietly(port);
+  }
+
+  private static void closePortQuietly(PcmCapturePort port) {
+    if (port != null) {
+      try {
+        port.close();
+      } catch (Exception ignored) {
+      }
+    }
+  }
+
+  private OpenedCapture openForRecordingWithProbeRetry() throws LineUnavailableException {
+    LineUnavailableException lastEx = null;
+    for (int attempt = 0; attempt < 7; attempt++) {
+      boolean probeWasActive = levelCheckActive.get();
+      try {
+        OpenedCapture opened = openWithFallbackNegotiation();
+        if (opened != null || !probeWasActive) {
+          return opened;
+        }
+      } catch (LineUnavailableException ex) {
+        if (!probeWasActive) {
+          throw ex;
+        }
+        lastEx = ex;
+      }
+      abortActiveLevelProbeQuietly();
+      try {
+        Thread.sleep(25L);
+      } catch (InterruptedException ie) {
+        Thread.currentThread().interrupt();
+        break;
+      }
+    }
+    if (lastEx != null) {
+      throw lastEx;
+    }
+    return null;
+  }
+
+  private synchronized void updateMicAvailableIfIdle(boolean available) {
+    if (!recording) {
+      this.micAvailable = available;
+    }
+  }
+
   private static PcmCapturePort openSystemTargetDataLine(AudioFormat format)
       throws LineUnavailableException {
     DataLine.Info info = new DataLine.Info(TargetDataLine.class, format);
@@ -191,6 +470,7 @@ public final class MultiMicAudioRecorder implements Closeable {
 
   public synchronized void onRobotStateChanged(boolean enabled, long nowMs) {
     if (enabled) {
+      abortActiveLevelProbeQuietly();
       cancelPostDisableStopTask();
       if (recording && disableStartEpochMs > 0L) {
         if (spoolRootDir != null) {
@@ -328,6 +608,7 @@ public final class MultiMicAudioRecorder implements Closeable {
 
   @Override
   public synchronized void close() {
+    abortActiveLevelProbeQuietly();
     cancelPostDisableStopTask();
     if (autoStopScheduler != null) {
       autoStopScheduler.shutdownNow();
@@ -435,7 +716,7 @@ public final class MultiMicAudioRecorder implements Closeable {
 
   private void startCaptureWorker(long expectedGeneration) {
     try {
-      OpenedCapture opened = openWithFallbackNegotiation();
+      OpenedCapture opened = openForRecordingWithProbeRetry();
       if (opened == null) {
         micAvailable = false;
         activeFormat = CAPTURE_FORMAT;

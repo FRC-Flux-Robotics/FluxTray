@@ -11,9 +11,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.FileTime;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -389,6 +392,45 @@ public final class RobotFileOps {
             COMMAND_TIMEOUT);
     String trimmed = out.trim().toLowerCase(Locale.ROOT);
     return trimmed.matches("[0-9a-f]{64}") ? trimmed : null;
+  }
+
+  static String buildDirectoryManifestCommand(String fullRemoteDir) {
+    String q = shQuote(fullRemoteDir);
+    return "if [ -d " + q + " ]; then (cd " + q + " && find . -type f -exec sha256sum {} +); fi";
+  }
+
+  /**
+   * Computes a deterministic lowercase 64-hex SHA-256 over all regular files (paths and contents)
+   * beneath a remote directory, or {@code null} when the directory is absent or empty.
+   */
+  public String remoteDirectorySha256(String remoteRelativeDir) throws IOException {
+    String full = resolveRemote(remoteRelativeDir);
+    String out = runCheckedExec(buildDirectoryManifestCommand(full), null, COMMAND_TIMEOUT);
+    if (out.isEmpty()) {
+      return null;
+    }
+    List<String> lines = new ArrayList<>();
+    for (String raw : out.split("\n")) {
+      String line = raw.endsWith("\r") ? raw.substring(0, raw.length() - 1) : raw;
+      if (line.isEmpty()) {
+        continue;
+      }
+      if (line.length() < 69 || !line.substring(0, 68).matches("[0-9a-fA-F]{64} [ *]\\./")) {
+        throw new IOException("Unexpected sha256sum manifest line for " + remoteRelativeDir);
+      }
+      lines.add(line.substring(0, 64).toLowerCase(Locale.ROOT) + "  " + line.substring(66));
+    }
+    if (lines.isEmpty()) {
+      return null;
+    }
+    lines.sort(String::compareTo);
+    try {
+      MessageDigest md = MessageDigest.getInstance("SHA-256");
+      byte[] payload = (String.join("\n", lines) + "\n").getBytes(StandardCharsets.UTF_8);
+      return HexFormat.of().formatHex(md.digest(payload));
+    } catch (NoSuchAlgorithmException e) {
+      throw new IllegalStateException("SHA-256 unavailable", e);
+    }
   }
 
   public List<String> listRemoteCsvFiles(String remoteRelativeDir) throws IOException {

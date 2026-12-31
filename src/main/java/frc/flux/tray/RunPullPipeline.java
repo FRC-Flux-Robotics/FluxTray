@@ -6,6 +6,7 @@ import frc.lib.fluxfig.FluxJson;
 import frc.lib.fluxfig.FluxSystemSnapshot;
 import frc.lib.fluxfig.FluxSystemSnapshot.WatchDecision;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
@@ -21,6 +22,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Enumeration;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -31,6 +33,7 @@ import java.util.UUID;
 import java.util.function.LongSupplier;
 import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
 
 /**
@@ -119,6 +122,10 @@ public final class RunPullPipeline {
     if (this.audioRecorder.spoolRootDir() == null) {
       this.audioRecorder.setSpoolRootDir(this.pendingAudioSpoolDir);
     }
+  }
+
+  public Path hubRootDir() {
+    return hubRootDir;
   }
 
   public Path stateDir() {
@@ -378,6 +385,511 @@ public final class RunPullPipeline {
     }
   }
 
+  /** Outcome of a targeted missing-artifact retry for one saved receipt ({@code TRAY-UX-10}). */
+  public record RetryMissingResult(
+      RunReceiptStore.RunReceipt receipt, boolean recoveredAny, String summary) {}
+
+  /**
+   * Retries only artifacts marked {@code MISSING} or {@code FAILED} (or pending FMS pit sync) for
+   * {@code receipt}. Skips already-verified artifacts and performs zero robot SSH when only laptop
+   * or archive/upload outputs are missing. Enforces Enabled/FMS lockout whenever the robot is
+   * needed.
+   */
+  public RetryMissingResult retryMissingForReceipt(
+      RunReceiptStore.RunReceipt receipt,
+      Path localDsLogDir,
+      Path outputLogsDir,
+      RobotFileOps robot)
+      throws IOException {
+    Objects.requireNonNull(receipt, "receipt must not be null");
+    Path targetDir =
+        outputLogsDir != null ? outputLogsDir : hubRootDir.resolve(DEFAULT_LOGS_SUBDIR_NAME);
+
+    boolean pendingFmsPitSync =
+        "FMS_FIELD_CAPTURE".equals(receipt.kind())
+            && (receipt.robotLogs().state() == RunReceiptStore.ArtifactState.PENDING
+                || receipt.archive().state() == RunReceiptStore.ArtifactState.PENDING);
+    if (pendingFmsPitSync) {
+      Objects.requireNonNull(robot, "robot must not be null");
+      FmsSyncResult sync = syncPendingFmsRunsDetailed(robot, targetDir, Set.of(receipt.runId()));
+      for (CompletedRunBundle b : sync.synced()) {
+        if (receipt.runId().equals(b.runId()) && b.zipArchive() != null) {
+          RunReceiptStore.RunReceipt updated =
+              new RunReceiptStore.RunReceipt(
+                  receipt.receiptId(),
+                  receipt.runId(),
+                  receipt.attemptId(),
+                  receipt.kind(),
+                  receipt.robotId(),
+                  receipt.preset(),
+                  receipt.createdAtEpochMs(),
+                  clockMs.getAsLong(),
+                  new RunReceiptStore.ArtifactStatus(
+                      RunReceiptStore.ArtifactState.VERIFIED, "Synced during pit retry"),
+                  receipt.laptopLogs(),
+                  receipt.audio(),
+                  b.systemSnapshot() != null
+                      ? new RunReceiptStore.ArtifactStatus(
+                          RunReceiptStore.ArtifactState.VERIFIED, "Captured during pit retry")
+                      : receipt.snapshot(),
+                  new RunReceiptStore.ArtifactStatus(
+                      RunReceiptStore.ArtifactState.VERIFIED, "ZIP verified"),
+                  new RunReceiptStore.ArtifactStatus(
+                      RunReceiptStore.ArtifactState.VERIFIED,
+                      "Verified in team folder (Drive syncs when online)"),
+                  false,
+                  false,
+                  "No retry needed.",
+                  "",
+                  b.zipArchive().getFileName().toString(),
+                  false,
+                  receipt.matchLabel(),
+                  receipt.note(),
+                  receipt.linkedVideoPath());
+          if (receiptStore != null) {
+            receiptStore.save(updated);
+          }
+          return new RetryMissingResult(
+              updated, true, "Synced pending FMS run to " + b.zipArchive().getFileName());
+        }
+      }
+      String reason =
+          sync.skippedReasons().stream()
+              .filter(s -> s.startsWith(receipt.runId() + ":"))
+              .findFirst()
+              .orElse("Still waiting for matching robot logs in pit.");
+      RunReceiptStore.RunReceipt stillPending =
+          new RunReceiptStore.RunReceipt(
+              receipt.receiptId(),
+              receipt.runId(),
+              receipt.attemptId(),
+              receipt.kind(),
+              receipt.robotId(),
+              receipt.preset(),
+              receipt.createdAtEpochMs(),
+              clockMs.getAsLong(),
+              receipt.robotLogs(),
+              receipt.laptopLogs(),
+              receipt.audio(),
+              receipt.snapshot(),
+              receipt.archive(),
+              receipt.upload(),
+              true,
+              true,
+              "Retry in the pit when robot is powered on, connected, Disabled, and off FMS.",
+              LocalFileSupport.sanitizeLine(reason),
+              receipt.zipFileName(),
+              false,
+              receipt.matchLabel(),
+              receipt.note(),
+              receipt.linkedVideoPath());
+      if (receiptStore != null) {
+        receiptStore.save(stillPending);
+      }
+      return new RetryMissingResult(stillPending, false, reason);
+    }
+
+    boolean needRobotLogs = RunReceiptStore.isMissingOrFailed(receipt.robotLogs());
+    boolean needSnapshot = RunReceiptStore.isMissingOrFailed(receipt.snapshot());
+    boolean needLaptopLogs = RunReceiptStore.isMissingOrFailed(receipt.laptopLogs());
+    boolean needAudio = RunReceiptStore.isMissingOrFailed(receipt.audio());
+    boolean needArchive = RunReceiptStore.isMissingOrFailed(receipt.archive());
+    boolean needUpload = RunReceiptStore.isMissingOrFailed(receipt.upload());
+    boolean needRobot = needRobotLogs || needSnapshot;
+    if (!needRobotLogs
+        && !needSnapshot
+        && !needLaptopLogs
+        && !needAudio
+        && !needArchive
+        && !needUpload) {
+      return new RetryMissingResult(receipt, false, "Nothing missing for this run.");
+    }
+
+    RobotSafetyLockout.TransferLease lease = null;
+    Path tempStageRoot = null;
+    try {
+      if (needRobot) {
+        Objects.requireNonNull(robot, "robot must not be null");
+        lease = lockout.beginTransferLeaseOrThrow("retryMissing:" + receipt.runId());
+        robot.assertRobotDisabledForTransfer("retryMissing:" + receipt.runId());
+      }
+      tempStageRoot = Files.createTempDirectory("fluxtray-retry-missing-");
+      Path fetchedDir = Files.createDirectories(tempStageRoot.resolve("fetched"));
+      List<String> recovered = new ArrayList<>();
+      List<String> notes = new ArrayList<>();
+      List<RemoteLogEntry> newlySynced = List.of();
+      List<Path> consumedSpools = List.of();
+      boolean addedFiles = false;
+
+      RunReceiptStore.ArtifactStatus robotLogs = receipt.robotLogs();
+      RunReceiptStore.ArtifactStatus laptopLogs = receipt.laptopLogs();
+      RunReceiptStore.ArtifactStatus audio = receipt.audio();
+      RunReceiptStore.ArtifactStatus snapshot = receipt.snapshot();
+      RunReceiptStore.ArtifactStatus archive = receipt.archive();
+      RunReceiptStore.ArtifactStatus upload = receipt.upload();
+      String zipName = receipt.zipFileName() != null ? receipt.zipFileName().trim() : "";
+
+      if (needRobotLogs) {
+        List<RemoteLogEntry> unsynced = findUnsyncedRemoteLogs(robot);
+        if (!unsynced.isEmpty()) {
+          robot.downloadSelectedLogs(unsynced, fetchedDir);
+          int landed = countLandedRemoteFiles(unsynced, fetchedDir);
+          if (landed == unsynced.size()) {
+            robotLogs =
+                new RunReceiptStore.ArtifactStatus(
+                    RunReceiptStore.ArtifactState.VERIFIED,
+                    landed + " missing robot file(s) downloaded");
+            newlySynced = unsynced;
+            recovered.add("robot logs");
+            addedFiles = true;
+          } else {
+            robotLogs =
+                new RunReceiptStore.ArtifactStatus(
+                    RunReceiptStore.ArtifactState.MISSING,
+                    "Downloaded " + landed + " of " + unsynced.size() + " missing robot file(s)");
+            notes.add("Only " + landed + "/" + unsynced.size() + " robot files landed.");
+          }
+        } else {
+          notes.add("No unsynced robot logs currently on robot.");
+        }
+      }
+
+      if (needSnapshot) {
+        String rawSnap = captureSystemSnapshotNonFatal(robot);
+        if (!rawSnap.isBlank() && !rawSnap.startsWith("# system-snapshot capture failed")) {
+          Files.writeString(
+              fetchedDir.resolve(FluxContracts.SYSTEM_SNAPSHOT_FILENAME),
+              rawSnap,
+              StandardCharsets.UTF_8);
+          snapshot =
+              new RunReceiptStore.ArtifactStatus(
+                  RunReceiptStore.ArtifactState.VERIFIED, "system-snapshot.txt captured on retry");
+          recovered.add("snapshot");
+          addedFiles = true;
+        } else {
+          notes.add("System snapshot capture still failed.");
+        }
+      }
+
+      if (needLaptopLogs) {
+        long anchorMs =
+            receipt.createdAtEpochMs() > 0L ? receipt.createdAtEpochMs() : clockMs.getAsLong();
+        int copied =
+            DsLogWindow.copyWindowedLocalDsLogs(
+                localDsLogDir, fetchedDir, anchorMs, 0L, 0L, localZone);
+        if (copied > 0) {
+          laptopLogs =
+              new RunReceiptStore.ArtifactStatus(
+                  RunReceiptStore.ArtifactState.VERIFIED, copied + " DS log file(s) copied");
+          recovered.add("laptop logs");
+          addedFiles = true;
+        } else if (localDsLogDir == null || !Files.isDirectory(localDsLogDir)) {
+          notes.add("Driver Station log folder not present.");
+        } else {
+          notes.add("No matching .dslog/.dsevents found in window.");
+        }
+      }
+
+      if (needAudio) {
+        Path matchedSpool = findMatchingAudioSpool(receipt.createdAtEpochMs());
+        if (matchedSpool != null) {
+          copySpoolAudioIntoRunDir(matchedSpool, fetchedDir);
+          Path wav = fetchedDir.resolve(MultiMicAudioRecorder.AUDIO_FILE_NAME);
+          if (Files.isRegularFile(wav) && Files.size(wav) > 44L) {
+            audio =
+                new RunReceiptStore.ArtifactStatus(
+                    RunReceiptStore.ArtifactState.VERIFIED, "Recovered from audio spool");
+            consumedSpools = List.of(matchedSpool);
+            recovered.add("audio");
+            addedFiles = true;
+          }
+        } else {
+          notes.add("No matching pending audio spool found.");
+        }
+      }
+
+      Path existingZip = resolveSafeExistingZip(targetDir, zipName);
+      if (addedFiles) {
+        Path mergedDir = Files.createDirectories(tempStageRoot.resolve("merged"));
+        String rootFolder =
+            (receipt.runId() != null && !receipt.runId().isBlank())
+                ? receipt.runId().replaceAll("[^A-Za-z0-9._-]", "_")
+                : "run_" + clockMs.getAsLong();
+        if (existingZip != null) {
+          String detectedRoot = extractZipSafely(existingZip, mergedDir);
+          if (detectedRoot != null && !detectedRoot.isBlank()) {
+            rootFolder = detectedRoot;
+          }
+        }
+        copyTreeInto(fetchedDir, mergedDir);
+        if (!Files.isRegularFile(mergedDir.resolve(FluxContracts.TRAY_RUN_META_FILENAME))) {
+          Map<String, String> rMeta = RunMetaJson.readDownloadedRobotMeta(mergedDir);
+          RunMetaJson.TrayRunMetadata trayMeta =
+              RunMetaJson.buildTrayRunMetadata(
+                  receipt.runId(),
+                  receipt.robotId(),
+                  "",
+                  "",
+                  rMeta,
+                  Map.of(),
+                  needRobot ? robot : null,
+                  false,
+                  "COMPLETE",
+                  0,
+                  "NO DATA");
+          RunMetaJson.writeTrayRunMeta(mergedDir, trayMeta);
+        }
+        Path tempZip = tempStageRoot.resolve("rebuilt.zip");
+        List<String> writtenEntries = writeDirectoryToZip(mergedDir, rootFolder, tempZip);
+        String expectedSha = LocalFileSupport.sha256Hex(tempZip);
+        zipVerifier.verify(tempZip, expectedSha, writtenEntries);
+
+        Files.createDirectories(targetDir);
+        Path finalZip;
+        if (existingZip != null) {
+          Path backup = tempStageRoot.resolve("existing.zip.bak");
+          Files.copy(existingZip, backup, StandardCopyOption.REPLACE_EXISTING);
+          try {
+            finalZip =
+                publishCompletedZip(tempZip, targetDir, existingZip.getFileName().toString(), true);
+            zipVerifier.verify(finalZip, expectedSha, writtenEntries);
+          } catch (IOException | RuntimeException pubEx) {
+            try {
+              Files.copy(backup, existingZip, StandardCopyOption.REPLACE_EXISTING);
+            } catch (IOException restoreEx) {
+              pubEx.addSuppressed(restoreEx);
+            }
+            throw pubEx;
+          }
+        } else {
+          String baseName =
+              (!zipName.isBlank()
+                      && !zipName.contains("/")
+                      && !zipName.contains("\\")
+                      && !zipName.contains(".."))
+                  ? zipName
+                  : defaultZipFileName(receipt.robotId(), clockMs.getAsLong(), localZone);
+          finalZip = publishCompletedZip(tempZip, targetDir, baseName, false);
+          try {
+            zipVerifier.verify(finalZip, expectedSha, writtenEntries);
+          } catch (IOException | RuntimeException verifyEx) {
+            Files.deleteIfExists(finalZip);
+            throw verifyEx;
+          }
+        }
+        zipName = finalZip.getFileName().toString();
+        archive =
+            new RunReceiptStore.ArtifactStatus(
+                RunReceiptStore.ArtifactState.VERIFIED,
+                writtenEntries.size() + " entry ZIP verified");
+        upload =
+            new RunReceiptStore.ArtifactStatus(
+                RunReceiptStore.ArtifactState.VERIFIED,
+                "Verified in team folder (Drive syncs when online)");
+        if (!newlySynced.isEmpty()) {
+          ledger.recordSynced(newlySynced);
+        }
+        for (Path sp : consumedSpools) {
+          deleteRecursivelyQuietly(sp);
+        }
+      } else if (needUpload && !needArchive && existingZip != null) {
+        try (ZipFile zf = new ZipFile(existingZip.toFile())) {
+          if (zf.size() > 0) {
+            upload =
+                new RunReceiptStore.ArtifactStatus(
+                    RunReceiptStore.ArtifactState.VERIFIED,
+                    "Verified in team folder (Drive syncs when online)");
+            recovered.add("upload");
+          }
+        }
+      } else if ((needArchive || needUpload) && existingZip == null) {
+        notes.add(
+            "Original ZIP not found on disk; run a manual pull if robot logs are still on robot.");
+      }
+
+      boolean stillNeedsRobot =
+          RunReceiptStore.isMissingOrFailed(robotLogs)
+              || RunReceiptStore.isMissingOrFailed(snapshot);
+      boolean stillNeedsAttention =
+          stillNeedsRobot
+              || RunReceiptStore.isMissingOrFailed(archive)
+              || RunReceiptStore.isMissingOrFailed(upload)
+              || audio.state() == RunReceiptStore.ArtifactState.FAILED
+              || laptopLogs.state() == RunReceiptStore.ArtifactState.FAILED
+              || (needLaptopLogs && RunReceiptStore.isMissingOrFailed(laptopLogs));
+      String retryWhen =
+          !stillNeedsAttention
+              ? "No retry needed."
+              : (stillNeedsRobot
+                  ? "Retry when robot is powered on, connected, Disabled, and off FMS."
+                  : "Retry anytime on this laptop (robot power not needed).");
+      String errSummary =
+          !stillNeedsAttention
+              ? ""
+              : LocalFileSupport.sanitizeLine(
+                  notes.isEmpty() ? receipt.errorSummary() : String.join(" ", notes));
+      RunReceiptStore.RunReceipt updated =
+          new RunReceiptStore.RunReceipt(
+              receipt.receiptId(),
+              receipt.runId(),
+              receipt.attemptId(),
+              receipt.kind(),
+              receipt.robotId(),
+              receipt.preset(),
+              receipt.createdAtEpochMs(),
+              clockMs.getAsLong(),
+              robotLogs,
+              laptopLogs,
+              audio,
+              snapshot,
+              archive,
+              upload,
+              stillNeedsAttention,
+              stillNeedsRobot,
+              retryWhen,
+              errSummary,
+              zipName,
+              false,
+              receipt.matchLabel(),
+              receipt.note(),
+              receipt.linkedVideoPath());
+      if (receiptStore != null) {
+        receiptStore.save(updated);
+      }
+      String summary =
+          !recovered.isEmpty()
+              ? "Recovered: "
+                  + String.join(", ", recovered)
+                  + (stillNeedsAttention ? " (some items still missing)." : ".")
+              : (notes.isEmpty() ? "No missing files were recovered." : String.join(" ", notes));
+      return new RetryMissingResult(updated, !recovered.isEmpty(), summary);
+    } finally {
+      if (lease != null) {
+        lease.close();
+      }
+      deleteRecursivelyQuietly(tempStageRoot);
+    }
+  }
+
+  private static Path resolveSafeExistingZip(Path targetDir, String zipName) {
+    if (targetDir == null
+        || zipName == null
+        || zipName.isBlank()
+        || zipName.contains("/")
+        || zipName.contains("\\")
+        || zipName.contains("..")) {
+      return null;
+    }
+    Path root = targetDir.toAbsolutePath().normalize();
+    Path candidate = root.resolve(zipName).normalize();
+    return candidate.startsWith(root) && Files.isRegularFile(candidate) ? candidate : null;
+  }
+
+  private Path findMatchingAudioSpool(long receiptCreatedMs) throws IOException {
+    List<Path> spools = listPendingAudioSpoolDirs();
+    if (spools.isEmpty()) {
+      return null;
+    }
+    if (receiptCreatedMs <= 0L) {
+      return spools.size() == 1 ? spools.get(0) : null;
+    }
+    long maxDeltaMs = 10L * 60_000L;
+    Path best = null;
+    long bestDelta = Long.MAX_VALUE;
+    for (Path spool : spools) {
+      long[] epochs =
+          readAudioSyncEpochs(spool.resolve(MultiMicAudioRecorder.AUDIO_SYNC_FILE_NAME));
+      long ref = epochs[1] > 0L ? epochs[1] : epochs[0];
+      if (ref <= 0L) {
+        continue;
+      }
+      long delta = Math.abs(ref - receiptCreatedMs);
+      if (delta <= maxDeltaMs && delta < bestDelta) {
+        bestDelta = delta;
+        best = spool;
+      }
+    }
+    return best;
+  }
+
+  private static String extractZipSafely(Path zipPath, Path destDir) throws IOException {
+    Path normDest = destDir.toAbsolutePath().normalize();
+    String singleRoot = null;
+    boolean multipleRoots = false;
+    try (ZipFile zf = new ZipFile(zipPath.toFile())) {
+      Enumeration<? extends ZipEntry> entries = zf.entries();
+      while (entries.hasMoreElements()) {
+        ZipEntry e = entries.nextElement();
+        String rawName = e.getName();
+        if (rawName.contains("\\") || rawName.startsWith("/")) {
+          throw new IOException("Unsafe ZIP entry path: " + rawName);
+        }
+        Path rawOut = normDest.resolve(rawName).normalize();
+        if (!rawOut.startsWith(normDest) || (!e.isDirectory() && rawOut.equals(normDest))) {
+          throw new IOException("Unsafe ZIP entry path: " + rawName);
+        }
+        for (String seg : rawName.split("/")) {
+          if ("..".equals(seg)) {
+            throw new IOException("Unsafe ZIP entry path: " + rawName);
+          }
+        }
+        if (e.isDirectory()) {
+          continue;
+        }
+        int slash = rawName.indexOf('/');
+        if (slash <= 0) {
+          multipleRoots = true;
+          continue;
+        }
+        String prefix = rawName.substring(0, slash);
+        if (".".equals(prefix) || "..".equals(prefix) || !prefix.matches("[A-Za-z0-9._-]+")) {
+          multipleRoots = true;
+          continue;
+        }
+        if (singleRoot == null) {
+          singleRoot = prefix;
+        } else if (!singleRoot.equals(prefix)) {
+          multipleRoots = true;
+        }
+      }
+      String stripPrefix = (!multipleRoots && singleRoot != null) ? singleRoot + "/" : "";
+      entries = zf.entries();
+      while (entries.hasMoreElements()) {
+        ZipEntry e = entries.nextElement();
+        if (e.isDirectory()) {
+          continue;
+        }
+        String rel =
+            !stripPrefix.isEmpty() && e.getName().startsWith(stripPrefix)
+                ? e.getName().substring(stripPrefix.length())
+                : e.getName();
+        if (rel.isEmpty() || rel.startsWith("/") || rel.contains("\\")) {
+          throw new IOException("Unsafe ZIP entry path: " + e.getName());
+        }
+        Path out = normDest.resolve(rel).normalize();
+        if (!out.startsWith(normDest) || out.equals(normDest)) {
+          throw new IOException("Unsafe ZIP entry path: " + e.getName());
+        }
+        Files.createDirectories(out.getParent());
+        try (InputStream in = zf.getInputStream(e)) {
+          Files.copy(in, out, StandardCopyOption.REPLACE_EXISTING);
+        }
+      }
+    }
+    return multipleRoots ? null : singleRoot;
+  }
+
+  private static void copyTreeInto(Path srcDir, Path dstDir) throws IOException {
+    try (Stream<Path> walk = Files.walk(srcDir)) {
+      for (Path p : walk.filter(Files::isRegularFile).toList()) {
+        Path rel = srcDir.relativize(p);
+        Path target = dstDir.resolve(rel);
+        Files.createDirectories(target.getParent());
+        Files.copy(p, target, StandardCopyOption.REPLACE_EXISTING);
+      }
+    }
+  }
+
   /**
    * Competition FMS Step 1 ("Capture on Field"): Saves spooled/active {@code mentor-audio.wav},
    * windowed {@code .dslog}/{@code .dsevents}, and atomic {@link
@@ -520,6 +1032,11 @@ public final class RunPullPipeline {
    */
   public FmsSyncResult syncPendingFmsRunsDetailed(RobotFileOps robot, Path outputLogsDir)
       throws IOException {
+    return syncPendingFmsRunsDetailed(robot, outputLogsDir, Set.of());
+  }
+
+  private FmsSyncResult syncPendingFmsRunsDetailed(
+      RobotFileOps robot, Path outputLogsDir, Set<String> skipReceiptRunIds) throws IOException {
     Objects.requireNonNull(robot, "robot must not be null");
     RobotSafetyLockout.TransferLease lease =
         lockout.beginTransferLeaseOrThrow("syncPendingFmsRuns");
@@ -644,8 +1161,10 @@ public final class RunPullPipeline {
         List<RemoteLogEntry> syncedEntries = new ArrayList<>(matchedTelemetry);
         syncedEntries.addAll(plan.sharedAuxiliary());
         ledger.recordSynced(syncedEntries);
-        recordFmsSyncReceipt(
-            pending, merged, matchedTelemetry, zipPath, writtenEntries.size(), rawSnapshot);
+        if (!skipReceiptRunIds.contains(pending.runId())) {
+          recordFmsSyncReceipt(
+              pending, merged, matchedTelemetry, zipPath, writtenEntries.size(), rawSnapshot);
+        }
         synced.add(
             new CompletedRunBundle(
                 pending.runId(), runDir, zipPath, FmsPitSync.COMPLETE_STATUS, snapshot, decisions));

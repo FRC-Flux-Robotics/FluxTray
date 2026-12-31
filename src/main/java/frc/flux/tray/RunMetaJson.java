@@ -322,8 +322,8 @@ public final class RunMetaJson {
       presetSource = FluxContracts.SOURCE_GUESSED;
     }
 
-    int defaultLoopMs =
-        (robot != null && "systemcore-2027".equalsIgnoreCase(robot.controllerPlatform())) ? 5 : 20;
+    // Keep SystemCore at 50 Hz (20 ms) until post-kickoff 200 Hz promotion (SC-12 / IO-04).
+    int defaultLoopMs = 20;
     int parsedRobotLoop = parsePositiveInt(rMeta.get("loopPeriodMs"), -1);
     int loopPeriodMs;
     String loopPeriodMsSource;

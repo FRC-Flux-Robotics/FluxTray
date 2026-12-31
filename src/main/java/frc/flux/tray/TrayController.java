@@ -7,10 +7,14 @@ import frc.flux.tray.RunPullPipeline.CompletedRunBundle;
 import frc.flux.tray.RunPullPipeline.PullOptions;
 import frc.lib.fluxfig.FluxFig;
 import java.io.Closeable;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.ZoneId;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -87,7 +91,10 @@ public final class TrayController implements Closeable {
       DriveWatcher.StagedChange stagedChange,
       RunReceiptStore.RunReceipt latestReceipt,
       List<RunReceiptStore.RunReceipt> attentionReceipts,
-      AttemptJournal.SaveStatus lastJournalSaveStatus) {}
+      AttemptJournal.SaveStatus lastJournalSaveStatus,
+      ConfigSwitcher.DrivingSettingsSnapshot drivingSettings,
+      List<AlertGrouper.AlertGroup> unresolvedAlerts,
+      MultiMicAudioRecorder.MicLevelResult lastMicCheck) {}
 
   /** Observer notified whenever tray status or preferred controller host changes. */
   @FunctionalInterface
@@ -125,6 +132,8 @@ public final class TrayController implements Closeable {
   private final AttemptJournal attemptJournal;
   private final ProblemReportStore problemReports;
   private final RunReceiptStore receiptStore;
+  private final AlertGrouper alertGrouper = new AlertGrouper();
+  private final AtomicBoolean micCheckQueued = new AtomicBoolean(false);
   private volatile DriveWatcher driveWatcher;
   private volatile TrayStatus lastEmittedStatus = null;
   private volatile Path teamReportsDir;
@@ -134,12 +143,22 @@ public final class TrayController implements Closeable {
   private volatile String knownRobotName = "unknown";
   private volatile String knownRunningCode = "unknown";
   private volatile String knownDrivingPreset = "unknown";
+  private volatile String knownDrivingChannel = "";
+  private volatile ConfigSwitcher.ValueVerification knownDrivingVerification =
+      ConfigSwitcher.ValueVerification.UNKNOWN;
+  private volatile ConfigSwitcher.SpeedCaps knownDrivingCaps = null;
+  private volatile String knownDrivingDetail = "";
+  private volatile String proposedDrivingPreset = null;
+  private volatile ConfigSwitcher.SpeedCaps proposedDrivingCaps = null;
+  private volatile String proposedDrivingDetail = "";
+  private volatile MultiMicAudioRecorder.MicLevelResult lastMicCheck = null;
   private volatile long staleContactMs = DEFAULT_STALE_CONTACT_MS;
   private volatile long verifyTimeoutMs = PostRestartVerifier.DEFAULT_TIMEOUT_MS;
   private volatile long verifyPollIntervalMs = PostRestartVerifier.DEFAULT_POLL_INTERVAL_MS;
 
   private final ExecutorService actionExecutor;
   private final ExecutorService audioStateExecutor;
+  private final ExecutorService micCheckExecutor;
 
   public TrayController(
       RobotFileOps robot,
@@ -177,6 +196,14 @@ public final class TrayController implements Closeable {
           t.setDaemon(true);
           return t;
         });
+    this.micCheckExecutor =
+        Executors.newSingleThreadExecutor(r -> {
+          Thread t = new Thread(r, "fluxtray-mic-check");
+          t.setDaemon(true);
+          return t;
+        });
+    this.audio.setErrorListener(
+        msg -> recordBackgroundAlert("WARN", "FluxTray Audio Warning", msg));
     this.attemptJournal =
         new AttemptJournal(
             pullPipeline.stateDir(),
@@ -210,6 +237,130 @@ public final class TrayController implements Closeable {
 
   public RunReceiptStore receiptStore() {
     return receiptStore;
+  }
+
+  public AlertGrouper alertGrouper() {
+    return alertGrouper;
+  }
+
+  public Path logsDir() {
+    return logsDir != null
+        ? logsDir
+        : pullPipeline.hubRootDir().resolve(RunPullPipeline.DEFAULT_LOGS_SUBDIR_NAME);
+  }
+
+  public boolean isDriving() {
+    return displayedEnabled.get()
+        || displayedFms.get()
+        || lockout.isEnabled()
+        || lockout.isFmsAttached();
+  }
+
+  /**
+   * Records a background alert (deduplicated by cause and suppressed from pop-ups while driving).
+   */
+  public void recordBackgroundAlert(String level, String title, String message) {
+    recordAlert(level, title, message, false);
+  }
+
+  /** Records a user-initiated alert (retains grouping evidence while always surfacing feedback). */
+  public void recordUserAlert(String level, String title, String message) {
+    recordAlert(level, title, message, true);
+  }
+
+  void recordAlert(String level, String title, String message, boolean userInitiated) {
+    AlertGrouper.RecordOutcome outcome =
+        alertGrouper.record(level, title, message, clockMs.getAsLong(), isDriving(), userInitiated);
+    if (outcome.shouldPopUp()) {
+      notify.notify(level, title, outcome.group().latestMessage());
+    } else if ("WARN".equalsIgnoreCase(level) || "ERROR".equalsIgnoreCase(level)) {
+      appendLog(
+          level,
+          title
+              + " (suppressed popup, x"
+              + outcome.group().count()
+              + "): "
+              + outcome.group().latestMessage());
+    }
+    emitStatus();
+  }
+
+  public int dismissUnresolvedAlerts() {
+    int cleared = alertGrouper.dismissAllUnresolved();
+    if (cleared > 0) {
+      emitStatus();
+    }
+    return cleared;
+  }
+
+  /** Resolves a verified local run archive path if present and free of path traversal. */
+  public Optional<Path> resolveRunArchivePath(RunReceiptStore.RunReceipt receipt) {
+    if (receipt == null || receipt.zipFileName() == null || receipt.zipFileName().isBlank()) {
+      return Optional.empty();
+    }
+    String name = receipt.zipFileName().trim();
+    if (name.contains("/") || name.contains("\\") || name.contains("..")) {
+      return Optional.empty();
+    }
+    Path root = logsDir().toAbsolutePath().normalize();
+    Path candidate = root.resolve(name).normalize();
+    return candidate.startsWith(root) && Files.isRegularFile(candidate)
+        ? Optional.of(candidate)
+        : Optional.empty();
+  }
+
+  /** Runs a nonblocking headset level probe off both the Swing EDT and robot-action worker. */
+  public Future<MultiMicAudioRecorder.MicLevelResult> submitHeadsetLevelCheck(
+      Consumer<MultiMicAudioRecorder.MicLevelResult> onResult) {
+    if (isDriving()) {
+      MultiMicAudioRecorder.MicLevelResult skipped =
+          new MultiMicAudioRecorder.MicLevelResult(
+              MultiMicAudioRecorder.MicLevelStatus.CANCELLED,
+              0.0,
+              0.0,
+              0,
+              0,
+              0L,
+              "Headset check skipped while Enabled or on FMS.");
+      lastMicCheck = skipped;
+      if (onResult != null) {
+        onResult.accept(skipped);
+      }
+      return CompletableFuture.completedFuture(skipped);
+    }
+    if (!micCheckQueued.compareAndSet(false, true)) {
+      MultiMicAudioRecorder.MicLevelResult busy =
+          new MultiMicAudioRecorder.MicLevelResult(
+              MultiMicAudioRecorder.MicLevelStatus.BUSY_RECORDING,
+              0.0,
+              0.0,
+              0,
+              0,
+              0L,
+              "Headset check already running.");
+      if (onResult != null) {
+        onResult.accept(busy);
+      }
+      return CompletableFuture.completedFuture(busy);
+    }
+    return micCheckExecutor.submit(() -> {
+      try {
+        MultiMicAudioRecorder.MicLevelResult res =
+            audio.sampleHeadsetLevel(
+                MultiMicAudioRecorder.DEFAULT_LEVEL_CHECK_DURATION_MS, this::isDriving);
+        lastMicCheck = res;
+        if (res.status() == MultiMicAudioRecorder.MicLevelStatus.SIGNAL_OK) {
+          alertGrouper.resolveByTitle("FluxTray Audio Warning");
+        }
+        emitStatus();
+        if (onResult != null) {
+          onResult.accept(res);
+        }
+        return res;
+      } finally {
+        micCheckQueued.set(false);
+      }
+    });
   }
 
   public void configureProblemReportTarget(Path teamReportsDir, Path codeDir) {
@@ -444,7 +595,33 @@ public final class TrayController implements Closeable {
         dw != null ? dw.stagedChange() : null,
         latest,
         attention,
-        attemptJournal.lastSaveStatus());
+        attemptJournal.lastSaveStatus(),
+        buildDrivingSettingsSnapshot(dw != null ? dw.stagedChange() : null),
+        alertGrouper.unresolvedAlerts(),
+        lastMicCheck);
+  }
+
+  private ConfigSwitcher.DrivingSettingsSnapshot buildDrivingSettingsSnapshot(
+      DriveWatcher.StagedChange staged) {
+    String propPlain = proposedDrivingPreset;
+    ConfigSwitcher.SpeedCaps propCaps = proposedDrivingCaps;
+    String propDetail = proposedDrivingDetail;
+    if ((propPlain == null || propPlain.isBlank()) && staged != null) {
+      propPlain = staged.sourceName();
+      propCaps = null;
+      propDetail = "Staged Drive update awaiting confirmation (not active on robot yet).";
+    }
+    return new ConfigSwitcher.DrivingSettingsSnapshot(
+        knownDrivingPreset,
+        ConfigSwitcher.formatPlainPresetName(knownDrivingPreset),
+        knownDrivingChannel,
+        knownDrivingVerification,
+        knownDrivingCaps,
+        knownDrivingDetail,
+        propPlain,
+        propCaps,
+        propDetail,
+        "");
   }
 
   public ProblemReportStore.ReportContext buildReportContext(long nowMs) {
@@ -454,6 +631,9 @@ public final class TrayController implements Closeable {
       for (String item : r.missingItems()) {
         missing.add(r.runId() + ": " + item);
       }
+    }
+    for (AlertGrouper.AlertGroup ag : snap.unresolvedAlerts()) {
+      missing.add("Alert " + ag.formatLine(ZoneId.systemDefault()));
     }
     return new ProblemReportStore.ReportContext(
         snap.robotName(),
@@ -543,10 +723,13 @@ public final class TrayController implements Closeable {
     robot.preferHost(host);
     audioStateExecutor.execute(() -> audio.onRobotStateChanged(enabled, nowMs));
     ntConnected.set(true);
-    displayedEnabled.set(enabled);
-    displayedFms.set(fms);
+    boolean prevEnabled = displayedEnabled.getAndSet(enabled);
+    boolean prevFms = displayedFms.getAndSet(fms);
     lastContactEpochMs.set(nowMs);
     ntConfirmedOffFmsDisabled.set(!enabled && !fms);
+    if ((prevEnabled || prevFms) && !enabled && !fms) {
+      surfaceGroupedAlertsOnDisable();
+    }
     emitStatus();
   }
 
@@ -577,8 +760,8 @@ public final class TrayController implements Closeable {
       if (dw != null) {
         dw.onRobotDisconnected();
       }
-      displayedEnabled.set(false);
-      displayedFms.set(false);
+      boolean prevEnabled = displayedEnabled.getAndSet(false);
+      boolean prevFms = displayedFms.getAndSet(false);
       long disconnectNowMs = clockMs.getAsLong();
       lockout.markFmsConnectionLost(disconnectNowMs);
       audioStateExecutor.execute(() -> {
@@ -589,6 +772,13 @@ public final class TrayController implements Closeable {
       lockout
           .claimFmsFieldCapture(disconnectNowMs)
           .ifPresent(w -> submitFmsFieldCapture(w, disconnectNowMs));
+      if (knownDrivingVerification == ConfigSwitcher.ValueVerification.VERIFIED) {
+        knownDrivingVerification = ConfigSwitcher.ValueVerification.UNVERIFIED;
+        knownDrivingDetail = "Disconnected — connect robot to re-verify.";
+      }
+      if (prevEnabled || prevFms) {
+        surfaceGroupedAlertsOnDisable();
+      }
     }
     emitStatus();
   }
@@ -656,7 +846,7 @@ public final class TrayController implements Closeable {
           setBusySyncing(false);
         }
       } catch (Exception ex) {
-        notify.notify("ERROR", "FluxTray Auto-Pull Failed", ex.getMessage());
+        recordBackgroundAlert("ERROR", "FluxTray Auto-Pull Failed", ex.getMessage());
       }
     });
   }
@@ -691,8 +881,8 @@ public final class TrayController implements Closeable {
         String msg = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
         if (!msg.equals(lastDrivePollErrorMsg)) {
           lastDrivePollErrorMsg = msg;
-          notify.notify("ERROR", "FluxTray Drive Sync Error", msg);
         }
+        recordBackgroundAlert("ERROR", "FluxTray Drive Sync Error", msg);
       } finally {
         drivePollQueued.set(false);
       }
@@ -795,7 +985,7 @@ public final class TrayController implements Closeable {
           if (attempt != null) {
             attempt.recordOutput("[" + lvl + "] " + title + ": " + msg);
           }
-          notify.notify(lvl, title, msg);
+          recordAlert(lvl, title, msg, manual);
         };
     try {
       FmsPitSync.runSyncAndNotify(
@@ -906,6 +1096,54 @@ public final class TrayController implements Closeable {
     });
   }
 
+  /** Retries only missing or failed artifacts for one saved receipt (respects Enabled/FMS lock). */
+  public Future<RunPullPipeline.RetryMissingResult> submitRetryMissingForReceipt(String receiptId) {
+    return actionExecutor.submit(() -> {
+      Optional<RunReceiptStore.RunReceipt> found = receiptStore.findById(receiptId);
+      if (found.isEmpty()) {
+        recordUserAlert("WARN", "Run Not Found", "Could not find receipt " + receiptId + ".");
+        return new RunPullPipeline.RetryMissingResult(null, false, "Receipt not found.");
+      }
+      RunReceiptStore.RunReceipt receipt = found.get();
+      setBusySyncing(true);
+      savingDetail = "Retrying missing files for " + receipt.runId() + "...";
+      AttemptJournal.AttemptHandle attempt =
+          attemptJournal.startAttempt(
+              AttemptJournal.AttemptKind.LOG_PULL,
+              receipt.robotId().isBlank() ? knownRobotName : receipt.robotId(),
+              robot.controllerPlatform(),
+              receipt.runId(),
+              "Retry missing files for " + receipt.runId());
+      try {
+        RunPullPipeline.RetryMissingResult res =
+            pullPipeline.retryMissingForReceipt(receipt, dsLogDir, logsDir(), robot);
+        refreshPendingFmsCountQuietly();
+        attempt.finish(
+            res.receipt().needsAttention()
+                ? AttemptJournal.AttemptResult.FAILED
+                : AttemptJournal.AttemptResult.SUCCESS,
+            res.recoveredAny() ? "0" : "NO_CHANGE",
+            res.summary());
+        recordUserAlert(res.recoveredAny() ? "INFO" : "WARN", "Retry Missing Files", res.summary());
+        return res;
+      } catch (Exception ex) {
+        String msg = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
+        attempt.finish(AttemptJournal.AttemptResult.FAILED, "ERROR", msg);
+        recordUserAlert("ERROR", "Retry Missing Files Failed", msg);
+        return new RunPullPipeline.RetryMissingResult(receipt, false, msg);
+      } finally {
+        savingDetail = "";
+        setBusySyncing(false);
+      }
+    });
+  }
+
+  private void surfaceGroupedAlertsOnDisable() {
+    alertGrouper
+        .drainDisableSummary(ZoneId.systemDefault())
+        .ifPresent(summary -> notify.notify("WARN", "Unresolved Alerts", summary));
+  }
+
   public Future<?> submitRobotStatusCheck() {
     return submitRobotStatusCheck(null);
   }
@@ -968,11 +1206,13 @@ public final class TrayController implements Closeable {
         knownRunningCode = stamp.packageName() + " [" + stamp.channel() + "] git=" + stamp.gitSha();
         String suffix = formatLogSuffix(preLogs);
         if (!verify.isVerified()) {
+          applyDrivingVerification(false, "unknown", stamp.channel(), null);
           String unv = verify.summary() + suffix;
           attempt.finish(AttemptJournal.AttemptResult.INSTALLED_NOT_VERIFIED, "UNVERIFIED", unv);
           notify.notify("WARN", PostRestartVerifier.UNVERIFIED_PREFIX, unv);
           return;
         }
+        applyDrivingVerification(true, "unknown", stamp.channel(), null);
         String cfgWarn = deployer.getLastDeployConfigWarning();
         if (cfgWarn != null && !cfgWarn.isBlank()) {
           attempt.finish(AttemptJournal.AttemptResult.SUCCESS, "0", cfgWarn + suffix);
@@ -1027,16 +1267,20 @@ public final class TrayController implements Closeable {
         "Push Configs Failed",
         false,
         () -> {
+          String targetPreset = effective == FluxFig.Mode.TUNING ? "live-tuning" : "STABLE";
+          String targetChannel = effective == FluxFig.Mode.TUNING ? "EXPERIMENTAL" : "STABLE";
+          setProposedDrivingSettings(
+              ConfigSwitcher.formatPlainPresetName(targetPreset),
+              null,
+              "Pushing configs (~5 s)...");
           String sha = configSwitcher.pushFluxFigConfigs(configDir, null, effective, robot);
-          knownDrivingPreset = effective == FluxFig.Mode.TUNING ? "live-tuning" : "STABLE";
-          return verifyAndFormat(
-              PostRestartVerifier.Expectation.forConfig(
-                  null,
-                  sha,
-                  effective == FluxFig.Mode.TUNING ? "EXPERIMENTAL" : "STABLE",
-                  knownDrivingPreset,
-                  effective),
-              "Pushed configs (sha=" + sha + ", mode=" + effective + ") and restarted robot");
+          MutationOutcome outcome =
+              verifyAndFormat(
+                  PostRestartVerifier.Expectation.forConfig(
+                      null, sha, targetChannel, targetPreset, effective),
+                  "Pushed configs (sha=" + sha + ", mode=" + effective + ") and restarted robot");
+          applyDrivingVerification(outcome.verified(), targetPreset, targetChannel, null);
+          return outcome;
         });
   }
 
@@ -1050,13 +1294,19 @@ public final class TrayController implements Closeable {
         "Switch Profile Failed",
         false,
         () -> {
+          setProposedDrivingSettings(
+              ConfigSwitcher.formatPlainPresetName(profileOverlay),
+              null,
+              "Switching profile (~5 s)...");
           FluxFig.ActiveProfileDirective dir =
               configSwitcher.switchActiveMode(profileOverlay, effective, null, robot);
-          knownDrivingPreset = dir.preset();
-          return verifyAndFormat(
-              PostRestartVerifier.Expectation.forConfig(
-                  null, dir.expectedConfigSha256(), dir.channel(), dir.preset(), dir.mode()),
-              "Switched to " + dir.profile() + " (" + dir.mode() + ") and restarted robot");
+          MutationOutcome outcome =
+              verifyAndFormat(
+                  PostRestartVerifier.Expectation.forConfig(
+                      null, dir.expectedConfigSha256(), dir.channel(), dir.preset(), dir.mode()),
+                  "Switched to " + dir.profile() + " (" + dir.mode() + ") and restarted robot");
+          applyDrivingVerification(outcome.verified(), dir.preset(), dir.channel(), null);
+          return outcome;
         });
   }
 
@@ -1069,17 +1319,20 @@ public final class TrayController implements Closeable {
         "Save Live Tuning Failed",
         false,
         () -> {
+          setProposedDrivingSettings("Stable (Locked Base)", null, "Saving live tuning (~5 s)...");
           FluxFig.ReleaseEntry entry =
               configSwitcher.promoteRemoteTuningSnapshot(targetConfigsDir, author, notes, robot);
-          knownDrivingPreset = "STABLE";
-          return verifyAndFormat(
-              PostRestartVerifier.Expectation.forConfig(
-                  null, entry.configSha256(), "STABLE", "STABLE", FluxFig.Mode.PRODUCTION),
-              "Saved "
-                  + entry.version()
-                  + " (sha="
-                  + entry.configSha256()
-                  + ") and restarted robot");
+          MutationOutcome outcome =
+              verifyAndFormat(
+                  PostRestartVerifier.Expectation.forConfig(
+                      null, entry.configSha256(), "STABLE", "STABLE", FluxFig.Mode.PRODUCTION),
+                  "Saved "
+                      + entry.version()
+                      + " (sha="
+                      + entry.configSha256()
+                      + ") and restarted robot");
+          applyDrivingVerification(outcome.verified(), "STABLE", "STABLE", null);
+          return outcome;
         });
   }
 
@@ -1092,6 +1345,8 @@ public final class TrayController implements Closeable {
         "Rollback Failed",
         false,
         () -> {
+          setProposedDrivingSettings(
+              "Slot " + slot + " Backup", null, "Rolling back slot " + slot + " (~5 s)...");
           PackageDeployer.DeployStamp expectedStamp =
               PackageDeployer.DeployStamp.fromJson(
                   robot.readRemoteText(
@@ -1100,9 +1355,14 @@ public final class TrayController implements Closeable {
                           + "_deploy/"
                           + frc.lib.fluxfig.FluxContracts.DEPLOY_STAMP_FILENAME));
           deployer.rollbackToSlot(slot, robot);
-          return verifyAndFormat(
-              PostRestartVerifier.Expectation.forPackage(expectedStamp, null),
-              "Rolled back to slot " + slot + " (previous saved to slot 1) and restarted robot");
+          MutationOutcome outcome =
+              verifyAndFormat(
+                  PostRestartVerifier.Expectation.forPackage(expectedStamp, null),
+                  "Rolled back to slot "
+                      + slot
+                      + " (previous saved to slot 1) and restarted robot");
+          applyDrivingVerification(outcome.verified(), "unknown", "", null);
+          return outcome;
         });
   }
 
@@ -1168,11 +1428,15 @@ public final class TrayController implements Closeable {
                                 + frc.lib.fluxfig.FluxContracts.DEPLOY_STAMP_FILENAME));
           } catch (Exception ignored) {
           }
+          setProposedDrivingSettings(
+              "Stable (Locked Base)", null, "Restoring stable code and settings (~5 s)...");
           deployer.restoreStable(robot);
-          knownDrivingPreset = "STABLE";
-          return verifyAndFormat(
-              PostRestartVerifier.Expectation.forRestore(null, expectedStamp),
-              "Restored prev_stable.jar + deploy/ and restarted robot");
+          MutationOutcome outcome =
+              verifyAndFormat(
+                  PostRestartVerifier.Expectation.forRestore(null, expectedStamp),
+                  "Restored prev_stable.jar + deploy/ and restarted robot");
+          applyDrivingVerification(outcome.verified(), "STABLE", "STABLE", null);
+          return outcome;
         });
   }
 
@@ -1185,16 +1449,24 @@ public final class TrayController implements Closeable {
         "Switch Config Failed",
         false,
         () -> {
+          setProposedDrivingSettings(
+              "Stable (Locked Base)", null, "Resetting settings (keeps code)...");
           ConfigSwitcher.ConfigSwitchResult res = configSwitcher.switchToStableConfig(robot);
-          knownDrivingPreset = "STABLE";
-          return verifyAndFormat(
-              PostRestartVerifier.Expectation.forConfig(
-                  res.robotId(), res.configSha256(), "STABLE", "STABLE", FluxFig.Mode.PRODUCTION),
-              "Switched "
-                  + res.robotId()
-                  + " to STABLE (sha="
-                  + res.configSha256()
-                  + ") and restarted robot");
+          MutationOutcome outcome =
+              verifyAndFormat(
+                  PostRestartVerifier.Expectation.forConfig(
+                      res.robotId(),
+                      res.configSha256(),
+                      "STABLE",
+                      "STABLE",
+                      FluxFig.Mode.PRODUCTION),
+                  "Switched "
+                      + res.robotId()
+                      + " to STABLE (sha="
+                      + res.configSha256()
+                      + ") and restarted robot");
+          applyDrivingVerification(outcome.verified(), "STABLE", "STABLE", null);
+          return outcome;
         });
   }
 
@@ -1207,21 +1479,38 @@ public final class TrayController implements Closeable {
         "Switch Config Failed",
         false,
         () -> {
+          ConfigSwitcher.ConfigPresetInfo preview =
+              presetCsv != null
+                  ? ConfigSwitcher.inspectPresetFile(
+                      presetCsv.getFileName().toString().replaceFirst("(?i)\\.csv$", ""), presetCsv)
+                  : null;
+          if (preview != null && preview.valid()) {
+            setProposedDrivingSettings(
+                preview.plainName(),
+                preview.speedCaps(),
+                "Applying preset (restarts robot ~5 s)...");
+          }
           ConfigSwitcher.ConfigSwitchResult res =
               configSwitcher.switchToBehavioralPreset(presetCsv, mode, robot);
-          knownDrivingPreset = res.preset();
-          return verifyAndFormat(
-              PostRestartVerifier.Expectation.forConfig(
-                  res.robotId(), res.configSha256(), res.channel(), res.preset(), res.mode()),
-              "Switched "
-                  + res.robotId()
-                  + " to "
-                  + res.preset()
-                  + " ["
-                  + res.channel()
-                  + "] (sha="
-                  + res.configSha256()
-                  + ") and restarted robot");
+          MutationOutcome outcome =
+              verifyAndFormat(
+                  PostRestartVerifier.Expectation.forConfig(
+                      res.robotId(), res.configSha256(), res.channel(), res.preset(), res.mode()),
+                  "Switched "
+                      + res.robotId()
+                      + " to "
+                      + res.preset()
+                      + " ["
+                      + res.channel()
+                      + "] (sha="
+                      + res.configSha256()
+                      + ") and restarted robot");
+          applyDrivingVerification(
+              outcome.verified(),
+              res.preset(),
+              res.channel(),
+              preview != null ? preview.speedCaps() : null);
+          return outcome;
         });
   }
 
@@ -1234,18 +1523,21 @@ public final class TrayController implements Closeable {
         "Live Tuning Switch Failed",
         false,
         () -> {
+          setProposedDrivingSettings("Live Tuning", null, "Enabling live tuning (~5 s)...");
           ConfigSwitcher.ConfigSwitchResult res = configSwitcher.switchToLiveTuning(robot);
-          knownDrivingPreset = res.preset();
-          return verifyAndFormat(
-              PostRestartVerifier.Expectation.forConfig(
-                  res.robotId(), res.configSha256(), res.channel(), res.preset(), res.mode()),
-              "Switched "
-                  + res.robotId()
-                  + " to Live Tuning ("
-                  + res.preset()
-                  + ") ["
-                  + res.channel()
-                  + "] and restarted robot");
+          MutationOutcome outcome =
+              verifyAndFormat(
+                  PostRestartVerifier.Expectation.forConfig(
+                      res.robotId(), res.configSha256(), res.channel(), res.preset(), res.mode()),
+                  "Switched "
+                      + res.robotId()
+                      + " to Live Tuning ("
+                      + res.preset()
+                      + ") ["
+                      + res.channel()
+                      + "] and restarted robot");
+          applyDrivingVerification(outcome.verified(), res.preset(), res.channel(), null);
+          return outcome;
         });
   }
 
@@ -1312,6 +1604,7 @@ public final class TrayController implements Closeable {
 
   @Override
   public void close() {
+    micCheckExecutor.shutdownNow();
     audioStateExecutor.shutdownNow();
     actionExecutor.shutdownNow();
     try {
@@ -1388,12 +1681,14 @@ public final class TrayController implements Closeable {
           notify.notify("INFO", okTitle, full);
         }
       } catch (PackageDeployer.BackupFailedException backupEx) {
+        clearProposedDrivingSettings();
         String msg = "Held " + actionLabel + " because backup failed: " + backupEx.getMessage();
         attempt.finish(AttemptJournal.AttemptResult.HELD, "BACKUP_FAILED", msg);
-        notify.notify("ERROR", failTitle, msg);
+        recordUserAlert("ERROR", failTitle, msg);
       } catch (Exception ex) {
+        clearProposedDrivingSettings();
         attempt.finish(AttemptJournal.AttemptResult.FAILED, "ERROR", ex.getMessage());
-        notify.notify("ERROR", failTitle, ex.getMessage());
+        recordUserAlert("ERROR", failTitle, ex.getMessage());
       } finally {
         savingDetail = "";
         setBusySyncing(false);
@@ -1419,6 +1714,88 @@ public final class TrayController implements Closeable {
               + status.deployStamp().gitSha();
     } else if (!status.activeJar().isBlank()) {
       knownRunningCode = status.activeJar();
+    }
+    if (status.generation() == PackageDeployer.CodeGeneration.FLUX_2027_PACKAGE
+        || status.generation() == PackageDeployer.CodeGeneration.FLUX_2027_UNSTAMPED) {
+      refreshDrivingSettingsFromRobot(true);
+    }
+  }
+
+  private void setProposedDrivingSettings(
+      String plainName, ConfigSwitcher.SpeedCaps caps, String detail) {
+    proposedDrivingPreset = plainName;
+    proposedDrivingCaps = caps;
+    proposedDrivingDetail = detail != null ? detail : "";
+    emitStatus();
+  }
+
+  private void clearProposedDrivingSettings() {
+    proposedDrivingPreset = null;
+    proposedDrivingCaps = null;
+    proposedDrivingDetail = "";
+  }
+
+  private void applyDrivingVerification(
+      boolean verified, String presetRaw, String channel, ConfigSwitcher.SpeedCaps fallbackCaps) {
+    if (verified) {
+      clearProposedDrivingSettings();
+      knownDrivingPreset = presetRaw;
+      knownDrivingChannel = channel != null ? channel : "";
+      knownDrivingCaps = fallbackCaps;
+      knownDrivingVerification = ConfigSwitcher.ValueVerification.VERIFIED;
+      knownDrivingDetail = "Confirmed after restart.";
+      boolean shouldUpdatePreset = presetRaw == null || "unknown".equalsIgnoreCase(presetRaw);
+      refreshDrivingSettingsFromRobot(shouldUpdatePreset);
+    } else {
+      clearProposedDrivingSettings();
+      knownDrivingPreset = presetRaw != null ? presetRaw : "unknown";
+      knownDrivingChannel = channel != null ? channel : "";
+      knownDrivingCaps = fallbackCaps;
+      knownDrivingVerification = ConfigSwitcher.ValueVerification.UNVERIFIED;
+      knownDrivingDetail = "Sent to robot, but not yet confirmed after restart.";
+    }
+  }
+
+  private void refreshDrivingSettingsFromRobot(boolean updatePreset) {
+    if (isDriving()) {
+      return;
+    }
+    try {
+      RobotSafetyLockout.TransferLease lease =
+          lockout.beginTransferLeaseOrThrow("refreshDrivingSettings");
+      try (lease) {
+        robot.assertRobotDisabledForTransfer("refreshDrivingSettings");
+        String profile = knownRobotName;
+        String rawDir = robot.readRemoteText("deploy/configs/" + FluxFig.ACTIVE_PROFILE_FILE);
+        if (rawDir != null && !rawDir.isBlank()) {
+          FluxFig.ActiveProfileDirective dir = FluxFig.parseActiveProfileDirective(rawDir);
+          if (dir.profile() != null && !dir.profile().isBlank()) {
+            profile = dir.profile().trim();
+          }
+          if (updatePreset && dir.preset() != null && !dir.preset().isBlank()) {
+            knownDrivingPreset = dir.preset().trim();
+          }
+          if (dir.channel() != null && !dir.channel().isBlank()) {
+            knownDrivingChannel = dir.channel().trim();
+          }
+        }
+        String params = robot.readRemoteText("deploy/configs/parameters.csv");
+        ConfigSwitcher.SpeedCaps caps = ConfigSwitcher.parseEffectiveSpeedCaps(params, profile);
+        if (caps != null) {
+          knownDrivingCaps = caps;
+          knownDrivingVerification = ConfigSwitcher.ValueVerification.VERIFIED;
+          knownDrivingDetail = "Read from robot parameters.csv (" + profile + ").";
+        } else if (knownDrivingVerification == ConfigSwitcher.ValueVerification.UNKNOWN
+            && !"unknown".equalsIgnoreCase(knownDrivingPreset)) {
+          knownDrivingVerification = ConfigSwitcher.ValueVerification.UNVERIFIED;
+          knownDrivingDetail = "Could not read validated speed cap from robot.";
+        }
+      }
+    } catch (Exception ignored) {
+      if (knownDrivingVerification == ConfigSwitcher.ValueVerification.UNKNOWN
+          && !"unknown".equalsIgnoreCase(knownDrivingPreset)) {
+        knownDrivingVerification = ConfigSwitcher.ValueVerification.UNVERIFIED;
+      }
     }
   }
 

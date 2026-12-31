@@ -325,6 +325,21 @@ public final class MockRobotServer implements RobotTransport {
       recordOp("installSshKey");
       return new ExecResult(0, "", "");
     }
+    if (cmd.contains("find . -type f -exec sha256sum")) {
+      String dirPath = extractSingleQuotedAfter(cmd, "if [ -d ");
+      Path dir = resolvePath(dirPath);
+      if (!Files.isDirectory(dir)) {
+        return new ExecResult(0, "", "");
+      }
+      StringBuilder sb = new StringBuilder();
+      try (Stream<Path> walk = Files.walk(dir)) {
+        for (Path p : walk.filter(Files::isRegularFile).sorted().toList()) {
+          String rel = "./" + dir.relativize(p).toString().replace('\\', '/');
+          sb.append(DriveWatcherStateStore.sha256File(p)).append("  ").append(rel).append('\n');
+        }
+      }
+      return new ExecResult(0, sb.toString(), "");
+    }
     if (cmd.contains("sha256sum ")) {
       String p = extractSingleQuotedAfter(cmd, "sha256sum ");
       Path file = resolvePath(p);
