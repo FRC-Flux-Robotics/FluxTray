@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.regex.Pattern;
 
 /**
@@ -18,8 +19,13 @@ import java.util.regex.Pattern;
 final class TrayBootstrapConsole {
 
   private static final Pattern SAFE_HOST_PATTERN = Pattern.compile("^[A-Za-z0-9][A-Za-z0-9._:-]*$");
+  static final String LAPTOP_CHECK_LAUNCHER_NAME = "check-laptop.cmd";
 
   private TrayBootstrapConsole() {}
+
+  static boolean isSafeHostOrBlank(String host) {
+    return host == null || host.isBlank() || SAFE_HOST_PATTERN.matcher(host.trim()).matches();
+  }
 
   static boolean isWindows() {
     return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
@@ -74,7 +80,19 @@ final class TrayBootstrapConsole {
       String host,
       String platform,
       Path stablePackageZip) {
-    List<String> args = buildBootstrapArgs(jarPath, robotId, host, platform, stablePackageZip);
+    return formatDisplayCommand(javaExe, jarPath, robotId, host, platform, stablePackageZip, null);
+  }
+
+  static String formatDisplayCommand(
+      Path javaExe,
+      Path jarPath,
+      String robotId,
+      String host,
+      String platform,
+      Path stablePackageZip,
+      Path stateDir) {
+    List<String> args =
+        buildBootstrapArgs(jarPath, robotId, host, platform, stablePackageZip, stateDir);
     StringBuilder sb = new StringBuilder();
     sb.append(quoteForDisplay(javaExe.toString()));
     for (String arg : args) {
@@ -158,6 +176,72 @@ final class TrayBootstrapConsole {
       throw new IOException("Interrupted waiting for console launcher.", ie);
     }
     return proc;
+  }
+
+  /** Locates the standalone zero-Java laptop check launcher next to the JAR, repo, or Hub. */
+  static Optional<Path> findLaptopCheckLauncher(Path runningJarPath, Path hubDir) {
+    List<Path> candidates = new ArrayList<>();
+    if (runningJarPath != null && runningJarPath.getParent() != null) {
+      Path jarDir = runningJarPath.toAbsolutePath().getParent();
+      candidates.add(jarDir.resolve(LAPTOP_CHECK_LAUNCHER_NAME));
+      if (jarDir.getParent() != null) {
+        candidates.add(jarDir.getParent().resolve("scripts").resolve(LAPTOP_CHECK_LAUNCHER_NAME));
+      }
+    }
+    candidates.add(Path.of("scripts", LAPTOP_CHECK_LAUNCHER_NAME));
+    if (hubDir != null) {
+      candidates.add(hubDir.resolve(LAPTOP_CHECK_LAUNCHER_NAME));
+    }
+    for (Path cand : candidates) {
+      if (Files.isRegularFile(cand)) {
+        return Optional.of(cand.toAbsolutePath().normalize());
+      }
+    }
+    return Optional.empty();
+  }
+
+  static String buildWindowsLaptopCheckLaunchScript(Path launcherDir, String launcherFileName) {
+    Objects.requireNonNull(launcherDir, "launcherDir must not be null");
+    if (launcherFileName == null
+        || launcherFileName.isBlank()
+        || launcherFileName.contains("/")
+        || launcherFileName.contains("\\")
+        || launcherFileName.contains("\"")) {
+      throw new IllegalArgumentException("Invalid launcher filename: " + launcherFileName);
+    }
+    return "@echo off\r\n"
+        + "setlocal DisableDelayedExpansion\r\n"
+        + "set \"CHECK_DIR="
+        + UpdateSwapLauncher.escapeWindowsBatchSetValue(launcherDir.toAbsolutePath().toString())
+        + "\"\r\n"
+        + "cd /d \"%CHECK_DIR%\"\r\n"
+        + "start \"FLUX 10413 Check Laptop\" cmd.exe /d /k call \""
+        + launcherFileName
+        + "\"\r\n";
+  }
+
+  /** Opens the standalone zero-Java {@code check-laptop.cmd} launcher in a visible console. */
+  static Process launchLaptopCheckInWindowsConsole(Path launcherCmd) throws IOException {
+    if (!isWindows()) {
+      throw new UnsupportedOperationException("Laptop check launcher is only wired for Windows.");
+    }
+    if (launcherCmd == null || !Files.isRegularFile(launcherCmd)) {
+      throw new IOException("Launcher not found: " + launcherCmd);
+    }
+    Path norm = launcherCmd.toAbsolutePath().normalize();
+    Path tempDir = Files.createTempDirectory("fluxtray-check-");
+    Path launchScript = tempDir.resolve("launch-check.cmd");
+    Files.writeString(
+        launchScript,
+        buildWindowsLaptopCheckLaunchScript(norm.getParent(), norm.getFileName().toString()),
+        StandardCharsets.UTF_8);
+    // Invoke bare filename from tempDir so %TEMP% paths containing '&' cannot split cmd.exe.
+    return new ProcessBuilder("cmd.exe", "/d", "/c", "launch-check.cmd")
+        .directory(tempDir.toFile())
+        .redirectInput(ProcessBuilder.Redirect.from(new java.io.File("NUL")))
+        .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+        .redirectError(ProcessBuilder.Redirect.DISCARD)
+        .start();
   }
 
   private static String quoteForDisplay(String token) {

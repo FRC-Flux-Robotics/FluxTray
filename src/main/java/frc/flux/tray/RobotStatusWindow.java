@@ -54,6 +54,8 @@ final class RobotStatusWindow {
   private final Runnable onResetSettings;
   private final Runnable onRestoreStable;
   private final Runnable onOpenProblemReport;
+  private final Runnable onOpenSetup;
+  private final Runnable onCheckLaptop;
   private final JFrame frame;
   private final JLabel statusLabel = new JLabel("Disconnected");
   private final JLabel guidanceLabel = new JLabel("");
@@ -65,6 +67,7 @@ final class RobotStatusWindow {
   private final JButton checkMicBtn = new JButton("Check Mic Level");
   private final JLabel phaseLabel = new JLabel("Capture: IDLE");
   private final JLabel nextActionLabel = new JLabel("Next action: connect robot");
+  private final JButton openSetupHeaderBtn = new JButton("Initialize Robot...");
   private final JLabel journalWarnLabel = new JLabel("");
   private final JTextField runFilterField = new JTextField(32);
   private final DefaultListModel<String> runListModel = new DefaultListModel<>();
@@ -96,11 +99,24 @@ final class RobotStatusWindow {
       Runnable onResetSettings,
       Runnable onRestoreStable,
       Runnable onOpenProblemReport) {
+    this(controller, logFile, onResetSettings, onRestoreStable, onOpenProblemReport, null, null);
+  }
+
+  RobotStatusWindow(
+      TrayController controller,
+      Path logFile,
+      Runnable onResetSettings,
+      Runnable onRestoreStable,
+      Runnable onOpenProblemReport,
+      Runnable onOpenSetup,
+      Runnable onCheckLaptop) {
     this.controller = controller;
     this.logFile = logFile;
     this.onResetSettings = onResetSettings;
     this.onRestoreStable = onRestoreStable;
     this.onOpenProblemReport = onOpenProblemReport;
+    this.onOpenSetup = onOpenSetup;
+    this.onCheckLaptop = onCheckLaptop;
 
     frame = new JFrame("FLUX 10413 — Robot");
     frame.setDefaultCloseOperation(WindowConstants.HIDE_ON_CLOSE);
@@ -137,7 +153,17 @@ final class RobotStatusWindow {
     micRow.add(checkMicBtn, BorderLayout.EAST);
     header.add(micRow);
     header.add(phaseLabel);
-    header.add(nextActionLabel);
+    JPanel nextActionRow = new JPanel(new BorderLayout(8, 0));
+    nextActionRow.add(nextActionLabel, BorderLayout.CENTER);
+    openSetupHeaderBtn.setFocusable(false);
+    openSetupHeaderBtn.setVisible(false);
+    openSetupHeaderBtn.addActionListener(e -> {
+      if (this.onOpenSetup != null) {
+        this.onOpenSetup.run();
+      }
+    });
+    nextActionRow.add(openSetupHeaderBtn, BorderLayout.EAST);
+    header.add(nextActionRow);
     header.add(journalWarnLabel);
 
     configureReadOnly(receiptArea);
@@ -269,6 +295,22 @@ final class RobotStatusWindow {
       controller.dismissUnresolvedAlerts();
       refreshNow(System.currentTimeMillis());
     });
+    JButton openSetupBtn = new JButton("Initialize Robot...");
+    openSetupBtn.setEnabled(this.onOpenSetup != null);
+    openSetupBtn.addActionListener(e -> {
+      if (this.onOpenSetup != null) {
+        this.onOpenSetup.run();
+      }
+    });
+    JButton checkLaptopBtn = new JButton("Check or Repair Laptop...");
+    checkLaptopBtn.setEnabled(this.onCheckLaptop != null);
+    checkLaptopBtn.addActionListener(e -> {
+      if (this.onCheckLaptop != null) {
+        this.onCheckLaptop.run();
+      }
+    });
+    helpBtns.add(openSetupBtn);
+    helpBtns.add(checkLaptopBtn);
     helpBtns.add(dismissAlertsBtn);
     helpBtns.add(openAttemptsBtn);
     helpBtns.add(openLogBtn);
@@ -355,6 +397,7 @@ final class RobotStatusWindow {
     }
     phaseLabel.setText(phaseText);
     nextActionLabel.setText("Next action: " + computeNextAction(snap));
+    openSetupHeaderBtn.setVisible(snap.missingHeartbeat() && onOpenSetup != null);
     AttemptJournal.SaveStatus js = snap.lastJournalSaveStatus();
     journalWarnLabel.setText(js != null && !js.saved() ? js.warning() : "");
 
@@ -395,6 +438,12 @@ final class RobotStatusWindow {
       }
       ab.append('\n');
     }
+    if (snap.setupSession() != null
+        && snap.setupSession().status() != RobotSetupStateStore.SessionStatus.IDLE) {
+      ab.append("Robot Setup Progress\n--------------------\n")
+          .append(snap.setupSession().formatResumeSummary())
+          .append('\n');
+    }
     ab.append("Last verified change: ")
         .append(controller.attemptJournal().readLastVerifiedChange())
         .append("\n\nRecent Attempts\n---------------\n");
@@ -422,6 +471,9 @@ final class RobotStatusWindow {
     }
     if (snap.pendingFmsCount() > 0) {
       return "Connect off-FMS in the pit to sync " + snap.pendingFmsCount() + " pending match(es).";
+    }
+    if (snap.missingHeartbeat()) {
+      return "No robot heartbeat detected — open Initialize Robot for guided setup.";
     }
     return snap.statusGuidance();
   }

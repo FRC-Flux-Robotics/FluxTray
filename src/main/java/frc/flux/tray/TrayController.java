@@ -94,7 +94,9 @@ public final class TrayController implements Closeable {
       AttemptJournal.SaveStatus lastJournalSaveStatus,
       ConfigSwitcher.DrivingSettingsSnapshot drivingSettings,
       List<AlertGrouper.AlertGroup> unresolvedAlerts,
-      MultiMicAudioRecorder.MicLevelResult lastMicCheck) {}
+      MultiMicAudioRecorder.MicLevelResult lastMicCheck,
+      boolean missingHeartbeat,
+      RobotSetupStateStore.SetupSession setupSession) {}
 
   /** Observer notified whenever tray status or preferred controller host changes. */
   @FunctionalInterface
@@ -132,8 +134,10 @@ public final class TrayController implements Closeable {
   private final AttemptJournal attemptJournal;
   private final ProblemReportStore problemReports;
   private final RunReceiptStore receiptStore;
+  private final RobotSetupStateStore setupStore;
   private final AlertGrouper alertGrouper = new AlertGrouper();
   private final AtomicBoolean micCheckQueued = new AtomicBoolean(false);
+  private volatile boolean missingHeartbeatDetected = false;
   private volatile DriveWatcher driveWatcher;
   private volatile TrayStatus lastEmittedStatus = null;
   private volatile Path teamReportsDir;
@@ -218,8 +222,15 @@ public final class TrayController implements Closeable {
             System.getProperty("user.home", ""),
             FluxTrayMain.resolveLaptopId());
     this.receiptStore = new RunReceiptStore(pullPipeline.stateDir(), this.clockMs);
+    this.setupStore = new RobotSetupStateStore(pullPipeline.stateDir(), this.clockMs);
     this.pullPipeline.setReceiptStore(this.receiptStore);
     this.attemptJournal.setTerminalListener(rec -> {
+      if (rec.result() != AttemptJournal.AttemptResult.SUCCESS
+          && rec.summary() != null
+          && (rec.summary().toLowerCase(Locale.ROOT).contains("heartbeat file is absent")
+              || rec.summary().toLowerCase(Locale.ROOT).contains("missing heartbeat"))) {
+        missingHeartbeatDetected = true;
+      }
       if (rec.result().shouldAutoSaveProblem()) {
         problemReports.autoSaveFailure(rec, buildReportContext(this.clockMs.getAsLong()));
       }
@@ -237,6 +248,14 @@ public final class TrayController implements Closeable {
 
   public RunReceiptStore receiptStore() {
     return receiptStore;
+  }
+
+  public RobotSetupStateStore setupStore() {
+    return setupStore;
+  }
+
+  public boolean isMissingHeartbeatDetected() {
+    return missingHeartbeatDetected;
   }
 
   public AlertGrouper alertGrouper() {
@@ -552,6 +571,14 @@ public final class TrayController implements Closeable {
                   : savingDetail;
           case DISCONNECTED -> "Not connected to robot. Connect over radio or USB.";
         };
+    boolean showMissingHb =
+        missingHeartbeatDetected
+            && !busy
+            && status != TrayStatus.ENABLED
+            && status != TrayStatus.FMS_CONNECTED;
+    if (showMissingHb) {
+      guidance += " No robot heartbeat found — open Initialize Robot for guided setup.";
+    }
     long last = lastContactEpochMs.get();
     long age = last > 0L ? Math.max(0L, nowMs - last) : -1L;
     long debriefRem =
@@ -598,7 +625,9 @@ public final class TrayController implements Closeable {
         attemptJournal.lastSaveStatus(),
         buildDrivingSettingsSnapshot(dw != null ? dw.stagedChange() : null),
         alertGrouper.unresolvedAlerts(),
-        lastMicCheck);
+        lastMicCheck,
+        showMissingHb,
+        setupStore.load().orElse(null));
   }
 
   private ConfigSwitcher.DrivingSettingsSnapshot buildDrivingSettingsSnapshot(
@@ -1136,6 +1165,374 @@ public final class TrayController implements Closeable {
         setBusySyncing(false);
       }
     });
+  }
+
+  public Future<RobotSetupStateStore.TargetProbeResult> submitProbeSetupTarget(
+      String robotId, String host, Path stablePackageZip) {
+    return submitProbeSetupTarget(robotId, host, stablePackageZip, null);
+  }
+
+  /** Probes a target controller for guided setup without performing any remote write. */
+  public Future<RobotSetupStateStore.TargetProbeResult> submitProbeSetupTarget(
+      String robotId,
+      String host,
+      Path stablePackageZip,
+      Consumer<RobotSetupStateStore.TargetProbeResult> onResult) {
+    return actionExecutor.submit(() -> {
+      setBusySyncing(true);
+      savingDetail = "Checking robot target...";
+      String prevHost = robot.activeHost();
+      RobotSetupStateStore.TargetProbeResult result = null;
+      try {
+        if (host != null && !host.isBlank() && TrayBootstrapConsole.isSafeHostOrBlank(host)) {
+          robot.preferHost(host.trim());
+        }
+        result = RobotSetupStateStore.probeTarget(robotId, host, robot, stablePackageZip, lockout);
+        if (result.reachable()) {
+          missingHeartbeatDetected = result.heartbeatMissing();
+        }
+        if (!result.allowsProceed()
+            && result.verdict() != RobotSetupStateStore.TargetMatchVerdict.INVALID_INPUT) {
+          Optional<RobotSetupStateStore.SetupSession> existing = setupStore.load();
+          boolean shouldRecord =
+              existing.isEmpty()
+                  || (existing
+                          .get()
+                          .sameTarget(
+                              result.intendedRobotId(), result.host(), result.expectedPlatform())
+                      && existing.get().status() != RobotSetupStateStore.SessionStatus.COMPLETE);
+          if (shouldRecord) {
+            setupStore.startOrResume(
+                result.intendedRobotId(),
+                result.host(),
+                result.expectedPlatform(),
+                stablePackageZip != null ? stablePackageZip.toAbsolutePath().toString() : "",
+                RobotSetupStateStore.SessionStatus.BLOCKED_WRONG_TARGET,
+                result.explanation(),
+                autoDeployPaused.get(),
+                existing
+                    .map(RobotSetupStateStore.SetupSession::autoDeployWasPausedBefore)
+                    .orElse(false));
+          }
+        }
+        return result;
+      } catch (Exception ex) {
+        String msg = sanitizeSetupError(ex);
+        result =
+            new RobotSetupStateStore.TargetProbeResult(
+                robotId != null ? robotId.trim() : "",
+                host != null ? host.trim() : "",
+                robot.controllerPlatform(),
+                false,
+                "",
+                "",
+                "Probe error",
+                true,
+                false,
+                "",
+                "",
+                "",
+                "",
+                "",
+                false,
+                msg,
+                RobotSetupStateStore.TargetMatchVerdict.INVALID_INPUT,
+                "STOP: " + msg);
+        return result;
+      } finally {
+        if (prevHost != null && !prevHost.isBlank()) {
+          robot.preferHost(prevHost);
+        }
+        savingDetail = "";
+        setBusySyncing(false);
+        if (onResult != null && result != null) {
+          onResult.accept(result);
+        }
+      }
+    });
+  }
+
+  /** Runs guided robot setup after re-probing target match, persisting each verified step. */
+  public Future<RobotSetupStateStore.SetupSession> submitRunGuidedRobotSetup(
+      String robotId,
+      String host,
+      Path stablePackageZip,
+      boolean skipSshKey,
+      boolean forceDeploy,
+      boolean autoDeployWasPausedBefore,
+      Consumer<String> progressListener,
+      Consumer<RobotSetupStateStore.SetupSession> onDone) {
+    return submitRunGuidedRobotSetup(
+        robotId,
+        host,
+        stablePackageZip,
+        skipSshKey,
+        forceDeploy,
+        autoDeployWasPausedBefore,
+        progressListener,
+        onDone,
+        new RobotBootstrapper(),
+        null);
+  }
+
+  Future<RobotSetupStateStore.SetupSession> submitRunGuidedRobotSetup(
+      String robotId,
+      String host,
+      Path stablePackageZip,
+      boolean skipSshKey,
+      boolean forceDeploy,
+      boolean autoDeployWasPausedBefore,
+      Consumer<String> progressListener,
+      Consumer<RobotSetupStateStore.SetupSession> onDone,
+      RobotBootstrapper customBootstrapper,
+      Path sshKeyPath) {
+    return actionExecutor.submit(() -> {
+      setBusySyncing(true);
+      savingDetail = "Initializing robot...";
+      Consumer<String> emit = progressListener != null ? progressListener : line -> {};
+      String prevHost = robot.activeHost();
+      boolean keepTargetHost = false;
+      String pkgStr = stablePackageZip != null ? stablePackageZip.toAbsolutePath().toString() : "";
+      String pkgName = stablePackageZip != null ? stablePackageZip.getFileName().toString() : "";
+      RobotSetupStateStore.SetupSession session = null;
+      AttemptJournal.AttemptHandle attempt =
+          attemptJournal.startAttempt(
+              AttemptJournal.AttemptKind.INITIALIZE,
+              robotId != null ? robotId.trim() : "",
+              robot.controllerPlatform(),
+              pkgName,
+              "Guided Initialize Robot");
+      try {
+        if (host != null && !host.isBlank() && TrayBootstrapConsole.isSafeHostOrBlank(host)) {
+          robot.preferHost(host.trim());
+        }
+        emit.accept("Re-checking target controller before any write...");
+        RobotSetupStateStore.TargetProbeResult probe =
+            RobotSetupStateStore.probeTarget(robotId, host, robot, stablePackageZip, lockout);
+        if (!probe.allowsProceed()) {
+          emit.accept(probe.explanation());
+          session =
+              setupStore.startOrResume(
+                  probe.intendedRobotId(),
+                  probe.host(),
+                  probe.expectedPlatform(),
+                  pkgStr,
+                  RobotSetupStateStore.SessionStatus.BLOCKED_WRONG_TARGET,
+                  probe.explanation(),
+                  autoDeployPaused.get(),
+                  autoDeployWasPausedBefore);
+          attempt.finish(AttemptJournal.AttemptResult.HELD, "WRONG_TARGET", probe.explanation());
+          recordUserAlert("WARN", "Initialize Robot Blocked", probe.explanation());
+          return session;
+        }
+        if (probe.requiresInteractiveSsh() && !skipSshKey) {
+          String msg =
+              "Passwordless SSH is not configured yet on "
+                  + probe.host()
+                  + ". Click 'Open SSH Password Console (Mentor)...' to install the key.";
+          emit.accept(msg);
+          session =
+              setupStore.startOrResume(
+                  probe.intendedRobotId(),
+                  probe.host(),
+                  probe.expectedPlatform(),
+                  pkgStr,
+                  RobotSetupStateStore.SessionStatus.PAUSED_CANCELLED,
+                  msg,
+                  autoDeployPaused.get(),
+                  autoDeployWasPausedBefore);
+          attempt.finish(AttemptJournal.AttemptResult.HELD, "NEEDS_SSH_CONSOLE", msg);
+          return session;
+        }
+
+        final RobotSetupStateStore.SetupSession[] box = {
+          setupStore.startOrResume(
+              probe.intendedRobotId(),
+              probe.host(),
+              probe.expectedPlatform(),
+              pkgStr,
+              RobotSetupStateStore.SessionStatus.IN_PROGRESS,
+              "Target confirmed; starting guided setup.",
+              autoDeployPaused.get(),
+              autoDeployWasPausedBefore)
+        };
+        box[0] =
+            setupStore.advanceVerifiedStep(
+                box[0],
+                RobotSetupStateStore.SetupStep.TARGET_CONFIRMED,
+                RobotSetupStateStore.SessionStatus.IN_PROGRESS,
+                "Confirmed " + probe.intendedRobotId() + " (" + probe.expectedPlatform() + ").",
+                probe.detectedRobotId(),
+                probe.hardwareSerial(),
+                "");
+        emit.accept("Target confirmed: " + probe.intendedRobotId() + " @ " + probe.host());
+
+        RobotBootstrapper bootstrapper =
+            customBootstrapper != null ? customBootstrapper : new RobotBootstrapper();
+        RobotBootstrapper.BootstrapResult res =
+            bootstrapper.bootstrap(
+                probe.intendedRobotId(),
+                robot,
+                deployer,
+                sshKeyPath,
+                skipSshKey,
+                stablePackageZip,
+                forceDeploy,
+                line -> {
+                  attempt.recordOutput(line);
+                  emit.accept(line);
+                },
+                (reached, detail) ->
+                    box[0] =
+                        setupStore.advanceVerifiedStep(
+                            box[0],
+                            reached,
+                            RobotSetupStateStore.SessionStatus.IN_PROGRESS,
+                            detail,
+                            probe.intendedRobotId(),
+                            "",
+                            ""));
+        String seededVer =
+            res.seededStableStamp() != null
+                ? res.seededStableStamp().packageName() + " git=" + res.seededStableStamp().gitSha()
+                : "";
+        knownRobotName = res.robotId();
+        attempt.setObservedRobot(res.robotId());
+        if (!seededVer.isBlank()) {
+          attempt.setObservedVersion(seededVer);
+        }
+        if (res.heartbeatConfirmed()) {
+          keepTargetHost = true;
+          missingHeartbeatDetected = false;
+          String doneMsg = "Setup complete and DISABLED heartbeat verified for " + res.robotId();
+          session =
+              setupStore.advanceVerifiedStep(
+                  box[0],
+                  RobotSetupStateStore.SetupStep.HEARTBEAT_VERIFIED,
+                  RobotSetupStateStore.SessionStatus.COMPLETE,
+                  doneMsg,
+                  res.robotId(),
+                  res.hardwareSerial(),
+                  seededVer);
+          applyDrivingVerification(true, "unknown", "", null);
+          attempt.finish(AttemptJournal.AttemptResult.SUCCESS, "0", doneMsg);
+          emit.accept(doneMsg);
+          recordUserAlert("INFO", "Initialize Robot Complete", doneMsg);
+        } else {
+          keepTargetHost = true;
+          missingHeartbeatDetected = true;
+          String unvMsg =
+              PostRestartVerifier.UNVERIFIED_PREFIX
+                  + ": setup finished for "
+                  + res.robotId()
+                  + " but DISABLED heartbeat is still pending.";
+          session =
+              setupStore.advanceVerifiedStep(
+                  box[0],
+                  box[0].lastVerifiedStep(),
+                  RobotSetupStateStore.SessionStatus.COMPLETE_UNVERIFIED,
+                  unvMsg,
+                  res.robotId(),
+                  res.hardwareSerial(),
+                  seededVer);
+          applyDrivingVerification(false, "unknown", "", null);
+          attempt.finish(AttemptJournal.AttemptResult.INSTALLED_NOT_VERIFIED, "UNVERIFIED", unvMsg);
+          emit.accept(unvMsg);
+          recordUserAlert("WARN", "Initialize Robot — Not Verified", unvMsg);
+        }
+        return session;
+      } catch (Exception ex) {
+        String msg = sanitizeSetupError(ex);
+        emit.accept("ERROR: " + msg);
+        Optional<RobotSetupStateStore.SetupSession> cur = setupStore.load();
+        if (cur.isPresent()) {
+          session =
+              setupStore.advanceVerifiedStep(
+                  cur.get(),
+                  cur.get().lastVerifiedStep(),
+                  RobotSetupStateStore.SessionStatus.FAILED,
+                  msg,
+                  "",
+                  "",
+                  "");
+        } else {
+          session =
+              setupStore.startOrResume(
+                  robotId != null ? robotId.trim() : "",
+                  host != null ? host.trim() : "",
+                  robot.controllerPlatform(),
+                  pkgStr,
+                  RobotSetupStateStore.SessionStatus.FAILED,
+                  msg,
+                  autoDeployPaused.get(),
+                  autoDeployWasPausedBefore);
+        }
+        attempt.finish(AttemptJournal.AttemptResult.FAILED, "ERROR", msg);
+        recordUserAlert("ERROR", "Initialize Robot Failed", msg);
+        return session;
+      } finally {
+        if (!keepTargetHost && prevHost != null && !prevHost.isBlank()) {
+          robot.preferHost(prevHost);
+        }
+        savingDetail = "";
+        setBusySyncing(false);
+        if (onDone != null && session != null) {
+          onDone.accept(session);
+        }
+      }
+    });
+  }
+
+  private static String sanitizeSetupError(Exception ex) {
+    String raw = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
+    return LocalFileSupport.sanitizeForSharing(
+            raw.replace('\r', ' ').replace('\n', ' '), System.getProperty("user.home", ""), "")
+        .trim();
+  }
+
+  /** Records setup cancellation without losing the last verified step; explains pause status. */
+  public RobotSetupStateStore.SetupSession recordSetupCancelled(
+      boolean pausedBefore, boolean stillPausedNow) {
+    String note = RobotSetupStateStore.cancellationExplanation(pausedBefore, stillPausedNow);
+    Optional<RobotSetupStateStore.SetupSession> existing = setupStore.load();
+    if (existing.isPresent()
+        && existing.get().status() == RobotSetupStateStore.SessionStatus.COMPLETE) {
+      return existing.get();
+    }
+    RobotSetupStateStore.SetupSession base =
+        existing.orElse(
+            new RobotSetupStateStore.SetupSession(
+                "",
+                activeHost(),
+                robotPlatform(),
+                "",
+                RobotSetupStateStore.SetupStep.NOT_STARTED,
+                RobotSetupStateStore.SessionStatus.PAUSED_CANCELLED,
+                "",
+                "",
+                "",
+                note,
+                clockMs.getAsLong(),
+                stillPausedNow,
+                pausedBefore));
+    RobotSetupStateStore.SetupSession saved =
+        setupStore.save(
+            new RobotSetupStateStore.SetupSession(
+                base.intendedRobotId(),
+                base.host(),
+                base.platform(),
+                base.stablePackagePath(),
+                base.lastVerifiedStep(),
+                RobotSetupStateStore.SessionStatus.PAUSED_CANCELLED,
+                base.detectedRobotId(),
+                base.hardwareSerial(),
+                base.seededVersion(),
+                note,
+                clockMs.getAsLong(),
+                stillPausedNow,
+                pausedBefore));
+    emitStatus();
+    return saved;
   }
 
   private void surfaceGroupedAlertsOnDisable() {
@@ -1700,6 +2097,7 @@ public final class TrayController implements Closeable {
     if (status == null || status.generation() == PackageDeployer.CodeGeneration.UNREACHABLE) {
       return;
     }
+    missingHeartbeatDetected = status.heartbeat() == null || !status.heartbeat().present();
     if (status.heartbeat() != null
         && status.heartbeat().present()
         && !status.heartbeat().robotId().isBlank()) {

@@ -731,6 +731,45 @@ public final class FluxTrayMain {
             robotId,
             robot,
             stablePkg != null ? stablePkg.getFileName().toString() : "");
+    return executeBootstrapWith(
+        robotId,
+        stablePkg,
+        sshKey,
+        skipSshKey,
+        force,
+        robot,
+        deployer,
+        bootstrapper,
+        resolveStateDir(cmd),
+        attempt,
+        clockMs);
+  }
+
+  static int executeBootstrapWith(
+      String robotId,
+      Path stablePkg,
+      Path sshKey,
+      boolean skipSshKey,
+      boolean force,
+      RobotFileOps robot,
+      PackageDeployer deployer,
+      RobotBootstrapper bootstrapper,
+      Path stateDir,
+      AttemptJournal.AttemptHandle attempt,
+      LongSupplier clockMs)
+      throws IOException {
+    RobotSetupStateStore setupStore = new RobotSetupStateStore(stateDir, clockMs);
+    RobotSetupStateStore.SetupSession[] setupSession = {
+      setupStore.startOrResume(
+          robotId,
+          robot.activeHost(),
+          robot.controllerPlatform(),
+          stablePkg != null ? stablePkg.toAbsolutePath().toString() : "",
+          RobotSetupStateStore.SessionStatus.IN_PROGRESS,
+          "Running --bootstrap-roborio in console.",
+          false,
+          false)
+    };
     RobotBootstrapper.BootstrapResult res;
     try {
       res =
@@ -746,18 +785,51 @@ public final class FluxTrayMain {
                 attempt.recordOutput(line);
                 System.out.println(line);
                 System.out.flush();
-              });
+              },
+              (reached, detail) ->
+                  setupSession[0] =
+                      setupStore.advanceVerifiedStep(
+                          setupSession[0],
+                          reached,
+                          RobotSetupStateStore.SessionStatus.IN_PROGRESS,
+                          detail,
+                          robotId,
+                          "",
+                          ""));
       attempt.setObservedRobot(res.robotId());
+      String seededVer = "";
       if (res.seededStableStamp() != null) {
-        attempt.setObservedVersion(
-            res.seededStableStamp().packageName() + " git=" + res.seededStableStamp().gitSha());
+        seededVer =
+            res.seededStableStamp().packageName() + " git=" + res.seededStableStamp().gitSha();
+        attempt.setObservedVersion(seededVer);
       }
       if (res.heartbeatConfirmed()) {
+        setupSession[0] =
+            setupStore.advanceVerifiedStep(
+                setupSession[0],
+                RobotSetupStateStore.SetupStep.HEARTBEAT_VERIFIED,
+                RobotSetupStateStore.SessionStatus.COMPLETE,
+                "Bootstrap complete and DISABLED heartbeat confirmed for " + res.robotId(),
+                res.robotId(),
+                res.hardwareSerial(),
+                seededVer);
         attempt.finish(
             AttemptJournal.AttemptResult.SUCCESS,
             "0",
             "Bootstrap complete and DISABLED heartbeat confirmed for " + res.robotId());
       } else {
+        setupSession[0] =
+            setupStore.advanceVerifiedStep(
+                setupSession[0],
+                setupSession[0].lastVerifiedStep(),
+                RobotSetupStateStore.SessionStatus.COMPLETE_UNVERIFIED,
+                PostRestartVerifier.UNVERIFIED_PREFIX
+                    + ": bootstrap finished for "
+                    + res.robotId()
+                    + " but heartbeat is still pending.",
+                res.robotId(),
+                res.hardwareSerial(),
+                seededVer);
         attempt.finish(
             AttemptJournal.AttemptResult.INSTALLED_NOT_VERIFIED,
             "0",
@@ -767,6 +839,14 @@ public final class FluxTrayMain {
                 + " but heartbeat is still pending.");
       }
     } catch (Exception ex) {
+      setupStore.advanceVerifiedStep(
+          setupSession[0],
+          setupSession[0].lastVerifiedStep(),
+          RobotSetupStateStore.SessionStatus.FAILED,
+          ex.getMessage(),
+          "",
+          "",
+          "");
       attempt.finish(AttemptJournal.AttemptResult.FAILED, "1", ex.getMessage());
       throw ex;
     }

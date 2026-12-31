@@ -448,6 +448,7 @@ final class TrayMenuActionsTest {
             "LocalFileSupport.java",
             "AttemptJournal.java",
             "AlertGrouper.java",
+            "RobotSetupStateStore.java",
             "ProblemReportStore.java",
             "RunReceiptStore.java",
             "PostRestartVerifier.java",

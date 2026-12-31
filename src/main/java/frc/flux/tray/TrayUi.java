@@ -430,12 +430,79 @@ public final class TrayUi {
                 controller.submitSwitchToStableConfig();
               }
             });
+    Path runningJarPath = ReleaseVersionHelper.resolveRunningJarPath().orElse(null);
+    CheckboxMenuItem pauseItem = new CheckboxMenuItem("Pause Update Checking", false);
+    java.util.function.Consumer<Boolean> setAutoDeployPausedUi =
+        paused -> {
+          autoDeployPaused.set(paused);
+          pauseItem.setState(paused);
+        };
+    Path defaultBrowseDir =
+        (runningJarPath != null && runningJarPath.getParent() != null)
+            ? runningJarPath.getParent()
+            : hubDir;
+    AtomicReference<RobotSetupDialog> setupDialogRef = new AtomicReference<>();
+    Runnable openSetupDialog =
+        () ->
+            runOnEdt(() -> {
+              RobotSetupDialog existing = setupDialogRef.get();
+              if (existing != null && existing.isOpen()) {
+                existing.showAndPauseAutoDeploy();
+                return;
+              }
+              Path defaultStable = findDefaultStablePackage(defaultBrowseDir, hubDir);
+              RobotSetupDialog created =
+                  new RobotSetupDialog(
+                      controller,
+                      runningJarPath,
+                      stateDir,
+                      defaultStable,
+                      defaultBrowseDir,
+                      setAutoDeployPausedUi,
+                      controller::recordUserAlert);
+              setupDialogRef.set(created);
+              created.showAndPauseAutoDeploy();
+            });
+    Runnable openCheckLaptop =
+        () ->
+            runOnEdt(() -> {
+              var found = TrayBootstrapConsole.findLaptopCheckLauncher(runningJarPath, hubDir);
+              if (TrayBootstrapConsole.isWindows() && found.isPresent()) {
+                try {
+                  TrayBootstrapConsole.launchLaptopCheckInWindowsConsole(found.get());
+                  return;
+                } catch (Exception ex) {
+                  controller.recordUserAlert(
+                      "ERROR",
+                      "Check Laptop Failed",
+                      "Could not launch checker: " + ex.getMessage());
+                }
+              }
+              String loc =
+                  found.isPresent()
+                      ? found.get().toString()
+                      : "C:\\Flux10413\\" + TrayBootstrapConsole.LAPTOP_CHECK_LAUNCHER_NAME;
+              TrayDialogs.showCopyableText(
+                  "Check or Repair This Laptop",
+                  "Double-click "
+                      + TrayBootstrapConsole.LAPTOP_CHECK_LAUNCHER_NAME
+                      + " (with setup-ct-laptop.ps1 in the same folder) to check or repair this"
+                      + " Windows laptop without Java or a source checkout:\n\n"
+                      + loc
+                      + "\n");
+            });
     Runnable openProblemReport =
         () -> runOnEdt(() -> RobotStatusWindow.showProblemReportDialog(controller, hubDir));
     runOnEdt(() ->
         windowRef.set(
             new RobotStatusWindow(
-                controller, logFile, confirmResetSettings, confirmRestore, openProblemReport)));
+                controller,
+                logFile,
+                confirmResetSettings,
+                confirmRestore,
+                openProblemReport,
+                openSetupDialog,
+                openCheckLaptop)));
 
     scheduler.scheduleWithFixedDelay(
         () -> {
@@ -451,7 +518,6 @@ public final class TrayUi {
         TimeUnit.SECONDS);
 
     boolean autoUpdateEnabled = FluxTrayMain.isAutoUpdateEnabled(cmd);
-    Path runningJarPath = ReleaseVersionHelper.resolveRunningJarPath().orElse(null);
     if (autoUpdateEnabled && runningJarPath != null) {
       String updateRepo =
           cmd.optionOrDefault("--update-repo", GitHubReleaseUpdater.resolveDefaultRepo());
@@ -486,12 +552,14 @@ public final class TrayUi {
         buildCodeMenu(
             codeDir,
             hubDir,
-            stateDir,
             runningJarPath,
             controller,
             autoDeployPaused,
+            pauseItem,
             cmd.hasFlag("--supervised-auto-apply"),
             confirmRestore,
+            openSetupDialog,
+            openCheckLaptop,
             notify);
     Menu configMenu = new Menu("Config");
     AtomicReference<List<String>> cachedOverlays = new AtomicReference<>(List.of());
@@ -588,12 +656,14 @@ public final class TrayUi {
   private static Menu buildCodeMenu(
       Path codeDir,
       Path hubDir,
-      Path stateDir,
       Path runningJarPath,
       TrayController controller,
       AtomicBoolean autoDeployPaused,
+      CheckboxMenuItem pauseItem,
       boolean initialSupervisedAuto,
       Runnable confirmRestore,
+      Runnable openSetupDialog,
+      Runnable openCheckLaptop,
       DriveWatcher.NotificationSink notify) {
     Menu codeMenu = new Menu("Code (Advanced)");
     Path browseDir =
@@ -625,7 +695,6 @@ public final class TrayUi {
     MenuItem restoreItem = new MenuItem("Restore STABLE...");
     restoreItem.addActionListener(e -> confirmRestore.run());
 
-    CheckboxMenuItem pauseItem = new CheckboxMenuItem("Pause Update Checking", false);
     pauseItem.addItemListener(e -> {
       boolean paused = e.getStateChange() == ItemEvent.SELECTED;
       autoDeployPaused.set(paused);
@@ -656,23 +725,10 @@ public final class TrayUi {
     });
 
     MenuItem initItem = new MenuItem("Initialize Robot...");
-    initItem.addActionListener(e ->
-        runOnEdt(() -> {
-          Path defaultStable = findDefaultStablePackage(browseDir, hubDir);
-          TrayDialogs.promptInitializeRobot(controller.activeHost(), defaultStable, browseDir)
-              .ifPresent(input -> {
-                autoDeployPaused.set(true);
-                pauseItem.setState(true);
-                controller.setAutoDeployPaused(true);
-                handleInitializeRobot(
-                    runningJarPath,
-                    controller.robotPlatform(),
-                    stateDir,
-                    controller.attemptJournal(),
-                    input,
-                    notify);
-              });
-        }));
+    initItem.addActionListener(e -> openSetupDialog.run());
+
+    MenuItem checkLaptopItem = new MenuItem("Check or Repair Laptop...");
+    checkLaptopItem.addActionListener(e -> openCheckLaptop.run());
 
     codeMenu.add(deployItem);
     codeMenu.add(rollbackMenu);
@@ -680,65 +736,10 @@ public final class TrayUi {
     codeMenu.add(restoreItem);
     codeMenu.addSeparator();
     codeMenu.add(initItem);
+    codeMenu.add(checkLaptopItem);
     codeMenu.add(pauseItem);
     codeMenu.add(autoApplyItem);
     return codeMenu;
-  }
-
-  private static void handleInitializeRobot(
-      Path runningJarPath,
-      String platform,
-      Path stateDir,
-      AttemptJournal journal,
-      TrayDialogs.BootstrapInput input,
-      DriveWatcher.NotificationSink notify) {
-    Path displayJar = runningJarPath != null ? runningJarPath : Path.of("FluxTray.jar");
-    Path javaExe = UpdateSwapLauncher.resolveJavaExecutable(false);
-    try {
-      if (TrayBootstrapConsole.isWindows() && runningJarPath != null) {
-        TrayBootstrapConsole.launchInWindowsConsole(
-            runningJarPath,
-            input.robotId(),
-            input.host(),
-            platform,
-            input.stablePackageZip(),
-            stateDir);
-        notify.notify(
-            "INFO",
-            "Initialize Robot",
-            "Opened console window for "
-                + input.robotId()
-                + " ("
-                + input.host()
-                + "). Update checking paused; uncheck Pause Update Checking when done.");
-        return;
-      }
-      String cmd =
-          TrayBootstrapConsole.formatDisplayCommand(
-              javaExe,
-              displayJar,
-              input.robotId(),
-              input.host(),
-              platform,
-              input.stablePackageZip());
-      TrayDialogs.showCopyableText(
-          "Initialize Robot — Run in Terminal",
-          "Run this command in a terminal so SSH can prompt for a password:\n\n" + cmd + "\n");
-    } catch (Exception ex) {
-      if (journal != null) {
-        AttemptJournal.AttemptHandle failed =
-            journal.startAttempt(
-                AttemptJournal.AttemptKind.INITIALIZE,
-                input.robotId(),
-                platform,
-                input.stablePackageZip() != null
-                    ? input.stablePackageZip().getFileName().toString()
-                    : "",
-                "Launch Initialize Robot console");
-        failed.finish(AttemptJournal.AttemptResult.FAILED, "LAUNCH_ERROR", ex.getMessage());
-      }
-      notify.notify("ERROR", "Initialize Robot Failed", ex.getMessage());
-    }
   }
 
   private static void populateRollbackMenu(

@@ -189,7 +189,9 @@ public final class FluxTrayTest {
                   ::testFmsPitSyncTiedTimestampsIdentityMatchEvidenceVerifyAndZeroDup,
               TrayPracticeUxTest::testTrayUx09PlainPresetsSpeedCapsVerificationAndResetVsRestore,
               TrayPracticeUxTest::testTrayUx10FindRunMetadataAndRetryOnlyMissing,
-              TrayPracticeUxTest::testTrayUx12AlertGroupingDisableSurfaceAndMicLevelCheck);
+              TrayPracticeUxTest::testTrayUx12AlertGroupingDisableSurfaceAndMicLevelCheck,
+              TraySetupAndLaptopTest::testTrayUx07StandaloneLaptopLauncherAndPs51Contract,
+              TraySetupAndLaptopTest::testTrayUx08GuidedSetupTargetGuardCancellationAndPersistence);
       int ran = 0;
       for (RunnableTest suite : suites) {
         suite.run();

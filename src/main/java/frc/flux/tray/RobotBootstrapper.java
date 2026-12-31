@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 /**
@@ -111,8 +112,37 @@ public final class RobotBootstrapper {
       boolean forceDeploy,
       Consumer<String> progress)
       throws IOException {
+    return bootstrap(
+        rawRobotId,
+        robot,
+        deployer,
+        sshPrivateKeyPath,
+        skipSshKey,
+        stablePackageZip,
+        forceDeploy,
+        progress,
+        null);
+  }
+
+  /**
+   * Bootstraps a controller while emitting progress lines and structured verified-step callbacks
+   * right after each milestone succeeds.
+   */
+  public BootstrapResult bootstrap(
+      String rawRobotId,
+      RobotFileOps robot,
+      PackageDeployer deployer,
+      Path sshPrivateKeyPath,
+      boolean skipSshKey,
+      Path stablePackageZip,
+      boolean forceDeploy,
+      Consumer<String> progress,
+      BiConsumer<RobotSetupStateStore.SetupStep, String> onStepVerified)
+      throws IOException {
     Objects.requireNonNull(robot, "robot must not be null");
     Consumer<String> emit = progress != null ? progress : msg -> {};
+    BiConsumer<RobotSetupStateStore.SetupStep, String> emitStep =
+        onStepVerified != null ? onStepVerified : (s, m) -> {};
     String robotId = normalizeAndValidateRobotId(rawRobotId);
     RobotFileOps recoveryOps = robot.forRecoveryRestore();
     int totalSteps = (stablePackageZip != null) ? 6 : 5;
@@ -163,6 +193,9 @@ public final class RobotBootstrapper {
         emit.accept("    SSH key installed and verified.");
       }
       sshKeyInstalled = true;
+      emitStep.accept(
+          RobotSetupStateStore.SetupStep.SSH_KEY_VERIFIED,
+          usedInteractive ? "SSH key installed interactively and verified." : "SSH key verified.");
     } else {
       emit.accept("[" + step + "/" + totalSteps + "] Skipping SSH key setup (--skip-ssh-key).");
     }
@@ -180,10 +213,14 @@ public final class RobotBootstrapper {
             + "...");
     recoveryOps.assertRobotDisabledForTransfer("bootstrapRoboRio:" + robotId);
     recoveryOps.writeRemoteText(FluxContracts.ROBOT_IDENTITY_FILENAME, robotId + "\n");
+    emitStep.accept(
+        RobotSetupStateStore.SetupStep.IDENTITY_WRITTEN,
+        "Wrote " + FluxContracts.ROBOT_IDENTITY_FILENAME + " = " + robotId);
 
     step++;
     emit.accept("[" + step + "/" + totalSteps + "] Restarting robot code...");
     recoveryOps.restartRobotCode();
+    emitStep.accept(RobotSetupStateStore.SetupStep.RESTARTED, "Restarted robot code.");
 
     step++;
     emit.accept(
@@ -216,10 +253,17 @@ public final class RobotBootstrapper {
               + "...");
       Objects.requireNonNull(deployer, "deployer must not be null when --package is provided");
       seededStamp = deployer.deployPackage(stablePackageZip, recoveryOps, forceDeploy);
-      if (!heartbeatConfirmed) {
-        emit.accept("    Waiting for " + robotId + " DISABLED heartbeat after package restart...");
-        heartbeatConfirmed = waitForMatchingDisabledHeartbeat(recoveryOps, robotId, emit);
-      }
+      emitStep.accept(
+          RobotSetupStateStore.SetupStep.STABLE_SEEDED,
+          "Seeded " + seededStamp.packageName() + " git=" + seededStamp.gitSha());
+      emit.accept("    Waiting for " + robotId + " DISABLED heartbeat after package restart...");
+      heartbeatConfirmed = waitForMatchingDisabledHeartbeat(recoveryOps, robotId, emit);
+    }
+
+    if (heartbeatConfirmed) {
+      emitStep.accept(
+          RobotSetupStateStore.SetupStep.HEARTBEAT_VERIFIED,
+          "Heartbeat confirmed DISABLED for " + robotId + ".");
     }
 
     step++;

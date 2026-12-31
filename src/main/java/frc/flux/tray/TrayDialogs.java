@@ -89,7 +89,7 @@ final class TrayDialogs {
     return withAnchor(anchor -> chooseFluxPkg(anchor, title, initialDir));
   }
 
-  private static Optional<Path> chooseFluxPkg(Component parent, String title, Path initialDir) {
+  static Optional<Path> chooseFluxPkg(Component parent, String title, Path initialDir) {
     JFileChooser chooser = new JFileChooser(existingDir(initialDir).toFile());
     chooser.setDialogTitle(title);
     chooser.setFileSelectionMode(JFileChooser.FILES_ONLY);
