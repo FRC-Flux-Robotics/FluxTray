@@ -19,6 +19,7 @@ param(
   [switch]$SkipGradleWarm,
   [switch]$IncludeSourceCheckout,
   [switch]$CheckOnly,
+  [switch]$PreferHub,
   [string]$OnlyChecks = "",
   [string]$FailedChecksFile = "",
   [string]$ReportPointerFile = "",
@@ -116,6 +117,51 @@ function Test-SameFilePath([string]$PathA, [string]$PathB) {
   } catch {
     return $false
   }
+}
+
+function Test-SameFileHash([string]$PathA, [string]$PathB) {
+  if ([string]::IsNullOrWhiteSpace($PathA) -or [string]::IsNullOrWhiteSpace($PathB)) { return $false }
+  if (Test-SameFilePath $PathA $PathB) { return $true }
+  try {
+    $itemA = Get-Item -LiteralPath $PathA -ErrorAction Stop
+    $itemB = Get-Item -LiteralPath $PathB -ErrorAction Stop
+    if ($itemA.Length -ne $itemB.Length) { return $false }
+    $hashA = (Get-FileHash -LiteralPath $PathA -Algorithm SHA256 -ErrorAction Stop).Hash
+    $hashB = (Get-FileHash -LiteralPath $PathB -Algorithm SHA256 -ErrorAction Stop).Hash
+    return [string]::Equals($hashA, $hashB, [System.StringComparison]::OrdinalIgnoreCase)
+  } catch {
+    return $false
+  }
+}
+
+function Select-StagedSourceFile([string]$HubPath, [string]$SiblingPath, [string]$DestPath, [string]$FileName) {
+  $hasHub = (-not [string]::IsNullOrWhiteSpace($HubPath)) -and (Test-Path -LiteralPath $HubPath)
+  $hasSibling = (-not [string]::IsNullOrWhiteSpace($SiblingPath)) -and (Test-Path -LiteralPath $SiblingPath)
+  $hasDest = (-not [string]::IsNullOrWhiteSpace($DestPath)) -and (Test-Path -LiteralPath $DestPath)
+  if ($PreferHub -and $hasHub) {
+    if ($hasDest -and (Test-SameFileHash $HubPath $DestPath)) { return $DestPath }
+    return $HubPath
+  }
+  # A script launched from USB/staging (or Drive Hub directly, outside InstallDir) beats a stale Hub.
+  if ($hasSibling -and (-not (Test-SameFilePath $SiblingPath $DestPath))) {
+    if ($hasDest -and (Test-SameFileHash $SiblingPath $DestPath)) { return $DestPath }
+    return $SiblingPath
+  }
+  if ($hasHub -and $hasDest) {
+    if (Test-SameFileHash $HubPath $DestPath) { return $DestPath }
+    try {
+      $hubUtc = (Get-Item -LiteralPath $HubPath -ErrorAction Stop).LastWriteTimeUtc
+      $destUtc = (Get-Item -LiteralPath $DestPath -ErrorAction Stop).LastWriteTimeUtc
+      if ($destUtc -gt $hubUtc) {
+        Write-Host ("  [INFO] Keeping newer local {0} ({1:u}) over older Drive Hub copy ({2:u}); pass -PreferHub to overwrite from Drive." -f $FileName, $destUtc, $hubUtc) -ForegroundColor Yellow
+        return $DestPath
+      }
+    } catch { }
+    return $HubPath
+  }
+  if ($hasHub) { return $HubPath }
+  if ($hasDest) { return $DestPath }
+  return $null
 }
 
 function Reconcile-InterruptedSetupAttempts {
@@ -449,14 +495,7 @@ try {
   if (Should-RunCheck "fluxtray_jar") {
     $hubTray = Join-Path $HubDir "FluxTray.jar"
     $localSiblingTray = Join-Path $scriptRootDir "FluxTray.jar"
-    $srcTray = $null
-    if (Test-Path $hubTray) {
-      $srcTray = $hubTray
-    } elseif (Test-Path $localSiblingTray) {
-      $srcTray = $localSiblingTray
-    } elseif (Test-Path $dstTray) {
-      $srcTray = $dstTray
-    }
+    $srcTray = Select-StagedSourceFile $hubTray $localSiblingTray $dstTray "FluxTray.jar"
 
     if (-not $srcTray) {
       Add-CheckResult "fluxtray_jar" "REQUIRED" "FAIL" "FluxTray.jar" "Missing in $HubDir, $scriptRootDir, and $InstallDir." "Mount Google Drive FLUX-10413-Hub or copy FluxTray.jar from the mentor USB stick into $InstallDir, then retry." $false
@@ -491,13 +530,8 @@ try {
 
     if (-not $CheckOnly) {
       foreach ($helperName in @("setup-ct-laptop.ps1", "check-laptop.cmd")) {
-        $hSrc = $null
-        if (Test-Path (Join-Path $HubDir $helperName)) {
-          $hSrc = Join-Path $HubDir $helperName
-        } elseif (Test-Path (Join-Path $scriptRootDir $helperName)) {
-          $hSrc = Join-Path $scriptRootDir $helperName
-        }
         $hDst = Join-Path $InstallDir $helperName
+        $hSrc = Select-StagedSourceFile (Join-Path $HubDir $helperName) (Join-Path $scriptRootDir $helperName) $hDst $helperName
         if ($hSrc -and -not (Test-SameFilePath $hSrc $hDst)) {
           try { Copy-Item $hSrc $hDst -Force } catch { }
         }
@@ -610,16 +644,24 @@ try {
   $dstStable = Join-Path $InstallDir "STABLE_v2027.1.0_roborio-2026_fluxpkg.zip"
   if (Should-RunCheck "stable_package") {
     $stableCandidate = $null
-    if ($hubExists) {
+    if ((-not $PreferHub) -and (-not (Test-SameFilePath $scriptRootDir $InstallDir))) {
+      $stableCandidate = Get-ChildItem -Path $scriptRootDir -Filter "STABLE_*_fluxpkg.zip" -File -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTimeUtc -Descending |
+        Select-Object -First 1
+    }
+    if (-not $stableCandidate -and $hubExists) {
       $stableCandidate = Get-ChildItem -Path $HubDir -Filter "STABLE_*_fluxpkg.zip" -File -ErrorAction SilentlyContinue |
-        Sort-Object LastWriteTime -Descending |
+        Sort-Object LastWriteTimeUtc -Descending |
         Select-Object -First 1
     }
     if ($stableCandidate) {
       $dstStable = Join-Path $InstallDir $stableCandidate.Name
-      if (-not $CheckOnly -and -not (Test-SameFilePath $stableCandidate.FullName $dstStable)) {
+      $stableHubPath = if ($hubExists) { Join-Path $HubDir $stableCandidate.Name } else { "" }
+      $stableSiblingPath = Join-Path $scriptRootDir $stableCandidate.Name
+      $chosenStable = Select-StagedSourceFile $stableHubPath $stableSiblingPath $dstStable $stableCandidate.Name
+      if ($chosenStable -and (-not $CheckOnly) -and (-not (Test-SameFilePath $chosenStable $dstStable))) {
         try {
-          Copy-Item $stableCandidate.FullName $dstStable -Force
+          Copy-Item $chosenStable $dstStable -Force
           Add-CheckResult "stable_package" "OPTIONAL" "PASS" "STABLE Robot Package" "Staged $($stableCandidate.Name) into $InstallDir." "" $false
         } catch {
           Add-CheckResult "stable_package" "OPTIONAL" "WARN" "STABLE Robot Package" "Could not copy $($stableCandidate.Name): $($_.Exception.Message)" "Confirm write access to $InstallDir and retry." $false

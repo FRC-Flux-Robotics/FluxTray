@@ -108,6 +108,24 @@ final class TraySetupAndLaptopTest {
     assertTrue(
         ps1.contains("\"check-laptop.cmd\"") && ps1.contains("\"setup-ct-laptop.ps1\""),
         "Stages both launcher and script into InstallDir");
+    assertTrue(
+        ps1.contains("[switch]$PreferHub")
+            && ps1.contains("function Select-StagedSourceFile(")
+            && ps1.contains("function Test-SameFileHash(")
+            && ps1.contains("Keeping newer local"),
+        "Staging avoids silently downgrading local/USB builds from a stale Drive Hub");
+    int selStart = ps1.indexOf("function Select-StagedSourceFile(");
+    int siblingIdx = ps1.indexOf("if ($hasSibling -and", selStart);
+    int hubDestIdx = ps1.indexOf("if ($hasHub -and $hasDest)", selStart);
+    int utcIdx = ps1.indexOf("if ($destUtc -gt $hubUtc)", selStart);
+    assertTrue(
+        selStart >= 0 && siblingIdx > selStart && hubDestIdx > siblingIdx && utcIdx > hubDestIdx,
+        "Sibling USB/staging file beats Hub, and newer local file beats older Hub");
+    assertTrue(
+        ps1.contains("Select-StagedSourceFile $hubTray $localSiblingTray $dstTray")
+            && ps1.contains("Select-StagedSourceFile $stableHubPath $stableSiblingPath $dstStable"),
+        "Both FluxTray.jar and STABLE package use Select-StagedSourceFile");
+    assertTrue(!ps1.contains(" ?? ") && !ps1.contains("?."), "No PS 7 null-coalescing operators");
 
     Path temp = createTempDir("fluxtray-ux07-");
     Files.createDirectories(temp.resolve("app"));
