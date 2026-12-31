@@ -74,8 +74,13 @@ final class RobotStatusWindow {
   private final JList<String> runList = new JList<>(runListModel);
   private final JTextArea receiptArea = new JTextArea(10, 68);
   private final JTextArea settingsArea = new JTextArea(12, 68);
-  private final JTextArea updatesArea = new JTextArea(12, 68);
+  private final JTextArea laptopUpdateArea = new JTextArea(10, 68);
+  private final JTextArea updatesArea = new JTextArea(10, 68);
   private final JTextArea attemptsArea = new JTextArea(12, 68);
+  private final JButton checkLaptopUpdateBtn = new JButton("Check Now");
+  private final JButton stageLaptopUpdateBtn = new JButton("Download & Stage");
+  private final JButton installLaptopUpdateBtn = new JButton("Install & Restart...");
+  private final JButton recoverLaptopBackupBtn = new JButton("Recover Previous Version...");
   private final JButton applyStagedBtn = new JButton("Review & Apply Staged Update...");
   private final JButton dismissStagedBtn = new JButton("Dismiss Staged");
   private final JButton openArchiveBtn = new JButton("Open Archive");
@@ -168,6 +173,7 @@ final class RobotStatusWindow {
 
     configureReadOnly(receiptArea);
     configureReadOnly(settingsArea);
+    configureReadOnly(laptopUpdateArea);
     configureReadOnly(updatesArea);
     configureReadOnly(attemptsArea);
 
@@ -258,8 +264,26 @@ final class RobotStatusWindow {
     settingsPanel.add(settingsBtns, BorderLayout.SOUTH);
     tabs.addTab("Driving Settings", settingsPanel);
 
-    JPanel updatesPanel = new JPanel(new BorderLayout(6, 6));
-    updatesPanel.add(new JScrollPane(updatesArea), BorderLayout.CENTER);
+    JPanel laptopUpdatePanel = new JPanel(new BorderLayout(4, 4));
+    laptopUpdatePanel.setBorder(BorderFactory.createTitledBorder("This laptop — FluxTray app"));
+    laptopUpdatePanel.add(new JScrollPane(laptopUpdateArea), BorderLayout.CENTER);
+    JPanel laptopUpdateBtns = new JPanel(new FlowLayout(FlowLayout.LEFT));
+    stageLaptopUpdateBtn.setEnabled(false);
+    installLaptopUpdateBtn.setEnabled(false);
+    recoverLaptopBackupBtn.setEnabled(false);
+    checkLaptopUpdateBtn.addActionListener(e -> controller.submitCheckLaptopUpdate(true, st -> {}));
+    stageLaptopUpdateBtn.addActionListener(e -> controller.submitStageLaptopUpdate(true, st -> {}));
+    installLaptopUpdateBtn.addActionListener(e -> confirmInstallLaptopUpdate());
+    recoverLaptopBackupBtn.addActionListener(e -> confirmRecoverLaptopBackup());
+    laptopUpdateBtns.add(checkLaptopUpdateBtn);
+    laptopUpdateBtns.add(stageLaptopUpdateBtn);
+    laptopUpdateBtns.add(installLaptopUpdateBtn);
+    laptopUpdateBtns.add(recoverLaptopBackupBtn);
+    laptopUpdatePanel.add(laptopUpdateBtns, BorderLayout.SOUTH);
+
+    JPanel robotUpdatePanel = new JPanel(new BorderLayout(4, 4));
+    robotUpdatePanel.setBorder(BorderFactory.createTitledBorder("Robot code — Drive & packages"));
+    robotUpdatePanel.add(new JScrollPane(updatesArea), BorderLayout.CENTER);
     JPanel updateBtns = new JPanel(new FlowLayout(FlowLayout.LEFT));
     applyStagedBtn.setEnabled(false);
     dismissStagedBtn.setEnabled(false);
@@ -280,7 +304,13 @@ final class RobotStatusWindow {
     });
     updateBtns.add(applyStagedBtn);
     updateBtns.add(dismissStagedBtn);
-    updatesPanel.add(updateBtns, BorderLayout.SOUTH);
+    robotUpdatePanel.add(updateBtns, BorderLayout.SOUTH);
+
+    JSplitPane updatesSplit =
+        new JSplitPane(JSplitPane.VERTICAL_SPLIT, laptopUpdatePanel, robotUpdatePanel);
+    updatesSplit.setResizeWeight(0.54);
+    JPanel updatesPanel = new JPanel(new BorderLayout(6, 6));
+    updatesPanel.add(updatesSplit, BorderLayout.CENTER);
     tabs.addTab("Updates", updatesPanel);
 
     JPanel helpPanel = new JPanel(new BorderLayout(6, 6));
@@ -404,6 +434,14 @@ final class RobotStatusWindow {
     refreshRunList();
     setTextIfChanged(settingsArea, snap.drivingSettings().formatPlainSummary());
 
+    LaptopUpdateStateStore.LaptopUpdateView luv = snap.laptopUpdate();
+    boolean driving = controller.isDriving();
+    setTextIfChanged(laptopUpdateArea, luv.formatPlainSummary(System.currentTimeMillis()));
+    checkLaptopUpdateBtn.setEnabled(luv.canCheckNow(driving));
+    stageLaptopUpdateBtn.setEnabled(luv.canStageNow(driving));
+    installLaptopUpdateBtn.setEnabled(luv.canInstallNow());
+    recoverLaptopBackupBtn.setEnabled(luv.canRecoverBackupNow());
+
     currentStaged = snap.stagedChange();
     applyStagedBtn.setEnabled(currentStaged != null);
     dismissStagedBtn.setEnabled(currentStaged != null);
@@ -424,8 +462,7 @@ final class RobotStatusWindow {
           "No staged update waiting. Empty or partially synced folders never auto-apply or"
               + " auto-restore.\n");
     }
-    updatesArea.setText(ub.toString());
-    updatesArea.setCaretPosition(0);
+    setTextIfChanged(updatesArea, ub.toString());
 
     StringBuilder ab = new StringBuilder();
     ZoneId zone = ZoneId.systemDefault();
@@ -475,7 +512,86 @@ final class RobotStatusWindow {
     if (snap.missingHeartbeat()) {
       return "No robot heartbeat detected — open Initialize Robot for guided setup.";
     }
+    if (snap.laptopUpdate() != null) {
+      LaptopUpdateStateStore.RelaunchStatus rs = snap.laptopUpdate().state().relaunchStatus();
+      if (rs == LaptopUpdateStateStore.RelaunchStatus.FAILED_VERSION_MISMATCH
+          || rs == LaptopUpdateStateStore.RelaunchStatus.RECOVERY_FAILED) {
+        return "Laptop update or recovery did not verify — open Updates -> This laptop.";
+      }
+    }
     return snap.statusGuidance();
+  }
+
+  private void confirmInstallLaptopUpdate() {
+    if (controller.isDriving()) {
+      return;
+    }
+    LaptopUpdateStateStore.LaptopUpdateView luv =
+        controller.liveStatusSnapshot(System.currentTimeMillis()).laptopUpdate();
+    LaptopUpdateStateStore.StagedRelease staged = luv.state().staged();
+    if (!luv.canInstallNow() || staged == null) {
+      String reason =
+          staged == null
+              ? "No staged laptop update is ready. Click 'Download & Stage' while online first."
+              : ("Cannot install right now: " + luv.installBlockReason() + ".");
+      JOptionPane.showMessageDialog(
+          frame, reason, "Install Laptop Update", JOptionPane.INFORMATION_MESSAGE);
+      return;
+    }
+    String msg =
+        "Install FluxTray "
+            + staged.version()
+            + " (sha256="
+            + staged.shortSha()
+            + ") on THIS LAPTOP?\n\n"
+            + "Installed: "
+            + luv.state().installedVersion()
+            + "\nSource: "
+            + GitHubReleaseUpdater.formatAuthoritativeSource(luv.state().sourceRepo())
+            + "\n\nThis does NOT modify robot code. The current FluxTray.jar is backed up to"
+            + " FluxTray.jar.bak, the staged JAR is re-verified, and FluxTray will restart and"
+            + " verify on launch.";
+    int pick =
+        JOptionPane.showConfirmDialog(
+            frame,
+            msg,
+            "Install Laptop Update?",
+            JOptionPane.YES_NO_OPTION,
+            JOptionPane.WARNING_MESSAGE);
+    if (pick == JOptionPane.YES_OPTION && !controller.isDriving()) {
+      controller.submitInstallStagedLaptopUpdate(true);
+    }
+  }
+
+  private void confirmRecoverLaptopBackup() {
+    if (controller.isDriving()) {
+      return;
+    }
+    LaptopUpdateStateStore.LaptopUpdateView luv =
+        controller.liveStatusSnapshot(System.currentTimeMillis()).laptopUpdate();
+    if (!luv.canRecoverBackupNow()) {
+      String reason =
+          !luv.backupPresent()
+              ? "No FluxTray.jar.bak backup was found next to FluxTray.jar."
+              : ("Cannot recover backup right now: " + luv.installBlockReason() + ".");
+      JOptionPane.showMessageDialog(
+          frame, reason, "Recover Previous FluxTray Version", JOptionPane.INFORMATION_MESSAGE);
+      return;
+    }
+    String msg =
+        "Restore FluxTray.jar from FluxTray.jar.bak on THIS LAPTOP?\n\n"
+            + "This does NOT modify robot code. The backup JAR will be validated with"
+            + " --self-test before swapping, and FluxTray will restart and verify on launch.";
+    int pick =
+        JOptionPane.showConfirmDialog(
+            frame,
+            msg,
+            "Recover Previous FluxTray Version?",
+            JOptionPane.YES_NO_OPTION,
+            JOptionPane.WARNING_MESSAGE);
+    if (pick == JOptionPane.YES_OPTION && !controller.isDriving()) {
+      controller.submitRecoverLaptopUpdateBackup(true);
+    }
   }
 
   /** Opens the 2-click sanitized problem-report preview dialog (click 2 queues or saves USB). */

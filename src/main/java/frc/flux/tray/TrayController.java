@@ -96,7 +96,8 @@ public final class TrayController implements Closeable {
       List<AlertGrouper.AlertGroup> unresolvedAlerts,
       MultiMicAudioRecorder.MicLevelResult lastMicCheck,
       boolean missingHeartbeat,
-      RobotSetupStateStore.SetupSession setupSession) {}
+      RobotSetupStateStore.SetupSession setupSession,
+      LaptopUpdateStateStore.LaptopUpdateView laptopUpdate) {}
 
   /** Observer notified whenever tray status or preferred controller host changes. */
   @FunctionalInterface
@@ -135,6 +136,7 @@ public final class TrayController implements Closeable {
   private final ProblemReportStore problemReports;
   private final RunReceiptStore receiptStore;
   private final RobotSetupStateStore setupStore;
+  private final LaptopUpdateStateStore laptopUpdateStore;
   private final AlertGrouper alertGrouper = new AlertGrouper();
   private final AtomicBoolean micCheckQueued = new AtomicBoolean(false);
   private volatile boolean missingHeartbeatDetected = false;
@@ -156,6 +158,15 @@ public final class TrayController implements Closeable {
   private volatile ConfigSwitcher.SpeedCaps proposedDrivingCaps = null;
   private volatile String proposedDrivingDetail = "";
   private volatile MultiMicAudioRecorder.MicLevelResult lastMicCheck = null;
+  private volatile GitHubReleaseUpdater laptopUpdater = null;
+  private volatile Path laptopRunningJar = null;
+  private volatile List<String> laptopRelaunchArgs = List.of();
+  private volatile boolean laptopPreferJavaw = true;
+  private volatile boolean laptopAutoUpdateEnabled = false;
+  private volatile Runnable laptopOnRestartScheduled = null;
+  private volatile String cachedRunningJarSha = "";
+  private volatile LaptopUpdateStateStore.LaptopUpdateState cachedLaptopUpdateState = null;
+  private volatile String lastNotifiedStagedTag = null;
   private volatile long staleContactMs = DEFAULT_STALE_CONTACT_MS;
   private volatile long verifyTimeoutMs = PostRestartVerifier.DEFAULT_TIMEOUT_MS;
   private volatile long verifyPollIntervalMs = PostRestartVerifier.DEFAULT_POLL_INTERVAL_MS;
@@ -163,6 +174,7 @@ public final class TrayController implements Closeable {
   private final ExecutorService actionExecutor;
   private final ExecutorService audioStateExecutor;
   private final ExecutorService micCheckExecutor;
+  private final ExecutorService updateExecutor;
 
   public TrayController(
       RobotFileOps robot,
@@ -206,6 +218,12 @@ public final class TrayController implements Closeable {
           t.setDaemon(true);
           return t;
         });
+    this.updateExecutor =
+        Executors.newSingleThreadExecutor(r -> {
+          Thread t = new Thread(r, "fluxtray-update-worker");
+          t.setDaemon(true);
+          return t;
+        });
     this.audio.setErrorListener(
         msg -> recordBackgroundAlert("WARN", "FluxTray Audio Warning", msg));
     this.attemptJournal =
@@ -223,6 +241,7 @@ public final class TrayController implements Closeable {
             FluxTrayMain.resolveLaptopId());
     this.receiptStore = new RunReceiptStore(pullPipeline.stateDir(), this.clockMs);
     this.setupStore = new RobotSetupStateStore(pullPipeline.stateDir(), this.clockMs);
+    this.laptopUpdateStore = new LaptopUpdateStateStore(pullPipeline.stateDir(), this.clockMs);
     this.pullPipeline.setReceiptStore(this.receiptStore);
     this.attemptJournal.setTerminalListener(rec -> {
       if (rec.result() != AttemptJournal.AttemptResult.SUCCESS
@@ -252,6 +271,10 @@ public final class TrayController implements Closeable {
 
   public RobotSetupStateStore setupStore() {
     return setupStore;
+  }
+
+  public LaptopUpdateStateStore laptopUpdateStore() {
+    return laptopUpdateStore;
   }
 
   public boolean isMissingHeartbeatDetected() {
@@ -600,6 +623,7 @@ public final class TrayController implements Closeable {
       phase = CapturePhase.IDLE;
     }
     DriveWatcher dw = this.driveWatcher;
+    RobotSetupStateStore.SetupSession setupSession = setupStore.load().orElse(null);
     return new LiveStatusSnapshot(
         status,
         headline,
@@ -627,7 +651,784 @@ public final class TrayController implements Closeable {
         alertGrouper.unresolvedAlerts(),
         lastMicCheck,
         showMissingHb,
-        setupStore.load().orElse(null));
+        setupSession,
+        buildLaptopUpdateView(setupSession));
+  }
+
+  /** Configures the authoritative laptop-app updater, independent of robot-code Drive updates. */
+  public void configureLaptopUpdater(
+      GitHubReleaseUpdater updater,
+      Path runningJar,
+      List<String> relaunchArgs,
+      boolean preferJavaw,
+      boolean autoUpdateEnabled,
+      Runnable onRestartScheduled) {
+    this.laptopUpdater = updater;
+    this.laptopRunningJar = runningJar != null ? runningJar.toAbsolutePath().normalize() : null;
+    this.laptopRelaunchArgs = relaunchArgs != null ? List.copyOf(relaunchArgs) : List.of();
+    this.laptopPreferJavaw = preferJavaw;
+    this.laptopAutoUpdateEnabled = autoUpdateEnabled;
+    this.laptopOnRestartScheduled = onRestartScheduled;
+    this.cachedRunningJarSha = computeFileShaQuietly(this.laptopRunningJar);
+    this.cachedLaptopUpdateState =
+        laptopUpdateStore.loadOrInitial(currentAppVersion(), currentUpdateSourceRepo());
+  }
+
+  /** Returns an explanation if installing a laptop-app update is currently unsafe, else empty. */
+  public Optional<String> appUpdateInstallBlockReason() {
+    return appUpdateInstallBlockReason(false);
+  }
+
+  Optional<String> appUpdateInstallBlockReason(boolean ignoreSelfWorkerFlags) {
+    return appUpdateInstallBlockReason(ignoreSelfWorkerFlags, setupStore.load().orElse(null));
+  }
+
+  private Optional<String> appUpdateInstallBlockReason(
+      boolean ignoreSelfWorkerFlags, RobotSetupStateStore.SetupSession setup) {
+    if (lockout.isEnabled() || displayedEnabled.get()) {
+      return Optional.of("Robot is Enabled");
+    }
+    if (lockout.isFmsAttached() || displayedFms.get()) {
+      return Optional.of("Robot is attached to FMS");
+    }
+    if (audio.isRecording()) {
+      return Optional.of("Audio recording or post-disable debrief is active");
+    }
+    if (!ignoreSelfWorkerFlags && isBusySyncing()) {
+      return Optional.of("A robot transfer, pull, or setup is in progress");
+    }
+    if (micCheckQueued.get()) {
+      return Optional.of("Headset level check is in progress");
+    }
+    if (fmsSyncQueued.get()) {
+      return Optional.of("FMS pit sync is in progress");
+    }
+    if (!ignoreSelfWorkerFlags && updateCheckQueued.get()) {
+      return Optional.of("A laptop update operation is already in progress");
+    }
+    if (setup != null && setup.status() == RobotSetupStateStore.SessionStatus.IN_PROGRESS) {
+      return Optional.of("Guided robot setup is in progress");
+    }
+    return Optional.empty();
+  }
+
+  /** Verifies any pending swap on startup and logs/alerts the verified outcome. */
+  public LaptopUpdateStateStore.RelaunchVerification verifyAppUpdateRelaunchOnStartup() {
+    Path jar = this.laptopRunningJar;
+    String sha = computeFileShaQuietly(jar);
+    this.cachedRunningJarSha = sha;
+    String ver = currentAppVersion();
+    String repo = currentUpdateSourceRepo();
+    LaptopUpdateStateStore.RelaunchVerification res =
+        laptopUpdateStore.verifyRelaunchOnStartup(ver, sha, repo);
+    this.cachedLaptopUpdateState = res.updatedState();
+    if (res.hadPendingSwap()) {
+      AttemptJournal.AttemptHandle attempt =
+          attemptJournal.startAttempt(
+              AttemptJournal.AttemptKind.APP_UPDATE,
+              "laptop",
+              repo,
+              res.expectedVersion(),
+              "Verify FluxTray relaunch");
+      attempt.setObservedVersion(res.runningVersion());
+      switch (res.status()) {
+        case VERIFIED -> {
+          attempt.finish(AttemptJournal.AttemptResult.SUCCESS, "0", res.message(), true);
+          notify.notify("INFO", "FluxTray Updated", res.message());
+        }
+        case RECOVERED_FROM_BACKUP -> {
+          boolean plannedRecovery = res.message().startsWith("Recovered and verified");
+          if (plannedRecovery) {
+            attempt.finish(AttemptJournal.AttemptResult.SUCCESS, "0", res.message(), true);
+            notify.notify("INFO", "FluxTray Backup Restored", res.message());
+          } else {
+            attempt.finish(AttemptJournal.AttemptResult.FAILED, "ROLLBACK", res.message(), false);
+            notify.notify("WARN", "FluxTray Update Rolled Back", res.message());
+          }
+        }
+        case FAILED_VERSION_MISMATCH -> {
+          attempt.finish(
+              AttemptJournal.AttemptResult.INSTALLED_NOT_VERIFIED,
+              "MISMATCH",
+              res.message(),
+              false);
+          recordUserAlert("ERROR", "FluxTray Update Not Verified", res.message());
+        }
+        case RECOVERY_FAILED -> {
+          attempt.finish(
+              AttemptJournal.AttemptResult.FAILED, "RECOVERY_FAILED", res.message(), false);
+          recordUserAlert("ERROR", "FluxTray Recovery Failed", res.message());
+        }
+        default ->
+            attempt.finish(AttemptJournal.AttemptResult.CANCELLED, "NONE", res.message(), false);
+      }
+      emitStatus();
+    }
+    return res;
+  }
+
+  /** Checks the authoritative laptop-app release source on the background update worker. */
+  public Future<LaptopUpdateStateStore.LaptopUpdateState> submitCheckLaptopUpdate(
+      boolean userInitiated, Consumer<LaptopUpdateStateStore.LaptopUpdateState> onDone) {
+    if (isDriving()) {
+      String msg = "Blocked while robot is Enabled or attached to FMS.";
+      if (userInitiated) {
+        recordUserAlert("WARN", "Laptop Update Check Blocked", msg);
+      }
+      LaptopUpdateStateStore.LaptopUpdateState cur = currentLaptopUpdateState();
+      if (onDone != null) {
+        onDone.accept(cur);
+      }
+      return CompletableFuture.completedFuture(cur);
+    }
+    if (!updateCheckQueued.compareAndSet(false, true)) {
+      LaptopUpdateStateStore.LaptopUpdateState cur = currentLaptopUpdateState();
+      if (onDone != null) {
+        onDone.accept(cur);
+      }
+      return CompletableFuture.completedFuture(cur);
+    }
+    emitStatus();
+    GitHubReleaseUpdater updater = resolveLaptopUpdater();
+    try {
+      return updateExecutor.submit(() -> {
+        String ver = updater.currentVersion();
+        String sha = currentRunningJarSha();
+        String repo = updater.repoSlug();
+        AttemptJournal.AttemptHandle attempt =
+            attemptJournal.startAttempt(
+                AttemptJournal.AttemptKind.APP_UPDATE,
+                "laptop",
+                repo,
+                "",
+                "Check authoritative laptop-app release");
+        try {
+          Optional<GitHubReleaseUpdater.ReleaseInfo> latestOpt = updater.fetchLatestRelease();
+          LaptopUpdateStateStore.LaptopUpdateState updated;
+          String summary;
+          if (latestOpt.isEmpty() || latestOpt.get().draft() || latestOpt.get().prerelease()) {
+            String tag = latestOpt.map(GitHubReleaseUpdater.ReleaseInfo::tagName).orElse("");
+            String lver = latestOpt.map(GitHubReleaseUpdater.ReleaseInfo::version).orElse("");
+            updated =
+                laptopUpdateStore.recordOnlineCheck(
+                    ver,
+                    sha,
+                    repo,
+                    LaptopUpdateStateStore.CheckStatus.NO_RELEASE_PUBLISHED,
+                    lver,
+                    tag);
+            summary = "No stable GitHub Release published yet — cannot confirm current.";
+          } else {
+            GitHubReleaseUpdater.ReleaseInfo latest = latestOpt.get();
+            attempt.setTargetVersion(latest.version());
+            boolean newer = ReleaseVersionHelper.isNewerVersion(ver, latest.version());
+            LaptopUpdateStateStore.CheckStatus st =
+                newer
+                    ? LaptopUpdateStateStore.CheckStatus.UPDATE_AVAILABLE
+                    : LaptopUpdateStateStore.CheckStatus.UP_TO_DATE;
+            updated =
+                laptopUpdateStore.recordOnlineCheck(
+                    ver, sha, repo, st, latest.version(), latest.tagName());
+            summary =
+                newer
+                    ? "FluxTray update available: " + ver + " -> " + latest.version() + "."
+                    : "FluxTray " + ver + " is up to date (checked online).";
+          }
+          cachedLaptopUpdateState = updated;
+          attempt.finish(AttemptJournal.AttemptResult.SUCCESS, "0", summary, false);
+          if (userInitiated) {
+            notify.notify("INFO", "Laptop Update Check", summary);
+          }
+          return updated;
+        } catch (Exception ex) {
+          boolean offline = GitHubReleaseUpdater.isOfflineFailure(ex);
+          String msg = sanitizeSetupError(ex);
+          LaptopUpdateStateStore.LaptopUpdateState updated =
+              laptopUpdateStore.recordCheckFailure(ver, sha, repo, offline, msg);
+          cachedLaptopUpdateState = updated;
+          if (offline) {
+            attempt.finish(AttemptJournal.AttemptResult.CANCELLED, "OFFLINE", msg, false);
+            if (userInitiated) {
+              recordUserAlert(
+                  "WARN",
+                  "Laptop Update Check Offline",
+                  "Offline or unreachable — cannot confirm FluxTray is current (" + msg + ").");
+            }
+          } else {
+            attempt.finish(
+                userInitiated
+                    ? AttemptJournal.AttemptResult.FAILED
+                    : AttemptJournal.AttemptResult.CANCELLED,
+                "ERROR",
+                msg,
+                false);
+            if (userInitiated) {
+              recordUserAlert(
+                  "WARN",
+                  "Laptop Update Check Failed",
+                  "Check failed — cannot confirm FluxTray is current (" + msg + ").");
+            }
+          }
+          return updated;
+        } finally {
+          updateCheckQueued.set(false);
+          emitStatus();
+          if (onDone != null) {
+            onDone.accept(currentLaptopUpdateState());
+          }
+        }
+      });
+    } catch (RuntimeException ex) {
+      updateCheckQueued.set(false);
+      emitStatus();
+      throw ex;
+    }
+  }
+
+  /** Background opt-in check that stages verified updates online without restarting the app. */
+  public Future<LaptopUpdateStateStore.LaptopUpdateState> submitCheckAndStageLaptopUpdateIfIdle() {
+    if (isDriving() || audio.isRecording() || isBusySyncing() || this.laptopRunningJar == null) {
+      return CompletableFuture.completedFuture(currentLaptopUpdateState());
+    }
+    return submitStageLaptopUpdate(false, null);
+  }
+
+  /** Downloads and verifies the latest laptop-app release to {@code .new} without restarting. */
+  public Future<LaptopUpdateStateStore.LaptopUpdateState> submitStageLaptopUpdate(
+      boolean userInitiated, Consumer<LaptopUpdateStateStore.LaptopUpdateState> onDone) {
+    if (isDriving()) {
+      String msg = "Blocked while robot is Enabled or attached to FMS.";
+      if (userInitiated) {
+        recordUserAlert("WARN", "Laptop Update Stage Blocked", msg);
+      }
+      LaptopUpdateStateStore.LaptopUpdateState cur = currentLaptopUpdateState();
+      if (onDone != null) {
+        onDone.accept(cur);
+      }
+      return CompletableFuture.completedFuture(cur);
+    }
+    Path runningJar = this.laptopRunningJar;
+    if (runningJar == null || !Files.isRegularFile(runningJar)) {
+      if (userInitiated) {
+        recordUserAlert(
+            "WARN",
+            "Laptop Update Unavailable",
+            "Not running from a packaged FluxTray.jar; cannot stage update.");
+      }
+      LaptopUpdateStateStore.LaptopUpdateState cur = currentLaptopUpdateState();
+      if (onDone != null) {
+        onDone.accept(cur);
+      }
+      return CompletableFuture.completedFuture(cur);
+    }
+    if (!updateCheckQueued.compareAndSet(false, true)) {
+      LaptopUpdateStateStore.LaptopUpdateState cur = currentLaptopUpdateState();
+      if (onDone != null) {
+        onDone.accept(cur);
+      }
+      return CompletableFuture.completedFuture(cur);
+    }
+    emitStatus();
+    GitHubReleaseUpdater updater = resolveLaptopUpdater();
+    try {
+      return updateExecutor.submit(() -> {
+        String ver = updater.currentVersion();
+        String sha = currentRunningJarSha();
+        String repo = updater.repoSlug();
+        AttemptJournal.AttemptHandle attempt =
+            attemptJournal.startAttempt(
+                AttemptJournal.AttemptKind.APP_UPDATE,
+                "laptop",
+                repo,
+                "",
+                "Download and stage laptop-app update");
+        try {
+          GitHubReleaseUpdater.StageOutcome out = updater.downloadAndStageVerified(runningJar);
+          attempt.setTargetVersion(out.latestVersion());
+          LaptopUpdateStateStore.LaptopUpdateState updated;
+          if (out.staged()) {
+            LaptopUpdateStateStore.StagedRelease staged =
+                new LaptopUpdateStateStore.StagedRelease(
+                    out.latestVersion(),
+                    out.tagName(),
+                    out.sha256(),
+                    out.stagedJar().toAbsolutePath().normalize().toString(),
+                    clockMs.getAsLong(),
+                    repo);
+            updated = laptopUpdateStore.recordStaged(ver, sha, repo, staged);
+            cachedLaptopUpdateState = updated;
+            attempt.finish(AttemptJournal.AttemptResult.SUCCESS, "0", out.message(), false);
+            if (userInitiated || !out.tagName().equals(lastNotifiedStagedTag)) {
+              lastNotifiedStagedTag = out.tagName();
+              notify.notify(
+                  "INFO",
+                  "Laptop Update Staged",
+                  "FluxTray "
+                      + out.latestVersion()
+                      + " verified and staged. Open Robot -> Updates -> This laptop to install when"
+                      + " idle.");
+            }
+          } else {
+            updated =
+                laptopUpdateStore.recordOnlineCheck(
+                    ver, sha, repo, out.checkStatus(), out.latestVersion(), out.tagName());
+            cachedLaptopUpdateState = updated;
+            attempt.finish(AttemptJournal.AttemptResult.SUCCESS, "0", out.message(), false);
+            if (userInitiated) {
+              notify.notify("INFO", "Laptop Update Check", out.message());
+            }
+          }
+          return updated;
+        } catch (Exception ex) {
+          boolean offline = GitHubReleaseUpdater.isOfflineFailure(ex);
+          String msg = sanitizeSetupError(ex);
+          LaptopUpdateStateStore.LaptopUpdateState updated =
+              laptopUpdateStore.recordCheckFailure(ver, sha, repo, offline, msg);
+          cachedLaptopUpdateState = updated;
+          attempt.finish(
+              offline || !userInitiated
+                  ? AttemptJournal.AttemptResult.CANCELLED
+                  : AttemptJournal.AttemptResult.FAILED,
+              offline ? "OFFLINE" : "ERROR",
+              msg,
+              false);
+          if (userInitiated) {
+            recordUserAlert(
+                "WARN",
+                offline ? "Laptop Update Offline" : "Laptop Update Stage Failed",
+                (offline ? "Offline or unreachable — cannot stage update (" : "Stage failed (")
+                    + msg
+                    + ").");
+          }
+          return updated;
+        } finally {
+          updateCheckQueued.set(false);
+          emitStatus();
+          if (onDone != null) {
+            onDone.accept(currentLaptopUpdateState());
+          }
+        }
+      });
+    } catch (RuntimeException ex) {
+      updateCheckQueued.set(false);
+      emitStatus();
+      throw ex;
+    }
+  }
+
+  /**
+   * Re-validates and installs a previously staged laptop-app update strictly when idle and safe.
+   * Performs zero network calls and persists pending-swap state before spawning the helper.
+   */
+  public Future<Boolean> submitInstallStagedLaptopUpdate(boolean userInitiated) {
+    Optional<String> blocked = appUpdateInstallBlockReason(false);
+    if (blocked.isPresent()) {
+      if (userInitiated) {
+        recordUserAlert(
+            "WARN",
+            "Laptop Update Deferred",
+            "Cannot install right now: " + blocked.get() + ". Staged update was kept.");
+      }
+      return CompletableFuture.completedFuture(false);
+    }
+    Path runningJar = this.laptopRunningJar;
+    if (runningJar == null || !Files.isRegularFile(runningJar)) {
+      if (userInitiated) {
+        recordUserAlert("WARN", "Laptop Update Unavailable", "Running FluxTray.jar not found.");
+      }
+      return CompletableFuture.completedFuture(false);
+    }
+    if (!updateCheckQueued.compareAndSet(false, true)) {
+      if (userInitiated) {
+        recordUserAlert(
+            "WARN", "Laptop Update Deferred", "A laptop update operation is already in progress.");
+      }
+      return CompletableFuture.completedFuture(false);
+    }
+    Optional<String> blockedAfterLock = appUpdateInstallBlockReason(true);
+    if (blockedAfterLock.isPresent()) {
+      updateCheckQueued.set(false);
+      if (userInitiated) {
+        recordUserAlert(
+            "WARN",
+            "Laptop Update Deferred",
+            "Cannot install right now: " + blockedAfterLock.get() + ". Staged update was kept.");
+      }
+      return CompletableFuture.completedFuture(false);
+    }
+    emitStatus();
+    GitHubReleaseUpdater updater = resolveLaptopUpdater();
+    List<String> args = this.laptopRelaunchArgs;
+    boolean preferJavaw = this.laptopPreferJavaw;
+    Runnable onRestart = this.laptopOnRestartScheduled;
+    try {
+      return actionExecutor.submit(() -> {
+        setBusySyncing(true);
+        savingDetail = "Installing FluxTray update...";
+        String ver = updater.currentVersion();
+        String prevSha = computeFileShaQuietly(runningJar);
+        this.cachedRunningJarSha = prevSha;
+        String repo = updater.repoSlug();
+        LaptopUpdateStateStore.LaptopUpdateState state = laptopUpdateStore.loadOrInitial(ver, repo);
+        LaptopUpdateStateStore.StagedRelease staged = state.staged();
+        if (staged == null) {
+          updateCheckQueued.set(false);
+          savingDetail = "";
+          setBusySyncing(false);
+          emitStatus();
+          if (userInitiated) {
+            recordUserAlert(
+                "WARN", "No Staged Laptop Update", "Download and stage a verified update first.");
+          }
+          return false;
+        }
+        AttemptJournal.AttemptHandle attempt =
+            attemptJournal.startAttempt(
+                AttemptJournal.AttemptKind.APP_UPDATE,
+                "laptop",
+                repo,
+                staged.version(),
+                "Install staged FluxTray " + staged.version());
+        boolean[] pendingBox = {false};
+        Path stagedPath = Path.of(staged.stagedJarPath());
+        try {
+          Optional<String> workerBlocked = appUpdateInstallBlockReason(true);
+          if (workerBlocked.isPresent()) {
+            String msg = "Deferred install: " + workerBlocked.get() + ". Staged update was kept.";
+            attempt.finish(AttemptJournal.AttemptResult.HELD, "BUSY", msg, false);
+            if (userInitiated) {
+              recordUserAlert("WARN", "Laptop Update Deferred", msg);
+            }
+            return false;
+          }
+          Path marker =
+              isTrayRelaunchArgs(args)
+                  ? LaptopUpdateStateStore.relaunchMarkerPath(pullPipeline.stateDir())
+                  : null;
+          updater.installStagedUpdate(
+              runningJar,
+              stagedPath,
+              staged.sha256(),
+              args,
+              preferJavaw,
+              () -> appUpdateInstallBlockReason(true).isEmpty(),
+              marker,
+              () -> {
+                LaptopUpdateStateStore.PendingSwap pending =
+                    new LaptopUpdateStateStore.PendingSwap(
+                        ver,
+                        prevSha,
+                        staged.version(),
+                        staged.tagName(),
+                        staged.sha256(),
+                        runningJar.toAbsolutePath().normalize().toString(),
+                        staged.stagedJarPath(),
+                        GitHubReleaseUpdater.backupJarPathFor(runningJar).toString(),
+                        clockMs.getAsLong(),
+                        false);
+                cachedLaptopUpdateState =
+                    laptopUpdateStore.recordPendingSwap(ver, prevSha, repo, pending);
+                pendingBox[0] = true;
+              });
+          attempt.finish(
+              AttemptJournal.AttemptResult.SUCCESS,
+              "0",
+              "Verified FluxTray "
+                  + staged.version()
+                  + " and scheduled restart (pending relaunch verification).",
+              false);
+          notify.notify(
+              "INFO",
+              "Restarting FluxTray",
+              "Installing verified FluxTray "
+                  + staged.version()
+                  + " and verifying after relaunch.");
+          if (onRestart != null) {
+            onRestart.run();
+          }
+          return true;
+        } catch (IllegalStateException busyEx) {
+          String msg = sanitizeSetupError(busyEx);
+          if (pendingBox[0]) {
+            cachedLaptopUpdateState =
+                laptopUpdateStore.clearPendingSwapOnLaunchFailure(ver, prevSha, repo, false, msg);
+          }
+          attempt.finish(AttemptJournal.AttemptResult.HELD, "BUSY", msg, false);
+          if (userInitiated) {
+            recordUserAlert("WARN", "Laptop Update Deferred", msg);
+          }
+          return false;
+        } catch (Exception ex) {
+          String msg = sanitizeSetupError(ex);
+          if (!Files.isRegularFile(stagedPath)) {
+            cachedLaptopUpdateState = laptopUpdateStore.clearStaged(ver, prevSha, repo, msg);
+          } else if (!pendingBox[0]) {
+            cachedLaptopUpdateState =
+                laptopUpdateStore.recordCheckFailure(ver, prevSha, repo, false, msg);
+          }
+          if (pendingBox[0]) {
+            cachedLaptopUpdateState =
+                laptopUpdateStore.clearPendingSwapOnLaunchFailure(ver, prevSha, repo, false, msg);
+          }
+          attempt.finish(AttemptJournal.AttemptResult.FAILED, "ERROR", msg, false);
+          if (userInitiated) {
+            recordUserAlert("ERROR", "Laptop Update Install Failed", msg);
+          }
+          return false;
+        } finally {
+          updateCheckQueued.set(false);
+          savingDetail = "";
+          setBusySyncing(false);
+          emitStatus();
+        }
+      });
+    } catch (RuntimeException ex) {
+      updateCheckQueued.set(false);
+      emitStatus();
+      throw ex;
+    }
+  }
+
+  /**
+   * Validates {@code FluxTray.jar.bak} and schedules a swap back to it strictly when idle and safe.
+   * Performs zero network calls.
+   */
+  public Future<Boolean> submitRecoverLaptopUpdateBackup(boolean userInitiated) {
+    Optional<String> blocked = appUpdateInstallBlockReason(false);
+    if (blocked.isPresent()) {
+      if (userInitiated) {
+        recordUserAlert(
+            "WARN",
+            "Backup Recovery Deferred",
+            "Cannot recover backup right now: " + blocked.get() + ".");
+      }
+      return CompletableFuture.completedFuture(false);
+    }
+    Path runningJar = this.laptopRunningJar;
+    if (runningJar == null || runningJar.getParent() == null) {
+      if (userInitiated) {
+        recordUserAlert("WARN", "Backup Recovery Unavailable", "Running FluxTray.jar not found.");
+      }
+      return CompletableFuture.completedFuture(false);
+    }
+    if (!updateCheckQueued.compareAndSet(false, true)) {
+      if (userInitiated) {
+        recordUserAlert(
+            "WARN",
+            "Backup Recovery Deferred",
+            "A laptop update operation is already in progress.");
+      }
+      return CompletableFuture.completedFuture(false);
+    }
+    Optional<String> blockedAfterLock = appUpdateInstallBlockReason(true);
+    if (blockedAfterLock.isPresent()) {
+      updateCheckQueued.set(false);
+      if (userInitiated) {
+        recordUserAlert(
+            "WARN",
+            "Backup Recovery Deferred",
+            "Cannot recover backup right now: " + blockedAfterLock.get() + ".");
+      }
+      return CompletableFuture.completedFuture(false);
+    }
+    emitStatus();
+    GitHubReleaseUpdater updater = resolveLaptopUpdater();
+    List<String> args = this.laptopRelaunchArgs;
+    boolean preferJavaw = this.laptopPreferJavaw;
+    Runnable onRestart = this.laptopOnRestartScheduled;
+    try {
+      return actionExecutor.submit(() -> {
+        setBusySyncing(true);
+        savingDetail = "Recovering FluxTray backup...";
+        String ver = updater.currentVersion();
+        String prevSha = computeFileShaQuietly(runningJar);
+        String repo = updater.repoSlug();
+        AttemptJournal.AttemptHandle attempt =
+            attemptJournal.startAttempt(
+                AttemptJournal.AttemptKind.APP_UPDATE,
+                "laptop",
+                repo,
+                "backup",
+                "Recover FluxTray.jar from backup");
+        boolean[] pendingBox = {false};
+        try {
+          Optional<String> workerBlocked = appUpdateInstallBlockReason(true);
+          if (workerBlocked.isPresent()) {
+            String msg = "Deferred backup recovery: " + workerBlocked.get() + ".";
+            attempt.finish(AttemptJournal.AttemptResult.HELD, "BUSY", msg, false);
+            if (userInitiated) {
+              recordUserAlert("WARN", "Backup Recovery Deferred", msg);
+            }
+            return false;
+          }
+          Path absTarget = runningJar.toAbsolutePath().normalize();
+          Path backupJar = GitHubReleaseUpdater.backupJarPathFor(absTarget);
+          Path recoverStage = absTarget.getParent().resolve(absTarget.getFileName() + ".recover");
+          updater.recoverFromBackup(
+              absTarget,
+              args,
+              preferJavaw,
+              () -> appUpdateInstallBlockReason(true).isEmpty(),
+              (backupSha, backupVer) -> {
+                if (!backupVer.isEmpty()) {
+                  attempt.setTargetVersion(backupVer);
+                }
+                LaptopUpdateStateStore.PendingSwap pending =
+                    new LaptopUpdateStateStore.PendingSwap(
+                        ver,
+                        prevSha,
+                        backupVer,
+                        "",
+                        backupSha,
+                        absTarget.toString(),
+                        recoverStage.toString(),
+                        backupJar.toString(),
+                        clockMs.getAsLong(),
+                        true);
+                cachedLaptopUpdateState =
+                    laptopUpdateStore.recordPendingSwap(ver, prevSha, repo, pending);
+                pendingBox[0] = true;
+              });
+          attempt.finish(
+              AttemptJournal.AttemptResult.SUCCESS,
+              "0",
+              "Validated FluxTray.jar.bak and scheduled recovery restart (pending verification).",
+              false);
+          notify.notify(
+              "INFO",
+              "Recovering Previous FluxTray",
+              "Validated backup JAR; restarting FluxTray and verifying after relaunch.");
+          if (onRestart != null) {
+            onRestart.run();
+          }
+          return true;
+        } catch (IllegalStateException busyEx) {
+          String msg = sanitizeSetupError(busyEx);
+          if (pendingBox[0]) {
+            cachedLaptopUpdateState =
+                laptopUpdateStore.clearPendingSwapOnLaunchFailure(ver, prevSha, repo, true, msg);
+          }
+          attempt.finish(AttemptJournal.AttemptResult.HELD, "BUSY", msg, false);
+          if (userInitiated) {
+            recordUserAlert("WARN", "Backup Recovery Deferred", msg);
+          }
+          return false;
+        } catch (Exception ex) {
+          String msg = sanitizeSetupError(ex);
+          cachedLaptopUpdateState =
+              laptopUpdateStore.clearPendingSwapOnLaunchFailure(ver, prevSha, repo, true, msg);
+          attempt.finish(AttemptJournal.AttemptResult.FAILED, "ERROR", msg, false);
+          if (userInitiated) {
+            recordUserAlert("ERROR", "Backup Recovery Failed", msg);
+          }
+          return false;
+        } finally {
+          updateCheckQueued.set(false);
+          savingDetail = "";
+          setBusySyncing(false);
+          emitStatus();
+        }
+      });
+    } catch (RuntimeException ex) {
+      updateCheckQueued.set(false);
+      emitStatus();
+      throw ex;
+    }
+  }
+
+  private LaptopUpdateStateStore.LaptopUpdateView buildLaptopUpdateView(
+      RobotSetupStateStore.SetupSession setupSession) {
+    // Strictly read-only: called from EDT/1 Hz ticks, so never mutate disk or cached state here.
+    Path jar = this.laptopRunningJar;
+    boolean runningFromJar = jar != null && Files.isRegularFile(jar);
+    boolean backupPresent =
+        runningFromJar && Files.isRegularFile(GitHubReleaseUpdater.backupJarPathFor(jar));
+    LaptopUpdateStateStore.LaptopUpdateState st = currentLaptopUpdateState();
+    if (st.staged() != null) {
+      boolean exists = false;
+      try {
+        exists = Files.isRegularFile(Path.of(st.staged().stagedJarPath()));
+      } catch (RuntimeException ignored) {
+      }
+      if (!exists) {
+        st =
+            new LaptopUpdateStateStore.LaptopUpdateState(
+                st.installedVersion(),
+                st.installedSha256(),
+                st.sourceRepo(),
+                st.checkStatus() == LaptopUpdateStateStore.CheckStatus.STAGED_READY
+                    ? LaptopUpdateStateStore.CheckStatus.NEVER_CHECKED
+                    : st.checkStatus(),
+                st.availableVersion(),
+                st.availableTag(),
+                st.lastCheckEpochMs(),
+                st.lastSuccessfulCheckEpochMs(),
+                st.lastError(),
+                null,
+                st.pendingSwap(),
+                st.relaunchStatus(),
+                st.relaunchMessage(),
+                st.relaunchVerifiedAtEpochMs());
+      }
+    }
+    return new LaptopUpdateStateStore.LaptopUpdateView(
+        st,
+        runningFromJar,
+        laptopAutoUpdateEnabled,
+        backupPresent,
+        updateCheckQueued.get(),
+        appUpdateInstallBlockReason(false, setupSession).orElse(""));
+  }
+
+  private LaptopUpdateStateStore.LaptopUpdateState currentLaptopUpdateState() {
+    LaptopUpdateStateStore.LaptopUpdateState st = cachedLaptopUpdateState;
+    if (st == null) {
+      st = laptopUpdateStore.loadOrInitial(currentAppVersion(), currentUpdateSourceRepo());
+      cachedLaptopUpdateState = st;
+    }
+    return st;
+  }
+
+  private GitHubReleaseUpdater resolveLaptopUpdater() {
+    GitHubReleaseUpdater u = this.laptopUpdater;
+    return u != null ? u : new GitHubReleaseUpdater();
+  }
+
+  private String currentAppVersion() {
+    GitHubReleaseUpdater u = this.laptopUpdater;
+    return u != null ? u.currentVersion() : ReleaseVersionHelper.detectCurrentVersion();
+  }
+
+  private String currentUpdateSourceRepo() {
+    GitHubReleaseUpdater u = this.laptopUpdater;
+    return u != null ? u.repoSlug() : GitHubReleaseUpdater.resolveDefaultRepo();
+  }
+
+  private String currentRunningJarSha() {
+    String sha = this.cachedRunningJarSha;
+    if ((sha == null || sha.isEmpty()) && this.laptopRunningJar != null) {
+      sha = computeFileShaQuietly(this.laptopRunningJar);
+      this.cachedRunningJarSha = sha;
+    }
+    return sha != null ? sha : "";
+  }
+
+  private static String computeFileShaQuietly(Path path) {
+    if (path == null || !Files.isRegularFile(path)) {
+      return "";
+    }
+    try {
+      return ReleaseVersionHelper.sha256Hex(Files.readAllBytes(path));
+    } catch (Exception ignored) {
+      return "";
+    }
+  }
+
+  private static boolean isTrayRelaunchArgs(List<String> args) {
+    if (args == null || args.isEmpty()) {
+      return true;
+    }
+    return args.stream().anyMatch("--tray"::equals);
   }
 
   private ConfigSwitcher.DrivingSettingsSnapshot buildDrivingSettingsSnapshot(
@@ -1944,67 +2745,158 @@ public final class TrayController implements Closeable {
       List<String> relaunchArgs,
       boolean preferJavaw,
       Runnable onRestartScheduled) {
-    if (updater == null
-        || runningJar == null
-        || lockout.isEnabled()
-        || lockout.isFmsAttached()
-        || audio.isRecording()
-        || isBusySyncing()) {
+    if (updater == null || runningJar == null || appUpdateInstallBlockReason(false).isPresent()) {
       return null;
     }
     if (!updateCheckQueued.compareAndSet(false, true)) {
       return null;
     }
-    return actionExecutor.submit(() -> {
-      AttemptJournal.AttemptHandle attempt =
-          attemptJournal.startAttempt(
-              AttemptJournal.AttemptKind.APP_UPDATE,
-              "laptop",
-              robot.controllerPlatform(),
-              "",
-              "Checking for FluxTray app update");
-      try {
-        if (lockout.isEnabled() || lockout.isFmsAttached() || audio.isRecording()) {
-          attempt.finish(AttemptJournal.AttemptResult.CANCELLED, "BUSY", "Skipped while busy.");
-          return;
-        }
-        var outcome =
-            updater.checkAndStageUpdate(
-                runningJar,
-                relaunchArgs,
-                preferJavaw,
-                () -> !lockout.isEnabled() && !lockout.isFmsAttached() && !audio.isRecording());
-        attempt.setTargetVersion(outcome.latestVersion());
-        if (outcome.stagedForRestart()) {
-          attempt.finish(
-              AttemptJournal.AttemptResult.SUCCESS,
-              "0",
-              "Staged verified FluxTray " + outcome.latestVersion() + " for restart.");
-          notify.notify(
-              "INFO",
-              "FluxTray Updating to " + outcome.latestVersion(),
-              "Verified GitHub Release " + outcome.latestVersion() + "; restarting tray agent.");
-          if (onRestartScheduled != null) {
-            onRestartScheduled.run();
+    emitStatus();
+    try {
+      return updateExecutor.submit(() -> {
+        String ver = updater.currentVersion();
+        String prevSha = computeFileShaQuietly(runningJar);
+        String repo = updater.repoSlug();
+        AttemptJournal.AttemptHandle attempt =
+            attemptJournal.startAttempt(
+                AttemptJournal.AttemptKind.APP_UPDATE,
+                "laptop",
+                repo,
+                "",
+                "Checking for FluxTray app update");
+        boolean[] pendingBox = {false};
+        try {
+          if (appUpdateInstallBlockReason(true).isPresent()) {
+            attempt.finish(
+                AttemptJournal.AttemptResult.CANCELLED, "BUSY", "Skipped while busy.", false);
+            return;
           }
-        } else {
-          attempt.finish(AttemptJournal.AttemptResult.SUCCESS, "0", outcome.message(), false);
+          GitHubReleaseUpdater.StageOutcome staged = updater.downloadAndStageVerified(runningJar);
+          attempt.setTargetVersion(staged.latestVersion());
+          if (!staged.staged()) {
+            cachedLaptopUpdateState =
+                laptopUpdateStore.recordOnlineCheck(
+                    ver,
+                    prevSha,
+                    repo,
+                    staged.checkStatus(),
+                    staged.latestVersion(),
+                    staged.tagName());
+            attempt.finish(AttemptJournal.AttemptResult.SUCCESS, "0", staged.message(), false);
+            return;
+          }
+          cachedLaptopUpdateState =
+              laptopUpdateStore.recordStaged(
+                  ver,
+                  prevSha,
+                  repo,
+                  new LaptopUpdateStateStore.StagedRelease(
+                      staged.latestVersion(),
+                      staged.tagName(),
+                      staged.sha256(),
+                      staged.stagedJar().toAbsolutePath().normalize().toString(),
+                      clockMs.getAsLong(),
+                      repo));
+          // Serialize install/swap on actionExecutor after downloading on updateExecutor.
+          actionExecutor
+              .submit(() -> {
+                if (appUpdateInstallBlockReason(true).isPresent()) {
+                  throw new IllegalStateException("Skipped install while robot or app is active.");
+                }
+                Path marker =
+                    isTrayRelaunchArgs(relaunchArgs)
+                        ? LaptopUpdateStateStore.relaunchMarkerPath(pullPipeline.stateDir())
+                        : null;
+                updater.installStagedUpdate(
+                    runningJar,
+                    staged.stagedJar(),
+                    staged.sha256(),
+                    relaunchArgs,
+                    preferJavaw,
+                    () -> appUpdateInstallBlockReason(true).isEmpty(),
+                    marker,
+                    () -> {
+                      cachedLaptopUpdateState =
+                          laptopUpdateStore.recordPendingSwap(
+                              ver,
+                              prevSha,
+                              repo,
+                              new LaptopUpdateStateStore.PendingSwap(
+                                  ver,
+                                  prevSha,
+                                  staged.latestVersion(),
+                                  staged.tagName(),
+                                  staged.sha256(),
+                                  runningJar.toAbsolutePath().normalize().toString(),
+                                  staged.stagedJar().toAbsolutePath().normalize().toString(),
+                                  GitHubReleaseUpdater.backupJarPathFor(runningJar).toString(),
+                                  clockMs.getAsLong(),
+                                  false));
+                      pendingBox[0] = true;
+                    });
+                attempt.finish(
+                    AttemptJournal.AttemptResult.SUCCESS,
+                    "0",
+                    "Verified FluxTray "
+                        + staged.latestVersion()
+                        + " and scheduled restart (pending relaunch verification).",
+                    false);
+                notify.notify(
+                    "INFO",
+                    "FluxTray Updating to " + staged.latestVersion(),
+                    "Verified GitHub Release "
+                        + staged.latestVersion()
+                        + "; restarting tray agent.");
+                if (onRestartScheduled != null) {
+                  onRestartScheduled.run();
+                }
+                return null;
+              })
+              .get();
+        } catch (Exception ex) {
+          Throwable cause =
+              (ex instanceof java.util.concurrent.ExecutionException && ex.getCause() != null)
+                  ? ex.getCause()
+                  : ex;
+          Exception err =
+              cause instanceof Exception ? (Exception) cause : new RuntimeException(cause);
+          String msg = sanitizeSetupError(err);
+          if (pendingBox[0]) {
+            cachedLaptopUpdateState =
+                laptopUpdateStore.clearPendingSwapOnLaunchFailure(ver, prevSha, repo, false, msg);
+          } else {
+            cachedLaptopUpdateState =
+                laptopUpdateStore.recordCheckFailure(
+                    ver, prevSha, repo, GitHubReleaseUpdater.isOfflineFailure(err), msg);
+          }
+          attempt.finish(
+              err instanceof IllegalStateException
+                  ? AttemptJournal.AttemptResult.HELD
+                  : AttemptJournal.AttemptResult.FAILED,
+              err instanceof IllegalStateException ? "BUSY" : "ERROR",
+              msg,
+              false);
+          appendLog("INFO", "Auto-update check skipped: " + msg);
+        } finally {
+          updateCheckQueued.set(false);
+          emitStatus();
         }
-      } catch (Exception ex) {
-        attempt.finish(AttemptJournal.AttemptResult.FAILED, "ERROR", ex.getMessage());
-        appendLog("INFO", "Auto-update check skipped: " + ex.getMessage());
-      } finally {
-        updateCheckQueued.set(false);
-      }
-    });
+      });
+    } catch (RuntimeException ex) {
+      updateCheckQueued.set(false);
+      emitStatus();
+      throw ex;
+    }
   }
 
   @Override
   public void close() {
     micCheckExecutor.shutdownNow();
+    updateExecutor.shutdownNow();
     audioStateExecutor.shutdownNow();
     actionExecutor.shutdownNow();
     try {
+      updateExecutor.awaitTermination(3L, TimeUnit.SECONDS);
       actionExecutor.awaitTermination(3L, TimeUnit.SECONDS);
     } catch (InterruptedException ie) {
       Thread.currentThread().interrupt();

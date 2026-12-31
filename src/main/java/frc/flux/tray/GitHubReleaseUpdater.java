@@ -16,6 +16,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.Executors;
 import java.util.function.BooleanSupplier;
+import java.util.regex.Pattern;
 
 /**
  * Fail-closed GitHub Releases self-updater for {@code FluxTray.jar}.
@@ -36,6 +37,22 @@ public final class GitHubReleaseUpdater {
   public static final long DEFAULT_INITIAL_DELAY_SECONDS = 45L;
 
   private static final int MAX_HTTP_REDIRECTS = 5;
+  private static final Pattern VALID_REPO_SLUG =
+      Pattern.compile("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$");
+
+  /** Distinguishes non-2xx HTTP responses from offline/network {@link IOException}s. */
+  static final class ReleaseHttpException extends IOException {
+    private final int statusCode;
+
+    ReleaseHttpException(int statusCode, String message) {
+      super(message);
+      this.statusCode = statusCode;
+    }
+
+    int statusCode() {
+      return statusCode;
+    }
+  }
 
   private static final HttpClient SHARED_HTTP_CLIENT =
       HttpClient.newBuilder()
@@ -75,6 +92,17 @@ public final class GitHubReleaseUpdater {
       String currentVersion,
       String latestVersion,
       Path stagedJar,
+      String message) {}
+
+  /** Result of checking and downloading/verifying a release to disk without triggering restart. */
+  public record StageOutcome(
+      LaptopUpdateStateStore.CheckStatus checkStatus,
+      boolean staged,
+      String currentVersion,
+      String latestVersion,
+      String tagName,
+      Path stagedJar,
+      String sha256,
       String message) {}
 
   /** Port for HTTP GET requests (backed by JDK 17 {@link HttpClient} in production). */
@@ -117,6 +145,7 @@ public final class GitHubReleaseUpdater {
   private final HttpGetPort httpGet;
   private final SelfTestPort selfTest;
   private final HandoffLauncherPort handoffLauncher;
+  private final boolean customHandoffLauncher;
 
   private volatile String lastFailedTag = null;
 
@@ -150,7 +179,7 @@ public final class GitHubReleaseUpdater {
       HttpGetPort httpGet,
       SelfTestPort selfTest,
       HandoffLauncherPort handoffLauncher) {
-    this.repoSlug = (repoSlug != null && !repoSlug.isBlank()) ? repoSlug.trim() : DEFAULT_REPO;
+    this.repoSlug = validateRepoSlug(repoSlug);
     String base =
         (apiBaseUrl != null && !apiBaseUrl.isBlank()) ? apiBaseUrl.trim() : DEFAULT_API_BASE_URL;
     this.apiBaseUrl = base.endsWith("/") ? base.substring(0, base.length() - 1) : base;
@@ -161,8 +190,50 @@ public final class GitHubReleaseUpdater {
     this.authToken = (authToken != null && !authToken.isBlank()) ? authToken.trim() : null;
     this.httpGet = httpGet != null ? httpGet : GitHubReleaseUpdater::jdkHttpGet;
     this.selfTest = selfTest != null ? selfTest : UpdateSwapLauncher::runJarSelfTest;
+    this.customHandoffLauncher = handoffLauncher != null;
     this.handoffLauncher =
         handoffLauncher != null ? handoffLauncher : UpdateSwapLauncher::spawnPlatformSwapHelper;
+  }
+
+  public static String validateRepoSlug(String raw) {
+    String slug = (raw != null && !raw.isBlank()) ? raw.trim() : DEFAULT_REPO;
+    if (!VALID_REPO_SLUG.matcher(slug).matches() || slug.contains("..")) {
+      throw new IllegalArgumentException(
+          "Invalid GitHub repository slug (expected owner/repo): " + slug);
+    }
+    return slug;
+  }
+
+  public static String formatAuthoritativeSource(String repoSlug) {
+    String slug = (repoSlug != null && !repoSlug.isBlank()) ? repoSlug.trim() : DEFAULT_REPO;
+    String base = "GitHub Releases (" + slug + ", latest stable + SHA-256)";
+    return DEFAULT_REPO.equalsIgnoreCase(slug)
+        ? base
+        : base + " [override — default is " + DEFAULT_REPO + "]";
+  }
+
+  public static Path stagedJarPathFor(Path targetJar) {
+    Path abs = targetJar.toAbsolutePath().normalize();
+    return abs.getParent().resolve(abs.getFileName().toString() + ".new");
+  }
+
+  public static Path backupJarPathFor(Path targetJar) {
+    Path abs = targetJar.toAbsolutePath().normalize();
+    return abs.getParent().resolve(abs.getFileName().toString() + ".bak");
+  }
+
+  static boolean isOfflineFailure(Throwable ex) {
+    Throwable cur = ex;
+    while (cur != null) {
+      if (cur instanceof ReleaseHttpException || cur instanceof ReleaseIntegrityException) {
+        return false;
+      }
+      if (cur instanceof IOException) {
+        return true;
+      }
+      cur = cur.getCause();
+    }
+    return false;
   }
 
   public static String resolveDefaultRepo() {
@@ -273,7 +344,8 @@ public final class GitHubReleaseUpdater {
       return Optional.empty();
     }
     if (res.statusCode() < 200 || res.statusCode() >= 300) {
-      throw new IOException(
+      throw new ReleaseHttpException(
+          res.statusCode(),
           "GitHub Releases query failed (HTTP " + res.statusCode() + ") for " + url);
     }
     return ReleaseVersionHelper.parseLatestReleaseJson(res.bodyText());
@@ -318,6 +390,374 @@ public final class GitHubReleaseUpdater {
             + " ("
             + latest.tagName()
             + ")");
+  }
+
+  /**
+   * Downloads, checksum-verifies, structure-checks, and self-tests the latest stable release into
+   * {@code <targetJar>.new} without modifying {@code targetJar}, touching {@code .bak}, or
+   * restarting the process. Safe to run online while deferring install until idle.
+   */
+  public StageOutcome downloadAndStageVerified(Path targetJar) throws IOException {
+    if (targetJar == null || !Files.isRegularFile(targetJar)) {
+      return new StageOutcome(
+          LaptopUpdateStateStore.CheckStatus.NEVER_CHECKED,
+          false,
+          currentVersion,
+          "",
+          "",
+          null,
+          "",
+          "Not running from a packaged FluxTray.jar; cannot stage update.");
+    }
+    Optional<ReleaseInfo> latestOpt = fetchLatestRelease();
+    if (latestOpt.isEmpty()) {
+      return new StageOutcome(
+          LaptopUpdateStateStore.CheckStatus.NO_RELEASE_PUBLISHED,
+          false,
+          currentVersion,
+          "",
+          "",
+          null,
+          "",
+          "No published stable GitHub Release found.");
+    }
+    ReleaseInfo latest = latestOpt.get();
+    if (latest.draft() || latest.prerelease()) {
+      return new StageOutcome(
+          LaptopUpdateStateStore.CheckStatus.NO_RELEASE_PUBLISHED,
+          false,
+          currentVersion,
+          latest.version(),
+          latest.tagName(),
+          null,
+          "",
+          "Skipping non-stable release " + latest.tagName());
+    }
+    if (!ReleaseVersionHelper.isNewerVersion(currentVersion, latest.version())) {
+      return new StageOutcome(
+          LaptopUpdateStateStore.CheckStatus.UP_TO_DATE,
+          false,
+          currentVersion,
+          latest.version(),
+          latest.tagName(),
+          null,
+          "",
+          "FluxTray " + currentVersion + " is up to date (latest: " + latest.version() + ").");
+    }
+    if (latest.tagName().equals(lastFailedTag)) {
+      throw new ReleaseIntegrityException(
+          "Skipping previously failed release " + latest.tagName() + " until restart.");
+    }
+    if (latest.jarDownloadUrl() == null
+        || latest.jarDownloadUrl().isBlank()
+        || latest.sha256DownloadUrl() == null
+        || latest.sha256DownloadUrl().isBlank()) {
+      lastFailedTag = latest.tagName();
+      throw new ReleaseIntegrityException(
+          "Refusing unsigned/unverified release "
+              + latest.tagName()
+              + ": missing FluxTray.jar or FluxTray.jar.sha256 asset.");
+    }
+
+    Path absTarget = targetJar.toAbsolutePath().normalize();
+    Path stagedJar = stagedJarPathFor(absTarget);
+    Path tmpStaged = stagedJar.resolveSibling(stagedJar.getFileName().toString() + ".tmp");
+    try {
+      HttpResult shaRes =
+          httpGet.get(
+              latest.sha256DownloadUrl(),
+              "application/octet-stream",
+              authToken,
+              Duration.ofSeconds(20));
+      if (shaRes.statusCode() < 200 || shaRes.statusCode() >= 300) {
+        throw new ReleaseHttpException(
+            shaRes.statusCode(),
+            "Failed to download " + SHA256_ASSET_NAME + " (HTTP " + shaRes.statusCode() + ")");
+      }
+      String expectedSha256 = ReleaseVersionHelper.parseSha256Digest(shaRes.bodyText());
+      if (expectedSha256 == null) {
+        throw new ReleaseIntegrityException("Malformed " + SHA256_ASSET_NAME + " checksum asset");
+      }
+
+      HttpResult jarRes =
+          httpGet.get(
+              latest.jarDownloadUrl(),
+              "application/octet-stream",
+              authToken,
+              Duration.ofSeconds(120));
+      if (jarRes.statusCode() < 200
+          || jarRes.statusCode() >= 300
+          || jarRes.body() == null
+          || jarRes.body().length == 0) {
+        throw new ReleaseHttpException(
+            jarRes.statusCode(),
+            "Failed to download " + JAR_ASSET_NAME + " (HTTP " + jarRes.statusCode() + ")");
+      }
+
+      String actualSha256 = ReleaseVersionHelper.sha256Hex(jarRes.body());
+      if (!expectedSha256.equalsIgnoreCase(actualSha256)) {
+        throw new ReleaseIntegrityException(
+            "SHA-256 mismatch for "
+                + latest.tagName()
+                + ": expected="
+                + expectedSha256
+                + ", actual="
+                + actualSha256);
+      }
+
+      Files.write(tmpStaged, jarRes.body());
+      try {
+        ReleaseVersionHelper.verifyJarArchiveStructure(tmpStaged);
+      } catch (IOException jarEx) {
+        throw new ReleaseIntegrityException(jarEx.getMessage(), jarEx);
+      }
+
+      Path cliJavaExe = UpdateSwapLauncher.resolveJavaExecutable(false);
+      if (!selfTest.verifyStagedJar(cliJavaExe, tmpStaged)) {
+        throw new ReleaseIntegrityException(
+            "Staged " + latest.tagName() + " failed --self-test verification");
+      }
+
+      try {
+        Files.move(
+            tmpStaged,
+            stagedJar,
+            StandardCopyOption.REPLACE_EXISTING,
+            StandardCopyOption.ATOMIC_MOVE);
+      } catch (IOException atomicEx) {
+        Files.move(tmpStaged, stagedJar, StandardCopyOption.REPLACE_EXISTING);
+      }
+      return new StageOutcome(
+          LaptopUpdateStateStore.CheckStatus.STAGED_READY,
+          true,
+          currentVersion,
+          latest.version(),
+          latest.tagName(),
+          stagedJar,
+          actualSha256,
+          "Staged and verified "
+              + latest.tagName()
+              + " (sha256="
+              + actualSha256.substring(0, 12)
+              + "); ready to install when idle.");
+    } catch (ReleaseIntegrityException ex) {
+      lastFailedTag = latest.tagName();
+      deleteQuietly(tmpStaged);
+      throw ex;
+    } catch (IOException | RuntimeException ex) {
+      deleteQuietly(tmpStaged);
+      throw ex;
+    }
+  }
+
+  /**
+   * Re-validates a previously staged JAR (SHA-256, JAR structure, and {@code --self-test}), backs
+   * up {@code targetJar} without overwriting a valid backup with a corrupt target, runs {@code
+   * beforeSpawn} to persist pending-swap state, and launches the detached swap-and-relaunch helper.
+   * Performs zero network calls so updates staged online can install offline when idle.
+   */
+  public String installStagedUpdate(
+      Path targetJar,
+      Path stagedJar,
+      String expectedSha256,
+      List<String> relaunchArgs,
+      boolean preferJavaw,
+      BooleanSupplier safeToInstallCheck,
+      Path relaunchMarker,
+      RunnableWithIo beforeSpawn)
+      throws IOException {
+    if (safeToInstallCheck != null && !safeToInstallCheck.getAsBoolean()) {
+      throw new IllegalStateException("Cannot install laptop update: FluxTray is not idle/safe.");
+    }
+    if (targetJar == null || !Files.isRegularFile(targetJar)) {
+      throw new IOException("Running FluxTray.jar not found.");
+    }
+    if (stagedJar == null || !Files.isRegularFile(stagedJar)) {
+      throw new IOException("Staged update JAR is missing; download and stage again.");
+    }
+    if (expectedSha256 == null || expectedSha256.trim().length() != 64) {
+      throw new ReleaseIntegrityException("Missing expected SHA-256 digest for staged JAR.");
+    }
+    Path absTarget = targetJar.toAbsolutePath().normalize();
+    Path absStaged = stagedJar.toAbsolutePath().normalize();
+    if (!absStaged.equals(stagedJarPathFor(absTarget))) {
+      throw new ReleaseIntegrityException(
+          "Staged JAR must be " + stagedJarPathFor(absTarget).getFileName() + " next to target.");
+    }
+
+    String actualSha = ReleaseVersionHelper.sha256Hex(Files.readAllBytes(absStaged));
+    if (!expectedSha256.trim().equalsIgnoreCase(actualSha)) {
+      deleteQuietly(absStaged);
+      throw new ReleaseIntegrityException(
+          "Staged JAR SHA-256 mismatch on install; removed staged file. Download again.");
+    }
+    try {
+      ReleaseVersionHelper.verifyJarArchiveStructure(absStaged);
+    } catch (IOException jarEx) {
+      deleteQuietly(absStaged);
+      throw new ReleaseIntegrityException("Staged JAR is invalid: " + jarEx.getMessage(), jarEx);
+    }
+    Path cliJavaExe = UpdateSwapLauncher.resolveJavaExecutable(false);
+    if (!selfTest.verifyStagedJar(cliJavaExe, absStaged)) {
+      deleteQuietly(absStaged);
+      throw new ReleaseIntegrityException(
+          "Staged JAR failed --self-test on install; removed staged file.");
+    }
+    if (safeToInstallCheck != null && !safeToInstallCheck.getAsBoolean()) {
+      throw new IllegalStateException(
+          "Deferred laptop update install: robot or app became active.");
+    }
+
+    Path backupJar = backupJarPathFor(absTarget);
+    boolean targetValid = isValidJarArchive(absTarget);
+    if (targetValid || !Files.isRegularFile(backupJar)) {
+      Path backupTmp = backupJar.resolveSibling(backupJar.getFileName().toString() + ".tmp");
+      try {
+        Files.copy(absTarget, backupTmp, StandardCopyOption.REPLACE_EXISTING);
+        try {
+          Files.move(
+              backupTmp,
+              backupJar,
+              StandardCopyOption.REPLACE_EXISTING,
+              StandardCopyOption.ATOMIC_MOVE);
+        } catch (IOException atomicEx) {
+          Files.move(backupTmp, backupJar, StandardCopyOption.REPLACE_EXISTING);
+        }
+      } finally {
+        deleteQuietly(backupTmp);
+      }
+    }
+
+    if (safeToInstallCheck != null && !safeToInstallCheck.getAsBoolean()) {
+      throw new IllegalStateException(
+          "Deferred laptop update install: robot or app became active.");
+    }
+    if (beforeSpawn != null) {
+      beforeSpawn.run();
+    }
+    Path relaunchJavaExe = UpdateSwapLauncher.resolveJavaExecutable(preferJavaw);
+    List<String> args = relaunchArgs != null ? List.copyOf(relaunchArgs) : List.of();
+    if (customHandoffLauncher) {
+      handoffLauncher.launchSwapAndRelaunch(
+          ProcessHandle.current().pid(), absTarget, absStaged, backupJar, relaunchJavaExe, args);
+    } else {
+      UpdateSwapLauncher.spawnPlatformSwapHelper(
+          ProcessHandle.current().pid(),
+          absTarget,
+          absStaged,
+          backupJar,
+          relaunchJavaExe,
+          args,
+          relaunchMarker);
+    }
+    return actualSha;
+  }
+
+  /**
+   * Validates {@code FluxTray.jar.bak} (JAR structure and {@code --self-test}), copies it to a
+   * staging file, runs {@code beforeSpawn}, and spawns the swap-and-relaunch helper to restore it.
+   * Performs zero network calls.
+   */
+  public String recoverFromBackup(
+      Path targetJar,
+      List<String> relaunchArgs,
+      boolean preferJavaw,
+      BooleanSupplier safeToInstallCheck,
+      BiConsumerWithIo<String, String> beforeSpawn)
+      throws IOException {
+    if (safeToInstallCheck != null && !safeToInstallCheck.getAsBoolean()) {
+      throw new IllegalStateException("Cannot recover backup: FluxTray is not idle/safe.");
+    }
+    if (targetJar == null || targetJar.getParent() == null) {
+      throw new IOException("Running FluxTray.jar path is unknown.");
+    }
+    Path absTarget = targetJar.toAbsolutePath().normalize();
+    Path backupJar = backupJarPathFor(absTarget);
+    if (!Files.isRegularFile(backupJar)) {
+      throw new IOException("No backup JAR (FluxTray.jar.bak) found next to FluxTray.jar.");
+    }
+    try {
+      ReleaseVersionHelper.verifyJarArchiveStructure(backupJar);
+    } catch (IOException jarEx) {
+      throw new ReleaseIntegrityException(
+          "Backup JAR failed structure check: " + jarEx.getMessage(), jarEx);
+    }
+    Path cliJavaExe = UpdateSwapLauncher.resolveJavaExecutable(false);
+    if (!selfTest.verifyStagedJar(cliJavaExe, backupJar)) {
+      throw new ReleaseIntegrityException("Backup JAR failed --self-test; refusing recovery swap.");
+    }
+    String backupSha = ReleaseVersionHelper.sha256Hex(Files.readAllBytes(backupJar));
+    String backupVersion = readJarImplementationVersion(backupJar);
+    Path recoverStage = absTarget.getParent().resolve(absTarget.getFileName() + ".recover");
+    try {
+      Files.copy(backupJar, recoverStage, StandardCopyOption.REPLACE_EXISTING);
+      if (safeToInstallCheck != null && !safeToInstallCheck.getAsBoolean()) {
+        deleteQuietly(recoverStage);
+        throw new IllegalStateException("Deferred backup recovery: robot or app became active.");
+      }
+      if (beforeSpawn != null) {
+        beforeSpawn.accept(backupSha, backupVersion);
+      }
+      Path relaunchJavaExe = UpdateSwapLauncher.resolveJavaExecutable(preferJavaw);
+      List<String> args = relaunchArgs != null ? List.copyOf(relaunchArgs) : List.of();
+      if (customHandoffLauncher) {
+        handoffLauncher.launchSwapAndRelaunch(
+            ProcessHandle.current().pid(),
+            absTarget,
+            recoverStage,
+            backupJar,
+            relaunchJavaExe,
+            args);
+      } else {
+        UpdateSwapLauncher.spawnPlatformSwapHelper(
+            ProcessHandle.current().pid(),
+            absTarget,
+            recoverStage,
+            backupJar,
+            relaunchJavaExe,
+            args,
+            null);
+      }
+      return backupSha;
+    } catch (IOException | RuntimeException ex) {
+      deleteQuietly(recoverStage);
+      throw ex;
+    }
+  }
+
+  /** Callback invoked after validation/backup and strictly before spawning the swap helper. */
+  @FunctionalInterface
+  public interface RunnableWithIo {
+    void run() throws IOException;
+  }
+
+  /** Two-argument callback invoked strictly before spawning a recovery swap helper. */
+  @FunctionalInterface
+  public interface BiConsumerWithIo<A, B> {
+    void accept(A first, B second) throws IOException;
+  }
+
+  static String readJarImplementationVersion(Path jarPath) {
+    try (java.util.jar.JarFile jf = new java.util.jar.JarFile(jarPath.toFile())) {
+      java.util.jar.Manifest mf = jf.getManifest();
+      if (mf != null) {
+        String ver = mf.getMainAttributes().getValue("Implementation-Version");
+        if (ver != null && !ver.isBlank()) {
+          return ReleaseVersionHelper.normalizeVersion(ver);
+        }
+      }
+    } catch (IOException ignored) {
+    }
+    return "";
+  }
+
+  private static boolean isValidJarArchive(Path jarPath) {
+    try {
+      ReleaseVersionHelper.verifyJarArchiveStructure(jarPath);
+      return true;
+    } catch (IOException ex) {
+      return false;
+    }
   }
 
   /**
@@ -378,7 +818,7 @@ public final class GitHubReleaseUpdater {
         || latest.sha256DownloadUrl() == null
         || latest.sha256DownloadUrl().isBlank()) {
       lastFailedTag = latest.tagName();
-      throw new IOException(
+      throw new ReleaseIntegrityException(
           "Refusing unsigned/unverified release "
               + latest.tagName()
               + ": missing FluxTray.jar or FluxTray.jar.sha256 asset.");
@@ -454,7 +894,23 @@ public final class GitHubReleaseUpdater {
             "Deferred restart for " + latest.tagName() + ": robot became active.");
       }
 
-      Files.copy(absTarget, backupJar, StandardCopyOption.REPLACE_EXISTING);
+      if (isValidJarArchive(absTarget) || !Files.isRegularFile(backupJar)) {
+        Path backupTmp = backupJar.resolveSibling(backupJar.getFileName().toString() + ".tmp");
+        try {
+          Files.copy(absTarget, backupTmp, StandardCopyOption.REPLACE_EXISTING);
+          try {
+            Files.move(
+                backupTmp,
+                backupJar,
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE);
+          } catch (IOException atomicEx) {
+            Files.move(backupTmp, backupJar, StandardCopyOption.REPLACE_EXISTING);
+          }
+        } finally {
+          deleteQuietly(backupTmp);
+        }
+      }
       Path relaunchJavaExe = UpdateSwapLauncher.resolveJavaExecutable(preferJavaw);
       handoffLauncher.launchSwapAndRelaunch(
           ProcessHandle.current().pid(),

@@ -191,7 +191,8 @@ public final class FluxTrayTest {
               TrayPracticeUxTest::testTrayUx10FindRunMetadataAndRetryOnlyMissing,
               TrayPracticeUxTest::testTrayUx12AlertGroupingDisableSurfaceAndMicLevelCheck,
               TraySetupAndLaptopTest::testTrayUx07StandaloneLaptopLauncherAndPs51Contract,
-              TraySetupAndLaptopTest::testTrayUx08GuidedSetupTargetGuardCancellationAndPersistence);
+              TraySetupAndLaptopTest::testTrayUx08GuidedSetupTargetGuardCancellationAndPersistence,
+              TrayLaptopUpdateTest::testTrayUx06SeparatedLaptopUpdatesStageVerifyAndRecover);
       int ran = 0;
       for (RunnableTest suite : suites) {
         suite.run();

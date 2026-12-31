@@ -473,7 +473,10 @@ public final class FluxTrayMain {
         return executeBootstrapRoboRio(cmd, clockMs);
       }
       case VERSION -> {
-        System.out.println("FluxTray " + ReleaseVersionHelper.detectCurrentVersion());
+        String ver = ReleaseVersionHelper.detectCurrentVersion();
+        Path runningJar = ReleaseVersionHelper.resolveRunningJarPath().orElse(null);
+        verifyPendingCliRelaunchIfPresent(resolveStateDir(cmd), ver, runningJar, clockMs);
+        System.out.println("FluxTray " + ver);
         return 0;
       }
       case CHECK_UPDATE -> {
@@ -481,57 +484,222 @@ public final class FluxTrayMain {
             cmd.optionOrDefault("--update-repo", GitHubReleaseUpdater.resolveDefaultRepo());
         GitHubReleaseUpdater updater =
             new GitHubReleaseUpdater(repo, ReleaseVersionHelper.detectCurrentVersion());
-        AttemptJournal journal =
-            new AttemptJournal(
-                resolveStateDir(cmd), clockMs, null, ReleaseVersionHelper.detectCurrentVersion());
-        AttemptJournal.AttemptHandle attempt =
-            journal.startAttempt(
-                AttemptJournal.AttemptKind.APP_UPDATE, "laptop", repo, "", "CLI --check-update");
-        try {
-          var outcome = updater.checkForUpdate();
-          attempt.setTargetVersion(outcome.latestVersion());
-          attempt.finish(AttemptJournal.AttemptResult.SUCCESS, "0", outcome.message(), false);
-          System.out.println(outcome.message());
-          return 0;
-        } catch (Exception ex) {
-          attempt.finish(AttemptJournal.AttemptResult.FAILED, "1", ex.getMessage(), false);
-          throw ex;
-        }
+        return executeCheckUpdateWith(updater, resolveStateDir(cmd), clockMs);
       }
       case SELF_UPDATE -> {
         String repo =
             cmd.optionOrDefault("--update-repo", GitHubReleaseUpdater.resolveDefaultRepo());
         GitHubReleaseUpdater updater =
             new GitHubReleaseUpdater(repo, ReleaseVersionHelper.detectCurrentVersion());
-        AttemptJournal journal =
-            new AttemptJournal(
-                resolveStateDir(cmd), clockMs, null, ReleaseVersionHelper.detectCurrentVersion());
-        AttemptJournal.AttemptHandle attempt =
-            journal.startAttempt(
-                AttemptJournal.AttemptKind.APP_UPDATE, "laptop", repo, "", "CLI --self-update");
-        try {
-          Path runningJar =
-              ReleaseVersionHelper.resolveRunningJarPath()
-                  .orElseThrow(() ->
-                      new IllegalStateException(
-                          "Cannot --self-update when not running from a packaged FluxTray.jar"));
-          var outcome =
-              updater.checkAndStageUpdate(runningJar, List.of("--version"), false, () -> true);
-          attempt.setTargetVersion(outcome.latestVersion());
-          attempt.finish(
-              AttemptJournal.AttemptResult.SUCCESS,
-              "0",
-              outcome.message(),
-              outcome.stagedForRestart());
-          System.out.println(outcome.message());
-          return 0;
-        } catch (Exception ex) {
-          attempt.finish(AttemptJournal.AttemptResult.FAILED, "1", ex.getMessage());
-          throw ex;
-        }
+        Path runningJar = ReleaseVersionHelper.resolveRunningJarPath().orElse(null);
+        return executeSelfUpdateWith(updater, runningJar, resolveStateDir(cmd), clockMs);
       }
     }
     return 0;
+  }
+
+  static void verifyPendingCliRelaunchIfPresent(
+      Path stateDir, String runningVersion, Path runningJar, LongSupplier clockMs) {
+    if (stateDir == null
+        || !Files.isRegularFile(stateDir.resolve(LaptopUpdateStateStore.STATE_FILE_NAME))) {
+      return;
+    }
+    LaptopUpdateStateStore store = new LaptopUpdateStateStore(stateDir, clockMs);
+    java.util.Optional<LaptopUpdateStateStore.LaptopUpdateState> existing = store.load();
+    if (existing.isEmpty() || existing.get().pendingSwap() == null) {
+      return;
+    }
+    String sha = "";
+    if (runningJar != null && Files.isRegularFile(runningJar)) {
+      try {
+        sha = ReleaseVersionHelper.sha256Hex(Files.readAllBytes(runningJar));
+      } catch (IOException ignored) {
+      }
+    }
+    store.verifyRelaunchOnStartup(runningVersion, sha, existing.get().sourceRepo());
+  }
+
+  static int executeSelfUpdateWith(
+      GitHubReleaseUpdater updater, Path runningJar, Path stateDir, LongSupplier clockMs)
+      throws IOException {
+    AttemptJournal journal = new AttemptJournal(stateDir, clockMs, null, updater.currentVersion());
+    AttemptJournal.AttemptHandle attempt =
+        journal.startAttempt(
+            AttemptJournal.AttemptKind.APP_UPDATE,
+            "laptop",
+            updater.repoSlug(),
+            "",
+            "CLI --self-update");
+    if (runningJar == null || !Files.isRegularFile(runningJar)) {
+      String msg = "Cannot --self-update when not running from a packaged FluxTray.jar";
+      attempt.finish(AttemptJournal.AttemptResult.FAILED, "1", msg, false);
+      throw new IllegalStateException(msg);
+    }
+    LaptopUpdateStateStore store = new LaptopUpdateStateStore(stateDir, clockMs);
+    boolean[] pendingRecorded = {false};
+    String prevSha = "";
+    try {
+      prevSha = ReleaseVersionHelper.sha256Hex(Files.readAllBytes(runningJar));
+      GitHubReleaseUpdater.StageOutcome staged = updater.downloadAndStageVerified(runningJar);
+      attempt.setTargetVersion(staged.latestVersion());
+      if (!staged.staged()) {
+        store.recordOnlineCheck(
+            updater.currentVersion(),
+            prevSha,
+            updater.repoSlug(),
+            staged.checkStatus(),
+            staged.latestVersion(),
+            staged.tagName());
+        attempt.finish(AttemptJournal.AttemptResult.SUCCESS, "0", staged.message(), false);
+        System.out.println(staged.message());
+        return 0;
+      }
+      store.recordStaged(
+          updater.currentVersion(),
+          prevSha,
+          updater.repoSlug(),
+          new LaptopUpdateStateStore.StagedRelease(
+              staged.latestVersion(),
+              staged.tagName(),
+              staged.sha256(),
+              staged.stagedJar().toAbsolutePath().normalize().toString(),
+              clockMs.getAsLong(),
+              updater.repoSlug()));
+      String capturedPrevSha = prevSha;
+      updater.installStagedUpdate(
+          runningJar,
+          staged.stagedJar(),
+          staged.sha256(),
+          List.of("--version", "--state-dir", stateDir.toAbsolutePath().normalize().toString()),
+          false,
+          () -> true,
+          null,
+          () -> {
+            store.recordPendingSwap(
+                updater.currentVersion(),
+                capturedPrevSha,
+                updater.repoSlug(),
+                new LaptopUpdateStateStore.PendingSwap(
+                    updater.currentVersion(),
+                    capturedPrevSha,
+                    staged.latestVersion(),
+                    staged.tagName(),
+                    staged.sha256(),
+                    runningJar.toAbsolutePath().normalize().toString(),
+                    staged.stagedJar().toAbsolutePath().normalize().toString(),
+                    GitHubReleaseUpdater.backupJarPathFor(runningJar).toString(),
+                    clockMs.getAsLong(),
+                    false));
+            pendingRecorded[0] = true;
+          });
+      String msg =
+          "Verified "
+              + staged.tagName()
+              + " and scheduled restart (pending relaunch verification).";
+      attempt.finish(AttemptJournal.AttemptResult.SUCCESS, "0", msg, false);
+      System.out.println(msg);
+      return 0;
+    } catch (Exception ex) {
+      boolean offline = GitHubReleaseUpdater.isOfflineFailure(ex);
+      String msg =
+          LaptopUpdateStateStore.sanitize(
+              ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName());
+      if (pendingRecorded[0]) {
+        store.clearPendingSwapOnLaunchFailure(
+            updater.currentVersion(), prevSha, updater.repoSlug(), false, msg);
+      } else {
+        store.recordCheckFailure(
+            updater.currentVersion(), prevSha, updater.repoSlug(), offline, msg);
+      }
+      attempt.finish(
+          offline ? AttemptJournal.AttemptResult.CANCELLED : AttemptJournal.AttemptResult.FAILED,
+          offline ? "OFFLINE" : "1",
+          msg,
+          false);
+      throw ex;
+    }
+  }
+
+  static int executeCheckUpdateWith(
+      GitHubReleaseUpdater updater, Path stateDir, LongSupplier clockMs) throws IOException {
+    verifyPendingCliRelaunchIfPresent(
+        stateDir,
+        updater.currentVersion(),
+        ReleaseVersionHelper.resolveRunningJarPath().orElse(null),
+        clockMs);
+    LaptopUpdateStateStore store = new LaptopUpdateStateStore(stateDir, clockMs);
+    AttemptJournal journal = new AttemptJournal(stateDir, clockMs, null, updater.currentVersion());
+    AttemptJournal.AttemptHandle attempt =
+        journal.startAttempt(
+            AttemptJournal.AttemptKind.APP_UPDATE,
+            "laptop",
+            updater.repoSlug(),
+            "",
+            "CLI --check-update");
+    try {
+      java.util.Optional<GitHubReleaseUpdater.ReleaseInfo> latestOpt = updater.fetchLatestRelease();
+      String message;
+      if (latestOpt.isEmpty() || latestOpt.get().draft() || latestOpt.get().prerelease()) {
+        String tag = latestOpt.map(GitHubReleaseUpdater.ReleaseInfo::tagName).orElse("");
+        String lver = latestOpt.map(GitHubReleaseUpdater.ReleaseInfo::version).orElse("");
+        store.recordOnlineCheck(
+            updater.currentVersion(),
+            "",
+            updater.repoSlug(),
+            LaptopUpdateStateStore.CheckStatus.NO_RELEASE_PUBLISHED,
+            lver,
+            tag);
+        message = "No stable GitHub Release published yet — cannot confirm current.";
+      } else {
+        GitHubReleaseUpdater.ReleaseInfo latest = latestOpt.get();
+        attempt.setTargetVersion(latest.version());
+        boolean newer =
+            ReleaseVersionHelper.isNewerVersion(updater.currentVersion(), latest.version());
+        store.recordOnlineCheck(
+            updater.currentVersion(),
+            "",
+            updater.repoSlug(),
+            newer
+                ? LaptopUpdateStateStore.CheckStatus.UPDATE_AVAILABLE
+                : LaptopUpdateStateStore.CheckStatus.UP_TO_DATE,
+            latest.version(),
+            latest.tagName());
+        message =
+            newer
+                ? "Update available: "
+                    + updater.currentVersion()
+                    + " -> "
+                    + latest.version()
+                    + " ("
+                    + latest.tagName()
+                    + ")"
+                : "FluxTray "
+                    + updater.currentVersion()
+                    + " is up to date (latest: "
+                    + latest.version()
+                    + ").";
+      }
+      attempt.finish(AttemptJournal.AttemptResult.SUCCESS, "0", message, false);
+      System.out.println(message);
+      return 0;
+    } catch (Exception ex) {
+      boolean offline = GitHubReleaseUpdater.isOfflineFailure(ex);
+      String msg =
+          LaptopUpdateStateStore.sanitize(
+              ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName());
+      store.recordCheckFailure(updater.currentVersion(), "", updater.repoSlug(), offline, msg);
+      attempt.finish(
+          offline ? AttemptJournal.AttemptResult.CANCELLED : AttemptJournal.AttemptResult.FAILED,
+          offline ? "OFFLINE" : "1",
+          msg,
+          false);
+      System.err.println(
+          (offline
+                  ? "Offline or unreachable — cannot confirm current: "
+                  : "Check failed — cannot confirm current: ")
+              + msg);
+      throw ex;
+    }
   }
 
   public static void printSnapshotAudit(String label, FluxSystemSnapshot snap) {

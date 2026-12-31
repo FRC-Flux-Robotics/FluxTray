@@ -518,27 +518,72 @@ public final class TrayUi {
         TimeUnit.SECONDS);
 
     boolean autoUpdateEnabled = FluxTrayMain.isAutoUpdateEnabled(cmd);
-    if (autoUpdateEnabled && runningJarPath != null) {
-      String updateRepo =
-          cmd.optionOrDefault("--update-repo", GitHubReleaseUpdater.resolveDefaultRepo());
-      GitHubReleaseUpdater releaseUpdater =
+    String updateRepo =
+        cmd.optionOrDefault("--update-repo", GitHubReleaseUpdater.resolveDefaultRepo());
+    GitHubReleaseUpdater releaseUpdater;
+    try {
+      releaseUpdater =
           new GitHubReleaseUpdater(updateRepo, ReleaseVersionHelper.detectCurrentVersion());
-      List<String> relaunchArgs = List.of(rawArgs);
+    } catch (IllegalArgumentException badRepo) {
+      FluxTrayMain.appendTrayLog(logFile, "WARN", badRepo.getMessage());
+      releaseUpdater = new GitHubReleaseUpdater();
+    }
+    List<String> relaunchArgs = List.of(rawArgs);
+    Runnable restartTrayForUpdate =
+        () -> {
+          try {
+            try {
+              ntClient.close();
+            } catch (Throwable ignored) {
+            }
+            try {
+              scheduler.shutdownNow();
+            } catch (Throwable ignored) {
+            }
+            try {
+              audio.close();
+            } catch (Throwable ignored) {
+            }
+            // Non-blocking icon removal avoids deadlocking if the EDT holds a modal dialog.
+            try {
+              EventQueue.invokeLater(() -> {
+                try {
+                  tray.remove(icon);
+                } catch (Throwable ignored) {
+                }
+              });
+            } catch (Throwable ignored) {
+            }
+          } finally {
+            try {
+              instanceLock.close();
+            } catch (Throwable ignored) {
+            }
+            Thread failsafe =
+                new Thread(
+                    () -> {
+                      try {
+                        Thread.sleep(5_000L);
+                      } catch (InterruptedException ignored) {
+                      }
+                      Runtime.getRuntime().halt(0);
+                    },
+                    "fluxtray-exit-failsafe");
+            failsafe.setDaemon(true);
+            failsafe.start();
+            System.exit(0);
+          }
+        };
+    controller.configureLaptopUpdater(
+        releaseUpdater,
+        runningJarPath,
+        relaunchArgs,
+        true,
+        autoUpdateEnabled,
+        restartTrayForUpdate);
+    if (autoUpdateEnabled && runningJarPath != null) {
       scheduler.scheduleWithFixedDelay(
-          () ->
-              controller.submitUpdateCheckIfIdle(
-                  releaseUpdater,
-                  runningJarPath,
-                  relaunchArgs,
-                  true,
-                  () -> {
-                    ntClient.close();
-                    scheduler.shutdownNow();
-                    audio.close();
-                    removeTrayIconSynchronously(tray, icon);
-                    instanceLock.close();
-                    System.exit(0);
-                  }),
+          controller::submitCheckAndStageLaptopUpdateIfIdle,
           GitHubReleaseUpdater.DEFAULT_INITIAL_DELAY_SECONDS,
           TimeUnit.MINUTES.toSeconds(GitHubReleaseUpdater.DEFAULT_CHECK_INTERVAL_MINUTES),
           TimeUnit.SECONDS);
@@ -634,6 +679,9 @@ public final class TrayUi {
     menu.add(exitItem);
 
     tray.add(icon);
+    controller.verifyAppUpdateRelaunchOnStartup();
+    LaptopUpdateStateStore.writeRelaunchReadyMarker(
+        stateDir, ReleaseVersionHelper.detectCurrentVersion());
     FluxTrayMain.appendTrayLog(
         logFile,
         "INFO",
@@ -730,6 +778,9 @@ public final class TrayUi {
     MenuItem checkLaptopItem = new MenuItem("Check or Repair Laptop...");
     checkLaptopItem.addActionListener(e -> openCheckLaptop.run());
 
+    MenuItem checkAppUpdateItem = new MenuItem("Check for Laptop Update...");
+    checkAppUpdateItem.addActionListener(e -> controller.submitCheckLaptopUpdate(true, st -> {}));
+
     codeMenu.add(deployItem);
     codeMenu.add(rollbackMenu);
     codeMenu.addSeparator();
@@ -737,6 +788,7 @@ public final class TrayUi {
     codeMenu.addSeparator();
     codeMenu.add(initItem);
     codeMenu.add(checkLaptopItem);
+    codeMenu.add(checkAppUpdateItem);
     codeMenu.add(pauseItem);
     codeMenu.add(autoApplyItem);
     return codeMenu;
