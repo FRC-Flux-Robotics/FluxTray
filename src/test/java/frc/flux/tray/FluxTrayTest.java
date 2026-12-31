@@ -3395,8 +3395,9 @@ public final class FluxTrayTest {
     long timeoutStartMs = System.currentTimeMillis();
     boolean timedOut = false;
     try {
+      // Trailing "; true" prevents bash implicit exec so both bash and dash fork a child sleep.
       ssh.runLocalProcess(
-          List.of("/bin/sh", "-c", "sleep 30"), largePayload, Duration.ofMillis(400));
+          List.of("/bin/sh", "-c", "sleep 30; true"), largePayload, Duration.ofMillis(400));
     } catch (IOException expected) {
       timedOut = expected.getMessage().toLowerCase(Locale.ROOT).contains("timed out");
     }
@@ -3751,7 +3752,7 @@ public final class FluxTrayTest {
     Path hangingJava = temp.resolve("hanging-java.sh");
     Files.writeString(
         hangingJava,
-        "#!/bin/sh\necho 'starting hung self-test'\nsleep 30\n",
+        "#!/bin/sh\necho 'starting hung self-test'\nsleep 30\ntrue\n",
         StandardCharsets.UTF_8);
     hangingJava.toFile().setExecutable(true);
     Path dummyJar = temp.resolve("dummy.jar");

@@ -61,17 +61,17 @@ final class UpdateSwapLauncher {
       long timeoutMs = Math.max(1L, timeout.toMillis());
       boolean finished = p.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
       if (!finished) {
-        p.destroyForcibly();
+        SshRobotTransport.destroyProcessTree(p);
         return false;
       }
       drainer.join(2_000L);
       return p.exitValue() == 0;
     } catch (InterruptedException e) {
-      p.destroyForcibly();
+      SshRobotTransport.destroyProcessTree(p);
       Thread.currentThread().interrupt();
       throw new IOException("Interrupted running staged JAR --self-test", e);
     } finally {
-      p.destroyForcibly();
+      SshRobotTransport.destroyProcessTree(p);
       drainer.interrupt();
       try {
         drainer.join(1_000L);

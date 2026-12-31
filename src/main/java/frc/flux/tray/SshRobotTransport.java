@@ -258,10 +258,25 @@ public final class SshRobotTransport implements RobotTransport {
     abortActiveProcesses();
   }
 
+  /**
+   * Forcibly terminates a process and any descendants before killing the parent (avoids orphan pipe
+   * holds).
+   */
+  static void destroyProcessTree(Process p) {
+    if (p == null) {
+      return;
+    }
+    try {
+      p.descendants().forEach(ProcessHandle::destroyForcibly);
+    } catch (RuntimeException ignored) {
+    }
+    p.destroyForcibly();
+  }
+
   /** Forcibly terminates any in-flight {@code ssh} OS subprocesses. */
   public void abortActiveProcesses() {
     for (Process p : activeProcesses) {
-      p.destroyForcibly();
+      destroyProcessTree(p);
     }
     activeProcesses.clear();
   }
@@ -459,7 +474,7 @@ public final class SshRobotTransport implements RobotTransport {
       long timeoutMs = Math.max(1L, timeout.toMillis());
       boolean finished = p.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
       if (!finished) {
-        p.destroyForcibly();
+        destroyProcessTree(p);
         if (stdoutTargetFile != null) {
           Files.deleteIfExists(stdoutTargetFile);
         }
@@ -483,7 +498,7 @@ public final class SshRobotTransport implements RobotTransport {
       String stdout = new String(rawStdout, StandardCharsets.UTF_8);
       return new ProcessResult(exitCode, stdout, stderr, rawStdout);
     } catch (InterruptedException e) {
-      p.destroyForcibly();
+      destroyProcessTree(p);
       if (stdoutTargetFile != null) {
         try {
           Files.deleteIfExists(stdoutTargetFile);
@@ -494,7 +509,7 @@ public final class SshRobotTransport implements RobotTransport {
       throw new IOException("Interrupted waiting for SSH", e);
     } finally {
       activeProcesses.remove(p);
-      p.destroyForcibly();
+      destroyProcessTree(p);
       if (inWriter != null) {
         inWriter.interrupt();
         try {

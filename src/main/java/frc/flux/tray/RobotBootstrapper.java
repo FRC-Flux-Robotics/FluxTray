@@ -336,7 +336,7 @@ public final class RobotBootstrapper {
         try {
           boolean finished = p.waitFor(30L, TimeUnit.SECONDS);
           if (!finished) {
-            p.destroyForcibly();
+            SshRobotTransport.destroyProcessTree(p);
             throw new IOException("ssh-keygen timed out generating " + privateKeyPath);
           }
           if (p.exitValue() != 0) {
@@ -344,7 +344,7 @@ public final class RobotBootstrapper {
           }
         } catch (InterruptedException ie) {
           Thread.currentThread().interrupt();
-          p.destroyForcibly();
+          SshRobotTransport.destroyProcessTree(p);
           throw new IOException("Interrupted running ssh-keygen", ie);
         }
       }
@@ -377,7 +377,7 @@ public final class RobotBootstrapper {
       try {
         boolean finished = p.waitFor(60L, TimeUnit.SECONDS);
         if (!finished) {
-          p.destroyForcibly();
+          SshRobotTransport.destroyProcessTree(p);
           throw new IOException("Interactive SSH key install timed out for " + user + "@" + host);
         }
         if (p.exitValue() != 0) {
@@ -386,7 +386,7 @@ public final class RobotBootstrapper {
         }
       } catch (InterruptedException ie) {
         Thread.currentThread().interrupt();
-        p.destroyForcibly();
+        SshRobotTransport.destroyProcessTree(p);
         throw new IOException("Interrupted during interactive SSH key install", ie);
       }
     }
