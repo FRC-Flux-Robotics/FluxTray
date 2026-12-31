@@ -158,17 +158,17 @@ if defined OPT_LAPTOP_ID (
   if defined LAST_FAILED (
     echo.
     echo Retrying failed checks: %LAST_FAILED%
-    "%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -LaptopId "%OPT_LAPTOP_ID%" -OnlyChecks "%LAST_FAILED%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%"
+    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -LaptopId "%OPT_LAPTOP_ID%" -OnlyChecks "%LAST_FAILED%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" <nul
   ) else (
-    "%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -LaptopId "%OPT_LAPTOP_ID%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%"
+    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -LaptopId "%OPT_LAPTOP_ID%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" <nul
   )
 ) else (
   if defined LAST_FAILED (
     echo.
     echo Retrying failed checks: %LAST_FAILED%
-    "%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -OnlyChecks "%LAST_FAILED%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%"
+    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -OnlyChecks "%LAST_FAILED%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" <nul
   ) else (
-    "%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%"
+    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" <nul
   )
 )
 set "PS_RC=%ERRORLEVEL%"
@@ -190,6 +190,7 @@ if defined LAST_SYNC (
   echo Drive report sync: !LAST_SYNC!
   endlocal
 )
+set "POST_TRIES=0"
 if defined LAST_FAILED (
   echo Failed / blocked checks: %LAST_FAILED%
   echo Fix the items listed, then choose [R] to retry only failed checks.
@@ -229,10 +230,13 @@ if /i "%POST%"=="O" (
   ) else (
     echo No shareable report path was recorded.
   )
+  set "POST_TRIES=0"
   goto :post_prompt_again
 )
 if /i "%POST%"=="A" goto :menu
 if /i "%POST%"=="Q" goto :cleanup_exit
+set /a "POST_TRIES+=1"
+if %POST_TRIES% GEQ 3 goto :cleanup_exit
 goto :post_prompt_again
 
 :post_prompt_again

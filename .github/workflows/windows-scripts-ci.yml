@@ -21,6 +21,7 @@ permissions:
 jobs:
   windows-ps51-and-cmd:
     runs-on: windows-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout FluxTray
         uses: actions/checkout@v4
@@ -73,6 +74,7 @@ jobs:
 
       - name: Runtime smoke-test setup-ct-laptop.ps1 functions (PS 5.1)
         shell: powershell
+        timeout-minutes: 3
         run: |
           $ErrorActionPreference = 'Stop'
           $ps1Path = (Resolve-Path 'scripts\setup-ct-laptop.ps1').Path
@@ -150,6 +152,7 @@ jobs:
 
       - name: Run check-laptop.cmd --check --no-launch
         shell: cmd
+        timeout-minutes: 3
         run: |
           call scripts\check-laptop.cmd --check --no-launch > "%RUNNER_TEMP%\cmd-out.txt" 2>&1
           set "RC=%ERRORLEVEL%"
@@ -176,7 +179,11 @@ jobs:
             exit /b 1
           )
           REM Exercise interactive menu + full chained if/else-if/else block (would catch unescaped ')').
-          (echo 2& echo Q) | call scripts\check-laptop.cmd > "%RUNNER_TEMP%\cmd-interactive.txt" 2>&1
+          (
+            echo 2
+            echo Q
+          ) > "%RUNNER_TEMP%\cmd-in.txt"
+          call scripts\check-laptop.cmd < "%RUNNER_TEMP%\cmd-in.txt" > "%RUNNER_TEMP%\cmd-interactive.txt" 2>&1
           set "IRC=%ERRORLEVEL%"
           if not "%IRC%"=="1" (
             type "%RUNNER_TEMP%\cmd-interactive.txt"
@@ -230,6 +237,7 @@ jobs:
 
   ubuntu-build-and-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout FluxTray
         uses: actions/checkout@v4
