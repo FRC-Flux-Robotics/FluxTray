@@ -32,9 +32,24 @@ import java.util.function.LongSupplier;
 public final class RobotSetupStateStore {
 
   public static final String SESSION_FILE_NAME = "setup-session.json";
+
+  /**
+   * Registered physical controller hex serials mapped to canonical fleet robot IDs (mirrors {@code
+   * Flux-RoboRIO-2027} {@code RobotIdentity.HARDWARE_SERIAL_MAP}; normalized uppercase hex without
+   * {@code 0x}).
+   */
+  public static final Map<String, String> REGISTERED_HARDWARE_SERIALS =
+      Map.of("025CDDCC", "CHASSIS_3");
+
   private static final DateTimeFormatter TS_FMT =
       DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss 'UTC'", Locale.ROOT)
           .withZone(ZoneOffset.UTC);
+
+  /** Whether guided setup must install & verify a clean STABLE package or only identity/SSH. */
+  public enum SetupMode {
+    FULL_STABLE,
+    IDENTITY_ONLY
+  }
 
   /** Ordered setup milestones; {@link #advanceVerifiedStep} never regresses for the same target. */
   public enum SetupStep {
@@ -76,6 +91,7 @@ public final class RobotSetupStateStore {
     BLOCKED_WRONG_TARGET,
     FAILED,
     COMPLETE_UNVERIFIED,
+    IDENTITY_ONLY_COMPLETE,
     COMPLETE;
 
     public static SessionStatus parseOrDefault(String raw, SessionStatus fallback) {
@@ -97,8 +113,12 @@ public final class RobotSetupStateStore {
     UNREACHABLE_NEEDS_SSH,
     MISMATCH_ROBOT_ID,
     MISMATCH_CONFLICTING_IDENTITY,
+    MISMATCH_HARDWARE_SERIAL,
     MISMATCH_PLATFORM,
     MISMATCH_PACKAGE_PLATFORM,
+    MISSING_STABLE_PACKAGE,
+    MISMATCH_PACKAGE_CHANNEL,
+    BLOCKED_OTHER_LAPTOP,
     BLOCKED_DRIVING,
     INVALID_INPUT
   }
@@ -158,7 +178,16 @@ public final class RobotSetupStateStore {
       sb.append("Heartbeat             : ").append(heartbeatSummary).append('\n');
       if (!hardwareSerial.isBlank()) {
         sb.append("Hardware serial       : ").append(hardwareSerial).append('\n');
+      } else if (reachable) {
+        sb.append("Hardware serial       : UNKNOWN (unreadable)\n");
       }
+      Optional<String> regSerial = registeredSerialForRobot(intendedRobotId);
+      sb.append("Registered serial     : ")
+          .append(
+              regSerial.isPresent()
+                  ? regSerial.get() + " (" + intendedRobotId + ")"
+                  : "None registered yet for " + intendedRobotId)
+          .append('\n');
       if (!currentCodeSummary.isBlank()) {
         sb.append("Installed code        : ").append(currentCodeSummary).append('\n');
       }
@@ -168,6 +197,8 @@ public final class RobotSetupStateStore {
             .append(" — ")
             .append(packageValid ? packageSummary : "INVALID: " + packageError)
             .append('\n');
+      } else if (verdict == TargetMatchVerdict.MISSING_STABLE_PACKAGE) {
+        sb.append("STABLE package        : MISSING (required for full initialization)\n");
       } else {
         sb.append("STABLE package        : None selected (identity & SSH key only)\n");
       }
@@ -314,10 +345,129 @@ public final class RobotSetupStateStore {
         + " confirmation is active again). Your last verified step was saved.";
   }
 
+  /** Normalizes a hardware serial to uppercase hex without {@code 0x}, or {@code ""} if blank. */
+  public static String normalizeHardwareSerial(String raw) {
+    if (raw == null || raw.isBlank()) {
+      return "";
+    }
+    String s = raw.trim().toUpperCase(Locale.ROOT);
+    if (s.startsWith("0X")) {
+      s = s.substring(2);
+    }
+    return s;
+  }
+
+  /** Returns the registered controller serial for {@code robotId}, if one is recorded. */
+  public static Optional<String> registeredSerialForRobot(String robotId) {
+    if (robotId == null || robotId.isBlank()) {
+      return Optional.empty();
+    }
+    String norm = robotId.trim().toUpperCase(Locale.ROOT);
+    for (Map.Entry<String, String> e : REGISTERED_HARDWARE_SERIALS.entrySet()) {
+      if (norm.equals(e.getValue())) {
+        return Optional.of(e.getKey());
+      }
+    }
+    return Optional.empty();
+  }
+
+  /** Returns the canonical robot ID registered to {@code rawSerial}, if recorded. */
+  public static Optional<String> registeredRobotForSerial(String rawSerial) {
+    String norm = normalizeHardwareSerial(rawSerial);
+    if (norm.isEmpty()) {
+      return Optional.empty();
+    }
+    return Optional.ofNullable(REGISTERED_HARDWARE_SERIALS.get(norm));
+  }
+
   /**
-   * Probes a target controller and validates the optional STABLE package without performing any
-   * remote write. Refuses driving controllers, mismatched robot IDs, conflicting identities, wrong
-   * platforms, and invalid/wrong-platform packages.
+   * Validates {@code observedSerial} against the registered serial table and an optional previously
+   * previewed {@code expectedSerial}. Returns {@code null} when allowed, or a stop reason.
+   */
+  public static String checkHardwareSerial(
+      String intendedRobotId,
+      String observedSerial,
+      boolean allowSerialReplacement,
+      String expectedSerial) {
+    String normIntended = safe(intendedRobotId).toUpperCase(Locale.ROOT);
+    String obs = normalizeHardwareSerial(observedSerial);
+    String exp = normalizeHardwareSerial(expectedSerial);
+    if (!exp.isEmpty() && !exp.equals(obs)) {
+      return "STOP: Controller hardware serial changed between check ("
+          + exp
+          + ") and confirmation ("
+          + (obs.isEmpty() ? "unreadable" : obs)
+          + "). Re-check target; no writes performed.";
+    }
+    if (allowSerialReplacement) {
+      return null;
+    }
+    Optional<String> ownerBySerial = registeredRobotForSerial(obs);
+    if (ownerBySerial.isPresent() && !ownerBySerial.get().equals(normIntended)) {
+      return "STOP: Connected controller serial "
+          + obs
+          + " is registered to "
+          + ownerBySerial.get()
+          + ", not "
+          + normIntended
+          + ". Check cables or use supervised controller replacement (mentor); no writes"
+          + " performed.";
+    }
+    Optional<String> registered = registeredSerialForRobot(normIntended);
+    if (registered.isPresent()) {
+      if (obs.isEmpty()) {
+        return "STOP: Could not read controller hardware serial; "
+            + normIntended
+            + " requires registered serial "
+            + registered.get()
+            + ". Use supervised controller replacement (mentor) if swapping hardware; no writes"
+            + " performed.";
+      }
+      if (!registered.get().equals(obs)) {
+        return "STOP: Hardware serial mismatch. "
+            + normIntended
+            + " is registered to "
+            + registered.get()
+            + ", but connected controller reports "
+            + obs
+            + ". Check cables or use supervised controller replacement (mentor); no writes"
+            + " performed.";
+      }
+    }
+    return null;
+  }
+
+  /** Formats a compact machine- and human-readable serial verification token for status output. */
+  public static String formatSerialMatchStatus(String intendedRobotId, String observedSerial) {
+    String normIntended = safe(intendedRobotId).toUpperCase(Locale.ROOT);
+    String obs = normalizeHardwareSerial(observedSerial);
+    Optional<String> registered = registeredSerialForRobot(normIntended);
+    Optional<String> ownerBySerial = registeredRobotForSerial(obs);
+    if (ownerBySerial.isPresent()
+        && !normIntended.isEmpty()
+        && !ownerBySerial.get().equals(normIntended)) {
+      return "MISMATCH_OTHER_ROBOT (" + obs + " is registered to " + ownerBySerial.get() + ")";
+    }
+    if (registered.isEmpty()) {
+      return obs.isEmpty()
+          ? "UNREGISTERED (serial unreadable)"
+          : "UNREGISTERED (no serial registered for "
+              + (normIntended.isEmpty() ? "unknown robot" : normIntended)
+              + ")";
+    }
+    if (obs.isEmpty()) {
+      return "UNKNOWN (serial unreadable; expected " + registered.get() + ")";
+    }
+    if (registered.get().equals(obs)) {
+      return "MATCH";
+    }
+    return "MISMATCH (expected " + registered.get() + ", got " + obs + ")";
+  }
+
+  /**
+   * Probes a target controller for full clean-STABLE setup without performing any remote write.
+   * Refuses driving controllers, missing/non-STABLE/dirty packages, mismatched hardware serials,
+   * mismatched robot IDs, conflicting identities, and wrong platforms.
    */
   public static TargetProbeResult probeTarget(
       String rawIntendedRobotId,
@@ -325,7 +475,36 @@ public final class RobotSetupStateStore {
       RobotFileOps robot,
       Path stablePackageZip,
       RobotSafetyLockout lockout) {
+    return probeTarget(
+        rawIntendedRobotId,
+        displayHost,
+        robot,
+        stablePackageZip,
+        lockout,
+        SetupMode.FULL_STABLE,
+        null,
+        false,
+        false,
+        null);
+  }
+
+  /**
+   * Probes a target controller with explicit setup mode, optional laptop ownership check,
+   * supervised replacement flag, and optional previously previewed hardware serial.
+   */
+  public static TargetProbeResult probeTarget(
+      String rawIntendedRobotId,
+      String displayHost,
+      RobotFileOps robot,
+      Path stablePackageZip,
+      RobotSafetyLockout lockout,
+      SetupMode setupMode,
+      String expectedLaptopId,
+      boolean forceOverwriteOtherLaptop,
+      boolean allowSerialReplacement,
+      String expectedHardwareSerial) {
     Objects.requireNonNull(robot, "robot must not be null");
+    SetupMode mode = setupMode != null ? setupMode : SetupMode.FULL_STABLE;
     String expectedPlatform = safe(robot.controllerPlatform());
     String host =
         (displayHost != null && !displayHost.isBlank())
@@ -346,31 +525,46 @@ public final class RobotSetupStateStore {
     String pkgSummary = "";
     boolean pkgValid = true;
     String pkgError = "";
-    if (stablePackageZip != null && !stablePackageZip.toString().isBlank()) {
+    boolean pkgWrongChannel = false;
+    boolean hasPkgArg = stablePackageZip != null && !stablePackageZip.toString().isBlank();
+    if (hasPkgArg) {
       pkgName =
           stablePackageZip.getFileName() != null
               ? stablePackageZip.getFileName().toString()
               : stablePackageZip.toString();
-      if (!Files.isRegularFile(stablePackageZip)) {
+      if (mode == SetupMode.IDENTITY_ONLY) {
+        pkgValid = false;
+        pkgError = "clear the package field when running identity-only setup";
+      } else if (!Files.isRegularFile(stablePackageZip)) {
         pkgValid = false;
         pkgError = "selected package file does not exist";
       } else {
         try {
           PackageManifest m =
               PackageDeployer.validatePackageArchiveLocally(stablePackageZip, expectedPlatform);
-          String warn =
-              "STABLE".equalsIgnoreCase(m.channel())
-                  ? ""
-                  : " [WARNING: channel is " + m.channel() + ", not STABLE]";
+          boolean isCleanStable = "STABLE".equalsIgnoreCase(m.channel()) && !m.gitDirty();
+          if (!isCleanStable) {
+            pkgValid = false;
+            pkgWrongChannel = true;
+            pkgError =
+                m.gitDirty()
+                    ? "package is dirty (gitDirty=true); full initialization requires a clean"
+                        + " STABLE package"
+                    : "channel is "
+                        + m.channel()
+                        + "; full initialization requires a clean STABLE package";
+          }
           pkgSummary =
               m.packageName()
                   + " ["
                   + m.channel()
+                  + (m.gitDirty() ? " DIRTY" : "")
                   + "] git="
                   + m.gitSha()
+                  + " cfg="
+                  + m.configSha()
                   + " target="
-                  + m.targetPlatform()
-                  + warn;
+                  + m.targetPlatform();
         } catch (IOException | IllegalArgumentException | IllegalStateException ex) {
           pkgValid = false;
           pkgError = sanitize(ex.getMessage() != null ? ex.getMessage() : "invalid package");
@@ -400,7 +594,35 @@ public final class RobotSetupStateStore {
           "STOP: Robot is Enabled or attached to FMS. Disable and disconnect from FMS first.");
     }
 
+    if (mode == SetupMode.FULL_STABLE && !hasPkgArg) {
+      return new TargetProbeResult(
+          intended,
+          host,
+          expectedPlatform,
+          false,
+          "",
+          "",
+          "Not checked (select approved clean STABLE package first)",
+          true,
+          false,
+          "",
+          "",
+          "",
+          "",
+          "",
+          false,
+          "no STABLE package selected",
+          TargetMatchVerdict.MISSING_STABLE_PACKAGE,
+          "STOP: Full initialization requires an approved clean STABLE .fluxpkg.zip so"
+              + " Restore STABLE can be verified and seeded. Select a STABLE package, or switch to"
+              + " separate identity-only setup (mentor/advanced).");
+    }
+
     if (!pkgValid) {
+      TargetMatchVerdict badVerdict =
+          pkgWrongChannel
+              ? TargetMatchVerdict.MISMATCH_PACKAGE_CHANNEL
+              : TargetMatchVerdict.MISMATCH_PACKAGE_PLATFORM;
       return new TargetProbeResult(
           intended,
           host,
@@ -418,12 +640,12 @@ public final class RobotSetupStateStore {
           pkgSummary,
           false,
           pkgError,
-          TargetMatchVerdict.MISMATCH_PACKAGE_PLATFORM,
+          badVerdict,
           "STOP: Selected package failed validation ("
               + pkgError
-              + "). Pick a valid STABLE package for "
+              + "). Pick an approved clean STABLE package for "
               + expectedPlatform
-              + " or clear the package field.");
+              + ".");
     }
 
     RobotFileOps recovery = robot.forRecoveryRestore();
@@ -587,6 +809,53 @@ public final class RobotSetupStateStore {
                 + ", but controller reports "
                 + detectedId
                 + ". Check cables or pick the right robot; no writes performed.");
+      }
+      String serialErr =
+          checkHardwareSerial(intended, serial, allowSerialReplacement, expectedHardwareSerial);
+      if (serialErr != null) {
+        return new TargetProbeResult(
+            intended,
+            host,
+            expectedPlatform,
+            true,
+            detectedId,
+            idFileRaw,
+            hbSummary,
+            !hbPresent,
+            false,
+            detectedPlatform,
+            serial,
+            codeSummary,
+            pkgName,
+            pkgSummary,
+            true,
+            "",
+            TargetMatchVerdict.MISMATCH_HARDWARE_SERIAL,
+            serialErr);
+      }
+      Optional<String> ownerErr =
+          PackageDeployer.checkDeployOwnership(
+              recovery, expectedLaptopId, forceOverwriteOtherLaptop);
+      if (ownerErr.isPresent()) {
+        return new TargetProbeResult(
+            intended,
+            host,
+            expectedPlatform,
+            true,
+            detectedId,
+            idFileRaw,
+            hbSummary,
+            !hbPresent,
+            false,
+            detectedPlatform,
+            serial,
+            codeSummary,
+            pkgName,
+            pkgSummary,
+            true,
+            "",
+            TargetMatchVerdict.BLOCKED_OTHER_LAPTOP,
+            ownerErr.get());
       }
       if (detectedId.isBlank()) {
         return new TargetProbeResult(
@@ -765,7 +1034,9 @@ public final class RobotSetupStateStore {
     String keepSeeded = "";
     if (existing.isPresent()
         && existing.get().sameTarget(robotId, host, platform)
-        && existing.get().status() != SessionStatus.COMPLETE) {
+        && existing.get().status() != SessionStatus.COMPLETE
+        && existing.get().status() != SessionStatus.IDENTITY_ONLY_COMPLETE
+        && safe(stablePackagePath).equals(existing.get().stablePackagePath())) {
       keepStep = existing.get().lastVerifiedStep();
       keepDetected = existing.get().detectedRobotId();
       keepSerial = existing.get().hardwareSerial();

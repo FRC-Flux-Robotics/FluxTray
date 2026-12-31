@@ -26,9 +26,11 @@ param(
   [string]$FailedChecksFile = "",
   [string]$ReportPointerFile = "",
   [string]$SyncStatusFile = "",
+  [string]$RobotStatusFile = "",
   [string]$ShareReportPath = "",
   [string]$BundleDir = "",
-  [switch]$SkipRobotCheck
+  [switch]$SkipRobotCheck,
+  [switch]$OpenSetup
 )
 
 $ErrorActionPreference = "Stop"
@@ -779,7 +781,7 @@ function Resolve-LatestBundle([string]$ExplicitBundleDir, [string]$HubPath) {
   return Test-VerifiedBundle $dirs[0].FullName
 }
 
-function Remove-ObsoleteOwnedStagingFiles([string]$InstallDirPath, [string]$KeepStableName, [bool]$JarVerified) {
+function Remove-ObsoleteOwnedStagingFiles([string]$InstallDirPath, [string]$KeepStableName, [bool]$JarVerified, [bool]$RelaunchVerified = $false) {
   $removed = @()
   if ([string]::IsNullOrWhiteSpace($InstallDirPath) -or (-not (Test-Path -LiteralPath $InstallDirPath -PathType Container))) {
     return $removed
@@ -788,9 +790,12 @@ function Remove-ObsoleteOwnedStagingFiles([string]$InstallDirPath, [string]$Keep
   foreach ($f in $items) {
     $n = $f.Name
     $isObsolete = $false
+    # Never delete FluxTray.jar.bak (owned by FluxTray's in-app backup recovery).
     if ($n -match '\.(tmp|part|gdownload)$') {
       $isObsolete = $true
-    } elseif ($JarVerified -and ($n -eq "FluxTray.jar.old" -or $n -eq "FluxTray.jar.bak" -or $n -eq "FluxTray.jar.prev")) {
+    } elseif ($JarVerified -and ($n -eq "FluxTray.jar.old")) {
+      $isObsolete = $true
+    } elseif ($JarVerified -and $RelaunchVerified -and ($n -eq "FluxTray.jar.prev")) {
       $isObsolete = $true
     } elseif ($n -match '^r2-.*\.(cmd|ps1)$') {
       $isObsolete = $true
@@ -813,15 +818,28 @@ function Parse-RobotStatusOutput([string]$RawText, [string]$ExpectedRobotId) {
   $text = if ($null -eq $RawText) { "" } else { $RawText }
   $obsId = if ($text -match '(?m)^Robot Identity\s*:\s*(\S+)') { $matches[1].Trim() } else { "UNKNOWN" }
   $obsSerial = if ($text -match '(?m)^Hardware Serial\s*:\s*(\S+)') { $matches[1].Trim() } else { "UNKNOWN" }
+  $obsSerialMatch = if ($text -match '(?m)^Serial Match\s*:\s*([^\r\n]+)') { $matches[1].Trim() } else { "UNKNOWN" }
   $obsHbLive = if ($text -match '(?m)^Heartbeat Live\s*:\s*([^\r\n]+)') { $matches[1].Trim() } else { "UNKNOWN" }
   $obsStamp = if ($text -match '(?m)^Deploy Stamp\s*:\s*([^\r\n]+)') { $matches[1].Trim() } else { "UNKNOWN" }
   $obsPrev = if ($text -match '(?m)^prev_stable\.jar\s*:\s*(\S+)') { $matches[1].Trim() } else { "UNKNOWN" }
-  $obsErrCnt = if ($text -match '(?m)^Recent Log Errors\s*:\s*(\d+)') { [int]$matches[1] } else { -1 }
+  $obsRunMeta = if ($text -match '(?m)^Run Metadata\s*:\s*([^\r\n]+)') { $matches[1].Trim() } else { "UNKNOWN" }
+  $obsErrRaw = if ($text -match '(?m)^Recent Log Errors\s*:\s*([^\r\n]+)') { $matches[1].Trim() } else { "UNKNOWN" }
+  $obsErrCnt = if ($obsErrRaw -match '^(\d+)$') { [int]$matches[1] } else { -1 }
   $hasFwMismatch = $text -match 'FirmwareVersNotCompatible'
-  $summaryLine = "id=$obsId, serial=$obsSerial, hb=$obsHbLive, stamp=$obsStamp, prev_stable=$obsPrev, logErrors=$obsErrCnt"
+  $hasSerialMismatch = $obsSerialMatch.StartsWith("MISMATCH")
+  $summaryLine = "id=$obsId, serial=$obsSerial ($obsSerialMatch), hb=$obsHbLive, stamp=$obsStamp, runMeta=$obsRunMeta, prev_stable=$obsPrev, logErrors=$obsErrRaw; unchecked: battery, live config, all CAN firmware"
   $issues = @()
   if ($obsId -eq "UNKNOWN" -or (-not [string]::Equals($obsId, $ExpectedRobotId, [System.StringComparison]::OrdinalIgnoreCase))) {
     $issues += "expected $ExpectedRobotId"
+  }
+  if ($hasSerialMismatch) {
+    $issues += "hardware serial mismatch ($obsSerialMatch)"
+  } elseif ($obsSerialMatch.StartsWith("UNKNOWN")) {
+    $issues += "hardware serial unreadable/unknown ($obsSerialMatch)"
+  } elseif ($obsSerialMatch.StartsWith("UNREGISTERED")) {
+    $issues += "hardware serial unregistered ($obsSerialMatch)"
+  } elseif ($obsSerialMatch -ne "MATCH") {
+    $issues += "unexpected serial check ($obsSerialMatch)"
   }
   if ($obsHbLive.StartsWith("FRESH_ENABLED")) {
     $issues += "robot is ENABLED"
@@ -833,6 +851,9 @@ function Parse-RobotStatusOutput([string]$RawText, [string]$ExpectedRobotId) {
   if ($obsStamp -eq "ABSENT" -or $obsStamp -eq "UNKNOWN") {
     $issues += "deploy stamp missing"
   }
+  if ($obsRunMeta.StartsWith("UNKNOWN")) {
+    $issues += "robot run metadata unavailable ($obsRunMeta)"
+  }
   if ($obsPrev -ne "PRESENT") {
     $issues += "prev_stable.jar $obsPrev"
   }
@@ -840,16 +861,20 @@ function Parse-RobotStatusOutput([string]$RawText, [string]$ExpectedRobotId) {
     $issues += "CAN firmware mismatch (FirmwareVersNotCompatible)"
   }
   if ($obsErrCnt -lt 0) {
-    $issues += "recent log error count unreadable"
+    $issues += "recent robot log unreadable/missing ($obsErrRaw)"
   } elseif ($obsErrCnt -gt 0) {
     $issues += "$obsErrCnt recent log error(s)"
   }
   return [pscustomobject]@{
-    RobotId       = $obsId
-    Summary       = $summaryLine
-    Issues        = $issues
-    HasFwMismatch = [bool]$hasFwMismatch
-    Ok            = ($issues.Count -eq 0)
+    RobotId           = $obsId
+    HardwareSerial    = $obsSerial
+    SerialMatch       = $obsSerialMatch
+    RunMeta           = $obsRunMeta
+    Summary           = $summaryLine
+    Issues            = $issues
+    HasFwMismatch     = [bool]$hasFwMismatch
+    HasSerialMismatch = [bool]$hasSerialMismatch
+    Ok                = ($issues.Count -eq 0)
   }
 }
 
@@ -862,7 +887,7 @@ $savedSharePath = ""
 $exitCode = 1
 
 try {
-  Write-Host "FLUX 10413 Start Practice / Laptop Setup (rev 2026-12-31e)" -ForegroundColor Cyan
+  Write-Host "FLUX 10413 Start Practice / Laptop Setup (rev 2026-12-31f)" -ForegroundColor Cyan
   Write-Section "1. Required Tools (Java 17+, OpenSSH & Driver Station)"
 
   $wpilibJdkBin = "C:\Users\Public\wpilib\2026\jdk\bin"
@@ -967,6 +992,9 @@ try {
   $dstTray = Join-Path $InstallDir "FluxTray.jar"
   $trayStaged = $false
   $trayStopBlocked = $false
+  $replacedTray = $false
+  $prevBackup = $dstTray + ".prev"
+  $trayRelaunchVerified = $false
   if (Should-RunCheck "fluxtray_jar") {
     $hubTray = [System.IO.Path]::Combine($HubDir, "FluxTray.jar")
     $localSiblingTray = Join-Path $scriptRootDir "FluxTray.jar"
@@ -984,8 +1012,7 @@ try {
       Add-CheckResult "fluxtray_jar" "REQUIRED" "FAIL" "FluxTray.jar" $missDetail "Mount Google Drive FLUX-10413-Hub or copy FluxTray.jar from the mentor USB stick into $InstallDir, then retry." $false
     } else {
       $copyErr = ""
-      $replacedTray = $false
-      $prevBackup = $dstTray + ".prev"
+      $tmpTray = $dstTray + ".tmp"
       if (-not $CheckOnly -and (-not $bundleBlocked) -and -not (Test-SameFilePath $srcTray $dstTray) -and -not (Test-SameFileHash $srcTray $dstTray)) {
         $stopRes = Stop-FluxTrayIfRunning $StateDir $dstTray
         if ($stopRes.Blocked) {
@@ -998,26 +1025,43 @@ try {
           }
           try {
             New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-            if (Test-Path -LiteralPath $dstTray) {
+            Copy-Item -LiteralPath $srcTray -Destination $tmpTray -Force
+            if (-not (Test-SameFileHash $srcTray $tmpTray)) {
+              throw "Copied FluxTray.jar SHA-256 did not match source."
+            }
+            if (Test-Path -LiteralPath $dstTray -PathType Container) {
+              throw "Destination $dstTray is a directory, not a file."
+            }
+            if (Test-Path -LiteralPath $dstTray -PathType Leaf) {
               Copy-Item -LiteralPath $dstTray -Destination $prevBackup -Force
             }
-            Copy-Item -LiteralPath $srcTray -Destination $dstTray -Force
+            Move-Item -LiteralPath $tmpTray -Destination $dstTray -Force
+            if (-not (Test-SameFileHash $srcTray $dstTray)) {
+              throw "Installed FluxTray.jar SHA-256 did not match source."
+            }
             $replacedTray = $true
           } catch {
             $copyErr = $_.Exception.Message
-            if (Test-Path -LiteralPath $prevBackup) {
+            if (Test-Path -LiteralPath $tmpTray) {
+              try { Remove-Item -LiteralPath $tmpTray -Force -ErrorAction SilentlyContinue } catch { }
+            }
+            if (Test-Path -LiteralPath $prevBackup -PathType Leaf) {
               try {
                 Copy-Item -LiteralPath $prevBackup -Destination $dstTray -Force
-                Remove-Item -LiteralPath $prevBackup -Force -ErrorAction SilentlyContinue
-                $copyErr = "$copyErr (reverted previous FluxTray.jar)"
+                if (Test-SameFileHash $prevBackup $dstTray) {
+                  Remove-Item -LiteralPath $prevBackup -Force -ErrorAction SilentlyContinue
+                  $copyErr = "$copyErr (reverted previous FluxTray.jar)"
+                } else {
+                  $copyErr = "$copyErr (revert hash mismatch; kept FluxTray.jar.prev)"
+                }
               } catch { }
             }
           }
         }
       }
       if (-not [string]::IsNullOrEmpty($copyErr)) {
-        $jarFix = if ($trayStopBlocked) { "Disable the robot or wait for FluxTray to finish saving (or close it via right-click F -> Exit FluxTray), then retry." } else { "Close FluxTray (right-click F -> Exit FluxTray) and confirm write access to $InstallDir, then retry." }
-        Add-CheckResult "fluxtray_jar" "REQUIRED" "FAIL" "FluxTray.jar" "Could not copy to $dstTray ($copyErr)." $jarFix $false
+        $jarFix = if ($trayStopBlocked) { "Disable the robot or wait for FluxTray to finish saving (or close it via right-click F -> Exit FluxTray), then retry." } else { "Close FluxTray and confirm write access to $InstallDir (if standard Windows user, have an admin grant write permission [ADMIN/MENTOR]), then retry." }
+        Add-CheckResult "fluxtray_jar" "REQUIRED" "FAIL" "FluxTray.jar" "Could not copy/verify $dstTray ($copyErr)." $jarFix $false
       } elseif (-not (Test-Path $dstTray) -and $CheckOnly) {
         Add-CheckResult "fluxtray_jar" "REQUIRED" "WARN" "FluxTray.jar" "Available at $srcTray but not yet staged to $dstTray (check-only mode)." "Run Check & Repair (without -CheckOnly) to copy FluxTray.jar into $InstallDir." $false
       } elseif (-not $javaOk) {
@@ -1028,17 +1072,18 @@ try {
         $selfRes = Invoke-NativeCapture "java" @("-Djava.awt.headless=true", "-jar", $dstTray, "--self-test")
         if ($verRes.ExitCode -eq 0 -and $selfRes.ExitCode -eq 0) {
           $trayStaged = $true
-          if (Test-Path -LiteralPath $prevBackup) {
-            try { Remove-Item -LiteralPath $prevBackup -Force -ErrorAction SilentlyContinue } catch { }
-          }
           Add-CheckResult "fluxtray_jar" "REQUIRED" "PASS" "FluxTray.jar" "$($verRes.Output) — self-test PASS ($dstTray)." "" $false
         } else {
           $revertNote = ""
-          if ($replacedTray -and (Test-Path -LiteralPath $prevBackup)) {
+          if ($replacedTray -and (Test-Path -LiteralPath $prevBackup -PathType Leaf)) {
             try {
               Copy-Item -LiteralPath $prevBackup -Destination $dstTray -Force
-              Remove-Item -LiteralPath $prevBackup -Force -ErrorAction SilentlyContinue
-              $revertNote = " Reverted to previous local FluxTray.jar."
+              if (Test-SameFileHash $prevBackup $dstTray) {
+                Remove-Item -LiteralPath $prevBackup -Force -ErrorAction SilentlyContinue
+                $revertNote = " Reverted to previous local FluxTray.jar."
+              } else {
+                $revertNote = " Revert hash mismatch; kept FluxTray.jar.prev."
+              }
             } catch { }
           }
           Add-CheckResult "fluxtray_jar" "REQUIRED" "FAIL" "FluxTray.jar" "Self-test failed (version rc=$($verRes.ExitCode), self-test rc=$($selfRes.ExitCode)).$revertNote" "Re-copy a fresh FluxTray.jar from Drive or USB (file may be corrupted) and retry." $false
@@ -1199,6 +1244,7 @@ try {
     if ($activeBundle -and $activeBundle.Valid) {
       $bundleStableKey = $activeBundle.Files.Keys | Where-Object { $_ -match '^STABLE_.*_fluxpkg\.zip$' } | Sort-Object -Descending | Select-Object -First 1
     }
+    $stableTier = if ($bundleStableKey) { "REQUIRED" } else { "OPTIONAL" }
     $stableCandidate = $null
     if ($bundleStableKey) {
       $stableCandidate = Get-Item -LiteralPath $activeBundle.Files[$bundleStableKey] -ErrorAction SilentlyContinue
@@ -1214,7 +1260,6 @@ try {
     }
     if ($stableCandidate) {
       $dstStable = Join-Path $InstallDir $stableCandidate.Name
-      $stagedStableName = $stableCandidate.Name
       $stableHubPath = if ($hubExists) { [System.IO.Path]::Combine($HubDir, $stableCandidate.Name) } else { "" }
       $stableSiblingPath = Join-Path $scriptRootDir $stableCandidate.Name
       $chosenStable = if ($bundleStableKey) {
@@ -1223,14 +1268,53 @@ try {
         Select-StagedSourceFile $stableHubPath $stableSiblingPath $dstStable $stableCandidate.Name
       }
       if ($chosenStable -and (-not $CheckOnly) -and (-not $bundleBlocked) -and (-not (Test-SameFilePath $chosenStable $dstStable)) -and (-not (Test-SameFileHash $chosenStable $dstStable))) {
+        $tmpStable = $dstStable + ".tmp"
+        $prevStable = $dstStable + ".prev"
         try {
-          Copy-Item -LiteralPath $chosenStable -Destination $dstStable -Force
-          Add-CheckResult "stable_package" "OPTIONAL" "PASS" "STABLE Robot Package" "Staged $($stableCandidate.Name) into $InstallDir." "" $false
+          New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+          Copy-Item -LiteralPath $chosenStable -Destination $tmpStable -Force
+          if (-not (Test-SameFileHash $chosenStable $tmpStable)) {
+            throw "Copied $($stableCandidate.Name) SHA-256 did not match source."
+          }
+          if (Test-Path -LiteralPath $dstStable -PathType Container) {
+            throw "Destination $dstStable is a directory, not a file."
+          }
+          if (Test-Path -LiteralPath $dstStable -PathType Leaf) {
+            Copy-Item -LiteralPath $dstStable -Destination $prevStable -Force
+          }
+          Move-Item -LiteralPath $tmpStable -Destination $dstStable -Force
+          if (-not (Test-SameFileHash $chosenStable $dstStable)) {
+            throw "Installed $($stableCandidate.Name) SHA-256 did not match source."
+          }
+          if (Test-Path -LiteralPath $prevStable -PathType Leaf) {
+            try { Remove-Item -LiteralPath $prevStable -Force -ErrorAction SilentlyContinue } catch { }
+          }
+          $stagedStableName = $stableCandidate.Name
+          Add-CheckResult "stable_package" $stableTier "PASS" "STABLE Robot Package" "Staged & SHA-256 verified $($stableCandidate.Name) into $InstallDir." "" $false
         } catch {
-          Add-CheckResult "stable_package" "OPTIONAL" "WARN" "STABLE Robot Package" "Could not copy $($stableCandidate.Name): $($_.Exception.Message)" "Confirm write access to $InstallDir and retry." $false
+          $sErr = $_.Exception.Message
+          if (Test-Path -LiteralPath $tmpStable) {
+            try { Remove-Item -LiteralPath $tmpStable -Force -ErrorAction SilentlyContinue } catch { }
+          }
+          if (Test-Path -LiteralPath $prevStable -PathType Leaf) {
+            try {
+              Copy-Item -LiteralPath $prevStable -Destination $dstStable -Force
+              if (Test-SameFileHash $prevStable $dstStable) {
+                Remove-Item -LiteralPath $prevStable -Force -ErrorAction SilentlyContinue
+              }
+            } catch { }
+          }
+          $stagedStableName = ""
+          $sStatus = if ($stableTier -eq "REQUIRED") { "FAIL" } else { "WARN" }
+          Add-CheckResult "stable_package" $stableTier $sStatus "STABLE Robot Package" "Could not copy/verify $($stableCandidate.Name): $sErr (prior STABLE package preserved)." "Confirm write access to $InstallDir (if standard user, grant permission [ADMIN/MENTOR]) and retry." $false
         }
+      } elseif ($chosenStable -and (Test-Path -LiteralPath $dstStable) -and ((Test-SameFilePath $chosenStable $dstStable) -or (Test-SameFileHash $chosenStable $dstStable))) {
+        $stagedStableName = $stableCandidate.Name
+        Add-CheckResult "stable_package" $stableTier "PASS" "STABLE Robot Package" "Verified $($stableCandidate.Name) (SHA-256 matches)." "" $false
+      } elseif ($CheckOnly -and (-not (Test-Path -LiteralPath $dstStable))) {
+        Add-CheckResult "stable_package" "OPTIONAL" "WARN" "STABLE Robot Package" "Available at $chosenStable but not yet staged to $dstStable (check-only mode)." "Run Start Practice (option 1) to copy and verify $($stableCandidate.Name)." $false
       } else {
-        Add-CheckResult "stable_package" "OPTIONAL" "PASS" "STABLE Robot Package" "Found $($stableCandidate.Name)." "" $false
+        Add-CheckResult "stable_package" "OPTIONAL" "WARN" "STABLE Robot Package" "Found $($stableCandidate.Name), not verified locally yet." "Run Start Practice (option 1) to stage and verify." $false
       }
     } else {
       $existingStable = if (Test-Path $InstallDir) {
@@ -1245,15 +1329,6 @@ try {
       } else {
         Add-CheckResult "stable_package" "OPTIONAL" "WARN" "STABLE Robot Package" "No STABLE_*_fluxpkg.zip found in $HubDir or $InstallDir." "Copy the current STABLE_*_fluxpkg.zip from Drive or USB into $InstallDir before running Initialize Robot." $false
       }
-    }
-  }
-
-  if ((-not $CheckOnly) -and (-not $bundleBlocked) -and (Should-RunCheck "staging_cleanup")) {
-    $cleaned = @(Remove-ObsoleteOwnedStagingFiles $InstallDir $stagedStableName $trayStaged)
-    if ($cleaned.Count -gt 0) {
-      Add-CheckResult "staging_cleanup" "OPTIONAL" "PASS" "Staging Cleanup" "Removed $($cleaned.Count) obsolete staging file(s): $($cleaned -join ', ') (logs, settings, and repo untouched)." "" $false
-    } else {
-      Add-CheckResult "staging_cleanup" "OPTIONAL" "PASS" "Staging Cleanup" "No obsolete staging files in $InstallDir (logs, settings, and repo untouched)." "" $false
     }
   }
 
@@ -1338,25 +1413,30 @@ try {
 
   $robotDiagStatus = "NOT_CONNECTED"
   $robotDiagId = ""
+  $robotStatusLine = "NOT_CONNECTED ($RobotHost unreachable or skipped)"
   if ((-not $SkipRobotCheck) -and $javaOk -and $trayStaged -and (Should-RunCheck "robot_diag")) {
     Write-Section "5. Attached Robot Diagnostics (Read-Only, No Motion)"
-    $rRes = Invoke-NativeCapture "java" @("-Djava.awt.headless=true", "-jar", $dstTray, "--robot-status", "--host", $RobotHost, "--roborio")
+    $rRes = Invoke-NativeCapture "java" @("-Djava.awt.headless=true", "-jar", $dstTray, "--robot-status", "--host", $RobotHost, "--robot", $RobotId, "--roborio")
     if ($rRes.ExitCode -eq 2 -or ($rRes.Output -match 'Generation\s*:\s*UNREACHABLE')) {
       $robotDiagStatus = "NOT_CONNECTED"
+      $robotStatusLine = "NOT_CONNECTED ($RobotHost unreachable)"
       Add-CheckResult "robot_diag" "OPTIONAL" "SKIP" "Attached Robot (Read-Only)" "Laptop ready - Robot not connected ($RobotHost unreachable)." "Connect robot by USB (172.22.11.2) or robot Wi-Fi, Disabled and off-field, to inspect it." $false
     } elseif ($rRes.ExitCode -eq 0) {
       $parsed = Parse-RobotStatusOutput $rRes.RawOutput $RobotId
       $robotDiagId = $parsed.RobotId
       if ($parsed.Ok) {
         $robotDiagStatus = "CONNECTED_OK"
+        $robotStatusLine = "CONNECTED_OK ($robotDiagId, serial verified; check DS/Elastic/Tuner X for battery, live config, all CAN firmware)"
         Add-CheckResult "robot_diag" "OPTIONAL" "PASS" "Attached Robot (Read-Only)" $parsed.Summary "" $false
       } else {
         $robotDiagStatus = "NEEDS_ATTENTION"
-        $rFix = if ($parsed.HasFwMismatch) { "Update mismatched CAN device firmware in Phoenix Tuner X before enabling drive. Do NOT enable." } else { "Review robot status ($($parsed.Issues -join '; ')); keep robot Disabled and run guided Initialize Robot if needed." }
+        $robotStatusLine = "NEEDS_ATTENTION ($($parsed.Issues -join '; '))"
+        $rFix = if ($parsed.HasSerialMismatch) { "STOP: Wrong controller hardware serial ($($parsed.SerialMatch)). Check cables or run supervised controller replacement (mentor)." } elseif ($parsed.HasFwMismatch) { "Update mismatched CAN device firmware in Phoenix Tuner X before enabling drive. Do NOT enable." } else { "Review robot status ($($parsed.Issues -join '; ')); keep robot Disabled and run guided Initialize Robot if needed." }
         Add-CheckResult "robot_diag" "OPTIONAL" "WARN" "Attached Robot (Read-Only)" "$($parsed.Summary) [ATTENTION: $($parsed.Issues -join '; ')]" $rFix $false
       }
     } else {
       $robotDiagStatus = "UNKNOWN"
+      $robotStatusLine = "UNKNOWN (probe exited $($rRes.ExitCode))"
       Add-CheckResult "robot_diag" "OPTIONAL" "WARN" "Attached Robot (Read-Only)" "UNKNOWN (probe exited $($rRes.ExitCode))." "Confirm USB/Wi-Fi connection and retry." $false
     }
   }
@@ -1365,24 +1445,85 @@ try {
   foreach ($r in $checkResults) {
     if ($r.Status -eq "FAIL" -and $r.Tier -eq "REQUIRED") { $preLaunchReqFail++ }
   }
-  if ((-not $CheckOnly) -and (-not $NoLaunch) -and (-not $trayStopBlocked) -and (Should-RunCheck "fluxtray_jar")) {
+  $effectiveLaunchArgs = $trayLaunchArgs
+  if ($OpenSetup) {
+    $effectiveLaunchArgs = '{0} --open-setup --robot "{1}" --host "{2}"' -f $trayLaunchArgs, $RobotId, $RobotHost
+  }
+  $explicitLaunchRetry = (Should-RunCheck "fluxtray_launch") -and (-not (Should-RunCheck "fluxtray_jar"))
+  if ((-not $CheckOnly) -and (-not $NoLaunch) -and (-not $trayStopBlocked) -and ((Should-RunCheck "fluxtray_jar") -or (Should-RunCheck "fluxtray_launch"))) {
     if ($preLaunchReqFail -gt 0 -or (-not $trayStaged) -or (-not $javaOk)) {
-      Add-CheckResult "fluxtray_launch" "OPTIONAL" "SKIP" "FluxTray Running" "Skipped auto-start because a required check failed or FluxTray.jar is not ready." "Fix the failed required item and re-run Check & Repair." $false
+      if ($explicitLaunchRetry) {
+        Add-CheckResult "fluxtray_launch" "REQUIRED" "FAIL" "FluxTray Running" "Cannot retry launch because a required check failed or FluxTray.jar/Java is not ready." "Run full Start Practice (option 1) to stage FluxTray.jar first." $false
+      } else {
+        Add-CheckResult "fluxtray_launch" "OPTIONAL" "SKIP" "FluxTray Running" "Skipped auto-start because a required check failed or FluxTray.jar is not ready." "Fix the failed required item and re-run Start Practice." $false
+      }
     } elseif (@(Get-RunningFluxTrayProcesses).Count -gt 0) {
-      Add-CheckResult "fluxtray_launch" "OPTIONAL" "PASS" "FluxTray Running" "Already running (left untouched)." "" $false
+      $trayRelaunchVerified = $true
+      $alreadyNote = "Already running (left untouched)."
+      if ($OpenSetup) {
+        try {
+          Write-TextAtomic (Join-Path $StateDir "open-setup.request") "$RobotId`n"
+          $alreadyNote = "Already running; requested guided Initialize Robot window (opens within ~2 s)."
+        } catch {
+          $alreadyNote = "Already running; open right-click F -> Code (Advanced) -> Initialize Robot... manually."
+        }
+      }
+      Add-CheckResult "fluxtray_launch" "OPTIONAL" "PASS" "FluxTray Running" $alreadyNote "" $false
     } else {
       try {
         $launchExe = Resolve-JavawPath $javawExe
-        Start-Process -FilePath $launchExe -ArgumentList $trayLaunchArgs -WorkingDirectory $InstallDir -WindowStyle Hidden -ErrorAction Stop | Out-Null
-        Start-Sleep -Seconds 1
+        Start-Process -FilePath $launchExe -ArgumentList $effectiveLaunchArgs -WorkingDirectory $InstallDir -WindowStyle Hidden -ErrorAction Stop | Out-Null
+        Start-Sleep -Seconds 2
         if (@(Get-RunningFluxTrayProcesses).Count -gt 0) {
-          Add-CheckResult "fluxtray_launch" "OPTIONAL" "PASS" "FluxTray Running" "Started FluxTray 10413 (check the F icon in the system tray / ^ overflow)." "" $false
+          $trayRelaunchVerified = $true
+          $startedMsg = if ($OpenSetup) { "Started FluxTray 10413 and opened guided Initialize Robot (no writes until confirmed)." } else { "Started FluxTray 10413 (check the F icon in the system tray / ^ overflow)." }
+          Add-CheckResult "fluxtray_launch" "OPTIONAL" "PASS" "FluxTray Running" $startedMsg "" $false
+        } elseif ($replacedTray -and (Test-Path -LiteralPath $prevBackup -PathType Leaf)) {
+          $revMsg = "Reverted to previous local FluxTray.jar."
+          try {
+            Copy-Item -LiteralPath $prevBackup -Destination $dstTray -Force
+            if (-not (Test-SameFileHash $prevBackup $dstTray)) {
+              $revMsg = "Revert hash mismatch; kept FluxTray.jar.prev."
+            }
+          } catch {
+            $revMsg = "Could not revert automatically; FluxTray.jar.prev preserved."
+          }
+          $trayStaged = $false
+          Add-CheckResult "fluxtray_launch" "REQUIRED" "FAIL" "FluxTray Running" "Updated FluxTray.jar did not stay running after launch. $revMsg" "Inspect %USERPROFILE%\.fluxtray\fluxtray.log and retry." $false
+        } elseif ($explicitLaunchRetry) {
+          Add-CheckResult "fluxtray_launch" "REQUIRED" "FAIL" "FluxTray Running" "Retried FluxTray launch, but process did not stay running." "Inspect %USERPROFILE%\.fluxtray\fluxtray.log and run full Start Practice (option 1)." $false
         } else {
           Add-CheckResult "fluxtray_launch" "OPTIONAL" "WARN" "FluxTray Running" "Launched FluxTray 10413, but process not detected yet." "Double-click the FluxTray 10413 Desktop shortcut if the F icon does not appear." $false
         }
       } catch {
-        Add-CheckResult "fluxtray_launch" "OPTIONAL" "WARN" "FluxTray Running" "Could not start FluxTray ($($_.Exception.Message))." "Double-click the FluxTray 10413 Desktop shortcut." $false
+        $lErr = $_.Exception.Message
+        if ($replacedTray -and (Test-Path -LiteralPath $prevBackup -PathType Leaf)) {
+          $revMsg = "reverted to previous FluxTray.jar."
+          try {
+            Copy-Item -LiteralPath $prevBackup -Destination $dstTray -Force
+            if (-not (Test-SameFileHash $prevBackup $dstTray)) {
+              $revMsg = "revert hash mismatch; kept FluxTray.jar.prev."
+            }
+          } catch {
+            $revMsg = "could not revert automatically; FluxTray.jar.prev preserved."
+          }
+          $trayStaged = $false
+          Add-CheckResult "fluxtray_launch" "REQUIRED" "FAIL" "FluxTray Running" "Could not start updated FluxTray ($lErr); $revMsg" "Inspect %USERPROFILE%\.fluxtray\fluxtray.log and retry." $false
+        } elseif ($explicitLaunchRetry) {
+          Add-CheckResult "fluxtray_launch" "REQUIRED" "FAIL" "FluxTray Running" "Could not start FluxTray on retry ($lErr)." "Inspect %USERPROFILE%\.fluxtray\fluxtray.log and run full Start Practice (option 1)." $false
+        } else {
+          Add-CheckResult "fluxtray_launch" "OPTIONAL" "WARN" "FluxTray Running" "Could not start FluxTray ($lErr)." "Double-click the FluxTray 10413 Desktop shortcut." $false
+        }
       }
+    }
+  }
+
+  if ((-not $CheckOnly) -and (-not $bundleBlocked) -and (Should-RunCheck "staging_cleanup")) {
+    $cleaned = @(Remove-ObsoleteOwnedStagingFiles $InstallDir $stagedStableName $trayStaged $trayRelaunchVerified)
+    if ($cleaned.Count -gt 0) {
+      Add-CheckResult "staging_cleanup" "OPTIONAL" "PASS" "Staging Cleanup" "Removed $($cleaned.Count) obsolete staging file(s): $($cleaned -join ', ') (logs, settings, backups, and repo untouched)." "" $false
+    } else {
+      Add-CheckResult "staging_cleanup" "OPTIONAL" "PASS" "Staging Cleanup" "No obsolete staging files in $InstallDir (logs, settings, backups, and repo untouched)." "" $false
     }
   }
 
@@ -1426,17 +1567,20 @@ try {
   Write-Section "Summary & Shareable Report"
   if ($reqFail -eq 0) {
     if ($robotDiagStatus -eq "CONNECTED_OK") {
-      Write-Host "Laptop ready - Robot connected ($robotDiagId)." -ForegroundColor Green
+      Write-Host "Laptop ready - Robot connected ($robotDiagId, serial verified). Battery, live config, and all-device CAN firmware still require DS/Elastic/Tuner X." -ForegroundColor Green
     } elseif ($robotDiagStatus -eq "NEEDS_ATTENTION" -or $robotDiagStatus -eq "UNKNOWN") {
-      Write-Host "Laptop ready - Robot needs attention (do NOT enable drive)." -ForegroundColor Yellow
+      Write-Host "Laptop checks passed, BUT robot needs attention (do NOT enable drive)." -ForegroundColor Yellow
+      if (-not $OpenSetup) {
+        Write-Host "Next step: pick [I] in Start Practice (or right-click F -> Code (Advanced) -> Initialize Robot...) for explicitly confirmed setup." -ForegroundColor Yellow
+      }
     } else {
       Write-Host "Laptop ready - Robot not connected." -ForegroundColor Green
     }
   }
   if ($reqFail -eq 0 -and $optWarn -eq 0) {
-    Write-Host "PREFLIGHT READY (0 required failures, 0 warnings)." -ForegroundColor Green
+    Write-Host "PREFLIGHT READY (laptop checks only; 0 required failures, 0 warnings)." -ForegroundColor Green
   } elseif ($reqFail -eq 0) {
-    Write-Host "REQUIRED CHECKS PASSED ($optWarn optional warning(s) — review listed fixes)." -ForegroundColor Yellow
+    Write-Host "LAPTOP REQUIRED CHECKS PASSED ($optWarn optional warning(s) — review listed fixes)." -ForegroundColor Yellow
   } else {
     Write-Host "ACTION NEEDED: $reqFail required check(s) failed ($($failedIds -join ', '))." -ForegroundColor Red
   }
@@ -1476,6 +1620,9 @@ try {
   Record-AttemptPhase "laptop-checks-sync" $syncLine
   if (-not [string]::IsNullOrWhiteSpace($SyncStatusFile)) {
     try { Write-TextAtomic $SyncStatusFile ($syncLine + "`r`n") } catch { }
+  }
+  if (-not [string]::IsNullOrWhiteSpace($RobotStatusFile)) {
+    try { Write-TextAtomic $RobotStatusFile ((ConvertTo-ShareableLine $robotStatusLine) + "`r`n") } catch { }
   }
   if (-not [string]::IsNullOrWhiteSpace($FailedChecksFile) -and $failedIds.Count -gt 0) {
     try { Write-TextAtomic $FailedChecksFile (($failedIds -join ",") + "`r`n") } catch { }

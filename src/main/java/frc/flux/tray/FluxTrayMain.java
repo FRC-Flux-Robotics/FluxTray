@@ -910,11 +910,31 @@ public final class FluxTrayMain {
     Path sshKey = (keyOpt != null && !keyOpt.isBlank()) ? Path.of(keyOpt.trim()) : null;
     boolean skipSshKey = cmd.hasFlag("--skip-ssh-key");
     boolean force = cmd.hasFlag("--force");
+    boolean identityOnly = cmd.hasFlag("--identity-only");
+    boolean allowSerialReplacement = cmd.hasFlag("--allow-serial-replacement");
+    if (identityOnly && stablePkg != null) {
+      System.err.println("ERROR: Cannot combine --identity-only with --package.");
+      return FluxTrayCli.USAGE_EXIT_CODE;
+    }
+    if (!identityOnly && stablePkg == null) {
+      System.err.println(
+          "ERROR: --bootstrap-roborio requires --package <clean STABLE.fluxpkg.zip> (or pass"
+              + " --identity-only for identity/SSH setup without STABLE seeding).");
+      return FluxTrayCli.USAGE_EXIT_CODE;
+    }
+    RobotSetupStateStore.SetupMode setupMode =
+        identityOnly
+            ? RobotSetupStateStore.SetupMode.IDENTITY_ONLY
+            : RobotSetupStateStore.SetupMode.FULL_STABLE;
 
     RobotSafetyLockout lockout = new RobotSafetyLockout();
     RobotFileOps robot = buildRobotFileOps(cmd, lockout, clockMs);
     PackageDeployer deployer = new PackageDeployer(lockout, resolveLaptopId(), clockMs);
     RobotBootstrapper bootstrapper = new RobotBootstrapper();
+    Path stateDir = resolveStateDir(cmd);
+    Path hubDir = Path.of(cmd.optionOrDefault("--hub", RunPullPipeline.DEFAULT_HUB_DIR_NAME));
+    Path logsDir = Path.of(cmd.optionOrDefault("--logs-dir", hubDir.resolve("logs").toString()));
+    Path dsLogDir = Path.of(cmd.optionOrDefault("--ds-logs", DEFAULT_DS_LOGS_DIR));
     AttemptJournal.AttemptHandle attempt =
         startCliAttempt(
             cmd,
@@ -929,10 +949,15 @@ public final class FluxTrayMain {
         sshKey,
         skipSshKey,
         force,
+        setupMode,
+        allowSerialReplacement,
         robot,
         deployer,
         bootstrapper,
-        resolveStateDir(cmd),
+        stateDir,
+        hubDir,
+        logsDir,
+        dsLogDir,
         attempt,
         clockMs);
   }
@@ -950,7 +975,50 @@ public final class FluxTrayMain {
       AttemptJournal.AttemptHandle attempt,
       LongSupplier clockMs)
       throws IOException {
+    RobotSetupStateStore.SetupMode mode =
+        stablePkg != null
+            ? RobotSetupStateStore.SetupMode.FULL_STABLE
+            : RobotSetupStateStore.SetupMode.IDENTITY_ONLY;
+    return executeBootstrapWith(
+        robotId,
+        stablePkg,
+        sshKey,
+        skipSshKey,
+        force,
+        mode,
+        false,
+        robot,
+        deployer,
+        bootstrapper,
+        stateDir,
+        null,
+        null,
+        null,
+        attempt,
+        clockMs);
+  }
+
+  static int executeBootstrapWith(
+      String robotId,
+      Path stablePkg,
+      Path sshKey,
+      boolean skipSshKey,
+      boolean force,
+      RobotSetupStateStore.SetupMode setupMode,
+      boolean allowSerialReplacement,
+      RobotFileOps robot,
+      PackageDeployer deployer,
+      RobotBootstrapper bootstrapper,
+      Path stateDir,
+      Path hubDir,
+      Path logsDir,
+      Path dsLogDir,
+      AttemptJournal.AttemptHandle attempt,
+      LongSupplier clockMs)
+      throws IOException {
     RobotSetupStateStore setupStore = new RobotSetupStateStore(stateDir, clockMs);
+    RobotSetupStateStore.SetupMode mode =
+        setupMode != null ? setupMode : RobotSetupStateStore.SetupMode.FULL_STABLE;
     RobotSetupStateStore.SetupSession[] setupSession = {
       setupStore.startOrResume(
           robotId,
@@ -964,6 +1032,50 @@ public final class FluxTrayMain {
     };
     RobotBootstrapper.BootstrapResult res;
     try {
+      RobotBootstrapper.PreWriteAction backupPendingLogs =
+          (hubDir == null || logsDir == null)
+              ? null
+              : recoveryOps -> {
+                if (!recoveryOps.listRemoteLogEntries().isEmpty()) {
+                  System.out.println("Backing up pending robot logs before initialization...");
+                  System.out.flush();
+                  long nowMs = clockMs.getAsLong();
+                  try (MultiMicAudioRecorder mic =
+                      new MultiMicAudioRecorder(fmt -> null, clockMs)) {
+                    RunPullPipeline pipe =
+                        new RunPullPipeline(
+                            hubDir,
+                            stateDir,
+                            new RobotSafetyLockout(),
+                            mic,
+                            clockMs,
+                            ZoneId.systemDefault(),
+                            null);
+                    CompletedRunBundle preLogs =
+                        pipe.pullRun(
+                            new PullOptions(
+                                "preinit_" + nowMs,
+                                null,
+                                "",
+                                "",
+                                dsLogDir != null ? dsLogDir : Path.of(DEFAULT_DS_LOGS_DIR),
+                                logsDir,
+                                null,
+                                null,
+                                nowMs,
+                                false,
+                                true,
+                                true),
+                            recoveryOps,
+                            "PRE_MUTATION_PULL",
+                            "");
+                    if (preLogs != null && preLogs.zipArchive() != null) {
+                      System.out.println(
+                          "    Saved pending logs to " + preLogs.zipArchive().getFileName());
+                    }
+                  }
+                }
+              };
       res =
           bootstrapper.bootstrap(
               robotId,
@@ -973,6 +1085,10 @@ public final class FluxTrayMain {
               skipSshKey,
               stablePkg,
               force,
+              mode,
+              allowSerialReplacement,
+              null,
+              backupPendingLogs,
               line -> {
                 attempt.recordOutput(line);
                 System.out.println(line);
@@ -990,45 +1106,66 @@ public final class FluxTrayMain {
                           ""));
       attempt.setObservedRobot(res.robotId());
       String seededVer = "";
-      if (res.seededStableStamp() != null) {
+      if (res.stablePromoted() && res.seededStableStamp() != null) {
         seededVer =
             res.seededStableStamp().packageName() + " git=" + res.seededStableStamp().gitSha();
         attempt.setObservedVersion(seededVer);
       }
-      if (res.heartbeatConfirmed()) {
+      boolean fullVerified =
+          res.heartbeatConfirmed()
+              && (mode == RobotSetupStateStore.SetupMode.IDENTITY_ONLY || res.stablePromoted());
+      if (fullVerified && mode == RobotSetupStateStore.SetupMode.FULL_STABLE) {
         setupSession[0] =
             setupStore.advanceVerifiedStep(
                 setupSession[0],
                 RobotSetupStateStore.SetupStep.HEARTBEAT_VERIFIED,
                 RobotSetupStateStore.SessionStatus.COMPLETE,
-                "Bootstrap complete and DISABLED heartbeat confirmed for " + res.robotId(),
+                "Bootstrap complete and verified for " + res.robotId(),
                 res.robotId(),
                 res.hardwareSerial(),
                 seededVer);
         attempt.finish(
             AttemptJournal.AttemptResult.SUCCESS,
             "0",
-            "Bootstrap complete and DISABLED heartbeat confirmed for " + res.robotId());
+            "Bootstrap complete and verified for " + res.robotId());
+      } else if (fullVerified) {
+        setupSession[0] =
+            setupStore.advanceVerifiedStep(
+                setupSession[0],
+                RobotSetupStateStore.SetupStep.HEARTBEAT_VERIFIED,
+                RobotSetupStateStore.SessionStatus.IDENTITY_ONLY_COMPLETE,
+                "Identity-only bootstrap complete for "
+                    + res.robotId()
+                    + " (no STABLE package seeded).",
+                res.robotId(),
+                res.hardwareSerial(),
+                "");
+        attempt.finish(
+            AttemptJournal.AttemptResult.SUCCESS,
+            "0",
+            "Identity-only bootstrap complete for " + res.robotId());
       } else {
+        String detail =
+            (res.verificationDetail() != null && !res.verificationDetail().isBlank())
+                ? res.verificationDetail()
+                : "heartbeat and recovery copy are still unverified";
+        String unv =
+            PostRestartVerifier.UNVERIFIED_PREFIX
+                + ": bootstrap did not verify "
+                + res.robotId()
+                + " ("
+                + detail
+                + ").";
         setupSession[0] =
             setupStore.advanceVerifiedStep(
                 setupSession[0],
                 setupSession[0].lastVerifiedStep(),
                 RobotSetupStateStore.SessionStatus.COMPLETE_UNVERIFIED,
-                PostRestartVerifier.UNVERIFIED_PREFIX
-                    + ": bootstrap finished for "
-                    + res.robotId()
-                    + " but heartbeat is still pending.",
+                unv,
                 res.robotId(),
                 res.hardwareSerial(),
                 seededVer);
-        attempt.finish(
-            AttemptJournal.AttemptResult.INSTALLED_NOT_VERIFIED,
-            "0",
-            PostRestartVerifier.UNVERIFIED_PREFIX
-                + ": bootstrap finished for "
-                + res.robotId()
-                + " but heartbeat is still pending.");
+        attempt.finish(AttemptJournal.AttemptResult.INSTALLED_NOT_VERIFIED, "3", unv);
       }
     } catch (Exception ex) {
       setupStore.advanceVerifiedStep(
@@ -1043,7 +1180,15 @@ public final class FluxTrayMain {
       throw ex;
     }
 
-    System.out.println("Bootstrap Complete: " + res.robotId() + " (" + res.host() + ")");
+    boolean ok =
+        res.heartbeatConfirmed()
+            && (mode == RobotSetupStateStore.SetupMode.IDENTITY_ONLY || res.stablePromoted());
+    System.out.println(
+        (ok ? "Bootstrap Complete: " : "Bootstrap Unverified: ")
+            + res.robotId()
+            + " ("
+            + res.host()
+            + ")");
     System.out.println(
         "SSH Key           : "
             + (res.sshKeyInstalled()
@@ -1056,7 +1201,7 @@ public final class FluxTrayMain {
                 : "<unavailable via SSH; read from http://" + res.host() + ">"));
     System.out.println(
         "Heartbeat Confirm : " + (res.heartbeatConfirmed() ? "CONFIRMED DISABLED" : "PENDING"));
-    if (res.seededStableStamp() != null) {
+    if (res.stablePromoted() && res.seededStableStamp() != null) {
       System.out.println(
           "Seeded STABLE     : "
               + res.seededStableStamp().packageName()
@@ -1065,19 +1210,24 @@ public final class FluxTrayMain {
               + "] git="
               + res.seededStableStamp().gitSha()
               + " config="
-              + res.seededStableStamp().configSha());
+              + res.seededStableStamp().configSha()
+              + " (recovery copy verified)");
       String cfgWarn = deployer.getLastDeployConfigWarning();
       if (cfgWarn != null && !cfgWarn.isBlank()) {
         System.out.println("Config Warning    : " + cfgWarn);
       }
     }
     printStatusRecord(res.status());
-    return 0;
+    return ok ? 0 : 3;
   }
 
   private static int printRobotStatus(ParsedCommand cmd, LongSupplier clockMs) throws IOException {
     RobotSafetyLockout lockout = new RobotSafetyLockout();
     RobotFileOps robot = buildRobotFileOps(cmd, lockout, clockMs);
+    return printRobotStatus(robot, cmd.optionOrNull("--robot"));
+  }
+
+  static int printRobotStatus(RobotFileOps robot, String expectedRobot) throws IOException {
     PackageDeployer.RobotCodeStatus status = PackageDeployer.inspectRobotCode(robot);
     printStatusRecord(status);
     if (status.generation() != PackageDeployer.CodeGeneration.UNREACHABLE) {
@@ -1091,18 +1241,35 @@ public final class FluxTrayMain {
         serial = robot.readHardwareSerial();
       } catch (IOException ignored) {
       }
+      String rawExpected =
+          (expectedRobot != null && !expectedRobot.isBlank())
+              ? expectedRobot.trim()
+              : (identity != null ? identity.trim() : "");
+      String robotForSerial =
+          RobotFileOps.isUnknownRobotIdentity(rawExpected)
+              ? ""
+              : rawExpected.toUpperCase(Locale.ROOT);
+      var regSerial = RobotSetupStateStore.registeredSerialForRobot(robotForSerial);
       System.out.println(
           "Robot Identity    : "
               + (identity != null && !identity.isBlank() ? identity : "UNKNOWN"));
       System.out.println(
           "Hardware Serial   : " + (serial != null && !serial.isBlank() ? serial : "UNKNOWN"));
+      System.out.println(
+          "Expected Serial   : "
+              + (regSerial.isPresent()
+                  ? regSerial.get() + " (" + robotForSerial + ")"
+                  : "UNREGISTERED"));
+      System.out.println(
+          "Serial Match      : "
+              + RobotSetupStateStore.formatSerialMatchStatus(robotForSerial, serial));
       try {
         RobotHeartbeatGuard.HeartbeatSample sample = robot.readRobotStateHeartbeatSample();
         RobotFileOps.HeartbeatStatus hb = sample != null ? sample.status() : null;
         long staleRefMs =
             (sample != null && sample.remoteEpochSec() > 0L)
                 ? sample.remoteEpochSec() * 1_000L
-                : clockMs.getAsLong();
+                : robot.clockMs().getAsLong();
         String liveSummary;
         if (sample == null || !sample.present()) {
           liveSummary = "ABSENT (jvmRunning=" + (sample != null && sample.robotJvmRunning()) + ")";
@@ -1135,11 +1302,39 @@ public final class FluxTrayMain {
       } catch (IOException ignored) {
         System.out.println("Heartbeat Live    : UNKNOWN");
       }
-      List<String> errs = robot.readRecentRobotLogErrors(5);
-      System.out.println("Recent Log Errors : " + errs.size());
-      for (String err : errs) {
-        System.out.println("  ! " + err);
+      try {
+        RobotFileOps.RemoteFileWithMtime metaFile = PostRestartVerifier.readNewestRunMeta(robot);
+        if (metaFile.exists() && metaFile.content() != null && !metaFile.content().isBlank()) {
+          var meta = frc.lib.fluxfig.FluxJson.parseFlatObject(metaFile.content());
+          System.out.println(
+              "Run Metadata      : robot="
+                  + frc.lib.fluxfig.FluxJson.optionalString(meta, "robotId", "UNKNOWN")
+                  + " git="
+                  + frc.lib.fluxfig.FluxJson.optionalString(meta, "gitSha", "UNKNOWN")
+                  + " cfg="
+                  + frc.lib.fluxfig.FluxJson.optionalString(
+                      meta, FluxContracts.CONFIG_SHA256_KEY, "UNKNOWN")
+                  + " ch="
+                  + frc.lib.fluxfig.FluxJson.optionalString(meta, "configChannel", "UNKNOWN"));
+        } else {
+          System.out.println("Run Metadata      : UNKNOWN (absent)");
+        }
+      } catch (IOException | IllegalArgumentException ex) {
+        System.out.println("Run Metadata      : UNKNOWN (unreadable)");
       }
+      RobotFileOps.LogErrorScanResult scan = robot.readRecentRobotLogErrorsDetailed(5);
+      if (scan.isOk()) {
+        System.out.println("Recent Log Errors : " + scan.lines().size());
+        for (String err : scan.lines()) {
+          System.out.println("  ! " + err);
+        }
+      } else {
+        System.out.println(
+            "Recent Log Errors : UNKNOWN (" + scan.status() + ": " + scan.detail() + ")");
+      }
+      System.out.println(
+          "Not Checked Here  : battery condition, live config validity, all-device CAN firmware"
+              + " (verify in Driver Station, Elastic, and Phoenix Tuner X)");
     }
     return status.generation() == PackageDeployer.CodeGeneration.UNREACHABLE ? 2 : 0;
   }

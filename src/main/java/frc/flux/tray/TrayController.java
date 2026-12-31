@@ -1987,6 +1987,23 @@ public final class TrayController implements Closeable {
       String host,
       Path stablePackageZip,
       Consumer<RobotSetupStateStore.TargetProbeResult> onResult) {
+    return submitProbeSetupTarget(
+        robotId,
+        host,
+        stablePackageZip,
+        RobotSetupStateStore.SetupMode.FULL_STABLE,
+        false,
+        onResult);
+  }
+
+  /** Probes a target controller with explicit setup mode and replacement override flag. */
+  public Future<RobotSetupStateStore.TargetProbeResult> submitProbeSetupTarget(
+      String robotId,
+      String host,
+      Path stablePackageZip,
+      RobotSetupStateStore.SetupMode setupMode,
+      boolean allowSerialReplacement,
+      Consumer<RobotSetupStateStore.TargetProbeResult> onResult) {
     return actionExecutor.submit(() -> {
       setBusySyncing(true);
       savingDetail = "Checking robot target...";
@@ -1996,7 +2013,18 @@ public final class TrayController implements Closeable {
         if (host != null && !host.isBlank() && TrayBootstrapConsole.isSafeHostOrBlank(host)) {
           robot.preferHost(host.trim());
         }
-        result = RobotSetupStateStore.probeTarget(robotId, host, robot, stablePackageZip, lockout);
+        result =
+            RobotSetupStateStore.probeTarget(
+                robotId,
+                host,
+                robot,
+                stablePackageZip,
+                lockout,
+                setupMode,
+                deployer.laptopId(),
+                false,
+                allowSerialReplacement,
+                null);
         if (result.reachable()) {
           missingHeartbeatDetected = result.heartbeatMissing();
         }
@@ -2078,6 +2106,37 @@ public final class TrayController implements Closeable {
         skipSshKey,
         forceDeploy,
         autoDeployWasPausedBefore,
+        RobotSetupStateStore.SetupMode.FULL_STABLE,
+        false,
+        null,
+        progressListener,
+        onDone,
+        new RobotBootstrapper(),
+        null);
+  }
+
+  public Future<RobotSetupStateStore.SetupSession> submitRunGuidedRobotSetup(
+      String robotId,
+      String host,
+      Path stablePackageZip,
+      boolean skipSshKey,
+      boolean forceDeploy,
+      boolean autoDeployWasPausedBefore,
+      RobotSetupStateStore.SetupMode setupMode,
+      boolean allowSerialReplacement,
+      String expectedHardwareSerial,
+      Consumer<String> progressListener,
+      Consumer<RobotSetupStateStore.SetupSession> onDone) {
+    return submitRunGuidedRobotSetup(
+        robotId,
+        host,
+        stablePackageZip,
+        skipSshKey,
+        forceDeploy,
+        autoDeployWasPausedBefore,
+        setupMode,
+        allowSerialReplacement,
+        expectedHardwareSerial,
         progressListener,
         onDone,
         new RobotBootstrapper(),
@@ -2095,6 +2154,38 @@ public final class TrayController implements Closeable {
       Consumer<RobotSetupStateStore.SetupSession> onDone,
       RobotBootstrapper customBootstrapper,
       Path sshKeyPath) {
+    return submitRunGuidedRobotSetup(
+        robotId,
+        host,
+        stablePackageZip,
+        skipSshKey,
+        forceDeploy,
+        autoDeployWasPausedBefore,
+        RobotSetupStateStore.SetupMode.FULL_STABLE,
+        false,
+        null,
+        progressListener,
+        onDone,
+        customBootstrapper,
+        sshKeyPath);
+  }
+
+  Future<RobotSetupStateStore.SetupSession> submitRunGuidedRobotSetup(
+      String robotId,
+      String host,
+      Path stablePackageZip,
+      boolean skipSshKey,
+      boolean forceDeploy,
+      boolean autoDeployWasPausedBefore,
+      RobotSetupStateStore.SetupMode setupMode,
+      boolean allowSerialReplacement,
+      String expectedHardwareSerial,
+      Consumer<String> progressListener,
+      Consumer<RobotSetupStateStore.SetupSession> onDone,
+      RobotBootstrapper customBootstrapper,
+      Path sshKeyPath) {
+    RobotSetupStateStore.SetupMode mode =
+        setupMode != null ? setupMode : RobotSetupStateStore.SetupMode.FULL_STABLE;
     return actionExecutor.submit(() -> {
       setBusySyncing(true);
       savingDetail = "Initializing robot...";
@@ -2110,14 +2201,27 @@ public final class TrayController implements Closeable {
               robotId != null ? robotId.trim() : "",
               robot.controllerPlatform(),
               pkgName,
-              "Guided Initialize Robot");
+              mode == RobotSetupStateStore.SetupMode.IDENTITY_ONLY
+                  ? "Guided Initialize Robot (Identity Only)"
+                  : "Guided Initialize Robot");
       try {
         if (host != null && !host.isBlank() && TrayBootstrapConsole.isSafeHostOrBlank(host)) {
           robot.preferHost(host.trim());
         }
-        emit.accept("Re-checking target controller before any write...");
+        emit.accept(
+            "Re-checking target controller, serial, package, and ownership before any write...");
         RobotSetupStateStore.TargetProbeResult probe =
-            RobotSetupStateStore.probeTarget(robotId, host, robot, stablePackageZip, lockout);
+            RobotSetupStateStore.probeTarget(
+                robotId,
+                host,
+                robot,
+                stablePackageZip,
+                lockout,
+                mode,
+                deployer.laptopId(),
+                forceDeploy,
+                allowSerialReplacement,
+                expectedHardwareSerial);
         if (!probe.allowsProceed()) {
           emit.accept(probe.explanation());
           session =
@@ -2130,7 +2234,11 @@ public final class TrayController implements Closeable {
                   probe.explanation(),
                   autoDeployPaused.get(),
                   autoDeployWasPausedBefore);
-          attempt.finish(AttemptJournal.AttemptResult.HELD, "WRONG_TARGET", probe.explanation());
+          String reasonCode =
+              probe.verdict() == RobotSetupStateStore.TargetMatchVerdict.BLOCKED_OTHER_LAPTOP
+                  ? "OVERWRITE_GUARD"
+                  : probe.verdict().name();
+          attempt.finish(AttemptJournal.AttemptResult.HELD, reasonCode, probe.explanation());
           recordUserAlert("WARN", "Initialize Robot Blocked", probe.explanation());
           return session;
         }
@@ -2161,7 +2269,7 @@ public final class TrayController implements Closeable {
               probe.expectedPlatform(),
               pkgStr,
               RobotSetupStateStore.SessionStatus.IN_PROGRESS,
-              "Target confirmed; starting guided setup.",
+              "Target confirmed; backing up pending logs before writing.",
               autoDeployPaused.get(),
               autoDeployWasPausedBefore)
         };
@@ -2170,12 +2278,44 @@ public final class TrayController implements Closeable {
                 box[0],
                 RobotSetupStateStore.SetupStep.TARGET_CONFIRMED,
                 RobotSetupStateStore.SessionStatus.IN_PROGRESS,
-                "Confirmed " + probe.intendedRobotId() + " (" + probe.expectedPlatform() + ").",
+                "Confirmed "
+                    + probe.intendedRobotId()
+                    + " ("
+                    + probe.expectedPlatform()
+                    + (probe.hardwareSerial().isBlank() ? "" : ", serial=" + probe.hardwareSerial())
+                    + ").",
                 probe.detectedRobotId(),
                 probe.hardwareSerial(),
                 "");
-        emit.accept("Target confirmed: " + probe.intendedRobotId() + " @ " + probe.host());
+        emit.accept(
+            "Target confirmed: "
+                + probe.intendedRobotId()
+                + " @ "
+                + probe.host()
+                + (probe.hardwareSerial().isBlank()
+                    ? ""
+                    : " (serial=" + probe.hardwareSerial() + ")"));
 
+        if (probe.reachable()) {
+          emit.accept("Backing up any pending robot logs before writing or restarting...");
+          attempt.recordPhase("backup-logs", "Backing up pending logs before initialization");
+          CompletedRunBundle preLogs =
+              pullPendingLogsBeforeMutation(
+                  "preinit",
+                  "Pre-Init Log Pull Failed",
+                  "Initialize Robot",
+                  false,
+                  robot.forRecoveryRestore());
+          String logSuffix = formatLogSuffix(preLogs);
+          if (!logSuffix.isEmpty()) {
+            emit.accept("    Saved pending logs" + logSuffix + ".");
+          } else {
+            emit.accept("    No new pending logs on controller.");
+          }
+        }
+
+        String lockedSerial =
+            !probe.hardwareSerial().isBlank() ? probe.hardwareSerial() : expectedHardwareSerial;
         RobotBootstrapper bootstrapper =
             customBootstrapper != null ? customBootstrapper : new RobotBootstrapper();
         RobotBootstrapper.BootstrapResult res =
@@ -2187,6 +2327,9 @@ public final class TrayController implements Closeable {
                 skipSshKey,
                 stablePackageZip,
                 forceDeploy,
+                mode,
+                allowSerialReplacement,
+                lockedSerial,
                 line -> {
                   attempt.recordOutput(line);
                   emit.accept(line);
@@ -2202,7 +2345,7 @@ public final class TrayController implements Closeable {
                             "",
                             ""));
         String seededVer =
-            res.seededStableStamp() != null
+            (res.stablePromoted() && res.seededStableStamp() != null)
                 ? res.seededStableStamp().packageName() + " git=" + res.seededStableStamp().gitSha()
                 : "";
         knownRobotName = res.robotId();
@@ -2210,10 +2353,17 @@ public final class TrayController implements Closeable {
         if (!seededVer.isBlank()) {
           attempt.setObservedVersion(seededVer);
         }
-        if (res.heartbeatConfirmed()) {
+        boolean fullVerified =
+            res.heartbeatConfirmed()
+                && (mode == RobotSetupStateStore.SetupMode.IDENTITY_ONLY || res.stablePromoted());
+        if (fullVerified && mode == RobotSetupStateStore.SetupMode.FULL_STABLE) {
           keepTargetHost = true;
           missingHeartbeatDetected = false;
-          String doneMsg = "Setup complete and DISABLED heartbeat verified for " + res.robotId();
+          String doneMsg =
+              "Full setup complete: verified new JVM, "
+                  + seededVer
+                  + ", recovery copy, and DISABLED heartbeat for "
+                  + res.robotId();
           session =
               setupStore.advanceVerifiedStep(
                   box[0],
@@ -2223,18 +2373,45 @@ public final class TrayController implements Closeable {
                   res.robotId(),
                   res.hardwareSerial(),
                   seededVer);
-          applyDrivingVerification(true, "unknown", "", null);
+          applyDrivingVerification(true, "unknown", "STABLE", null);
           attempt.finish(AttemptJournal.AttemptResult.SUCCESS, "0", doneMsg);
           emit.accept(doneMsg);
           recordUserAlert("INFO", "Initialize Robot Complete", doneMsg);
+        } else if (fullVerified) {
+          keepTargetHost = true;
+          missingHeartbeatDetected = false;
+          String doneMsg =
+              "Identity-only setup complete for "
+                  + res.robotId()
+                  + " (no STABLE package installed; run full Initialize Robot to seed Restore"
+                  + " STABLE).";
+          session =
+              setupStore.advanceVerifiedStep(
+                  box[0],
+                  RobotSetupStateStore.SetupStep.HEARTBEAT_VERIFIED,
+                  RobotSetupStateStore.SessionStatus.IDENTITY_ONLY_COMPLETE,
+                  doneMsg,
+                  res.robotId(),
+                  res.hardwareSerial(),
+                  "");
+          applyDrivingVerification(true, "unknown", "", null);
+          attempt.finish(AttemptJournal.AttemptResult.SUCCESS, "0", doneMsg);
+          emit.accept(doneMsg);
+          recordUserAlert("INFO", "Identity-Only Setup Complete", doneMsg);
         } else {
           keepTargetHost = true;
           missingHeartbeatDetected = true;
+          String detail =
+              (res.verificationDetail() != null && !res.verificationDetail().isBlank())
+                  ? res.verificationDetail()
+                  : "new program instance and recovery copy are still unverified";
           String unvMsg =
               PostRestartVerifier.UNVERIFIED_PREFIX
-                  + ": setup finished for "
+                  + ": setup did not verify "
                   + res.robotId()
-                  + " but DISABLED heartbeat is still pending.";
+                  + " ("
+                  + detail
+                  + ").";
           session =
               setupStore.advanceVerifiedStep(
                   box[0],
@@ -2249,6 +2426,32 @@ public final class TrayController implements Closeable {
           emit.accept(unvMsg);
           recordUserAlert("WARN", "Initialize Robot — Not Verified", unvMsg);
         }
+        return session;
+      } catch (PackageDeployer.BackupFailedException bfe) {
+        String msg = sanitizeSetupError(bfe);
+        emit.accept("ERROR: " + msg);
+        Optional<RobotSetupStateStore.SetupSession> cur = setupStore.load();
+        session =
+            cur.isPresent()
+                ? setupStore.advanceVerifiedStep(
+                    cur.get(),
+                    cur.get().lastVerifiedStep(),
+                    RobotSetupStateStore.SessionStatus.FAILED,
+                    msg,
+                    "",
+                    "",
+                    "")
+                : setupStore.startOrResume(
+                    robotId != null ? robotId.trim() : "",
+                    host != null ? host.trim() : "",
+                    robot.controllerPlatform(),
+                    pkgStr,
+                    RobotSetupStateStore.SessionStatus.FAILED,
+                    msg,
+                    autoDeployPaused.get(),
+                    autoDeployWasPausedBefore);
+        attempt.finish(AttemptJournal.AttemptResult.HELD, "BACKUP_FAILED", msg);
+        recordUserAlert("ERROR", "Initialize Robot Held — Backup Failed", msg);
         return session;
       } catch (Exception ex) {
         String msg = sanitizeSetupError(ex);
@@ -2305,7 +2508,9 @@ public final class TrayController implements Closeable {
     String note = RobotSetupStateStore.cancellationExplanation(pausedBefore, stillPausedNow);
     Optional<RobotSetupStateStore.SetupSession> existing = setupStore.load();
     if (existing.isPresent()
-        && existing.get().status() == RobotSetupStateStore.SessionStatus.COMPLETE) {
+        && (existing.get().status() == RobotSetupStateStore.SessionStatus.COMPLETE
+            || existing.get().status()
+                == RobotSetupStateStore.SessionStatus.IDENTITY_ONLY_COMPLETE)) {
       return existing.get();
     }
     RobotSetupStateStore.SetupSession base =
@@ -3215,6 +3420,17 @@ public final class TrayController implements Closeable {
   private CompletedRunBundle pullPendingLogsBeforeMutation(
       String runPrefix, String warnTitle, String actionLabel, boolean allowRecoveryContinue)
       throws PackageDeployer.BackupFailedException {
+    return pullPendingLogsBeforeMutation(
+        runPrefix, warnTitle, actionLabel, allowRecoveryContinue, robot);
+  }
+
+  private CompletedRunBundle pullPendingLogsBeforeMutation(
+      String runPrefix,
+      String warnTitle,
+      String actionLabel,
+      boolean allowRecoveryContinue,
+      RobotFileOps targetOps)
+      throws PackageDeployer.BackupFailedException {
     long nowMs = clockMs.getAsLong();
     try {
       PullOptions opts =
@@ -3231,7 +3447,7 @@ public final class TrayController implements Closeable {
               false,
               true,
               true);
-      return pullPipeline.pullRun(opts, robot, "PRE_MUTATION_PULL", "");
+      return pullPipeline.pullRun(opts, targetOps, "PRE_MUTATION_PULL", "");
     } catch (IllegalStateException lockoutEx) {
       String msg = lockoutEx.getMessage();
       String msgUpper = msg != null ? msg.toUpperCase(Locale.ROOT) : "";

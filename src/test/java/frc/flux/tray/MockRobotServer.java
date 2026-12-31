@@ -1,6 +1,7 @@
 package frc.flux.tray;
 
 import frc.lib.fluxfig.FluxContracts;
+import frc.lib.fluxfig.FluxFig;
 import frc.lib.fluxfig.FluxSystemSnapshot;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -34,6 +35,9 @@ public final class MockRobotServer implements RobotTransport {
   private volatile boolean reachable = true;
   private volatile boolean robotJvmRunning = true;
   private volatile boolean autoRefreshHeartbeat = true;
+  private volatile boolean simulateRebootOnRestart = false;
+  private volatile boolean robotLogReadable = true;
+  private final AtomicInteger simulatedPid = new AtomicInteger(1234);
   private volatile LongSupplier clockMs = System::currentTimeMillis;
   private volatile FluxSystemSnapshot nextSnapshot = FluxSystemSnapshot.healthySystemCoreBaseline();
   private volatile String nextSnapshotRaw = null;
@@ -84,6 +88,27 @@ public final class MockRobotServer implements RobotTransport {
 
   public void setRobotJvmRunning(boolean running) {
     this.robotJvmRunning = running;
+  }
+
+  /**
+   * When enabled, restart commands increment the simulated JVM PID, refresh {@code
+   * /tmp/flux-robot-state}, and write {@code logs/run-meta.json} mirroring {@code
+   * Robot.refreshRunMetaJson()}. Defaults to {@code false} so stuck/old-JVM failure tests keep the
+   * prior PID untouched unless explicitly updated.
+   */
+  public void setSimulateRebootOnRestart(boolean simulate) {
+    this.simulateRebootOnRestart = simulate;
+  }
+
+  /**
+   * Immediately simulates a fresh robot JVM boot (new PID, heartbeat, and {@code run-meta.json}).
+   */
+  public void simulateBootNow() throws IOException {
+    simulateRobotBootAfterRestart();
+  }
+
+  public void setRobotLogReadable(boolean readable) {
+    this.robotLogReadable = readable;
   }
 
   public void setHardwareSerial(String serial) {
@@ -296,6 +321,43 @@ public final class MockRobotServer implements RobotTransport {
     if (cmd.contains("HEARTBEAT_PRESENT=")) {
       return handleHeartbeatProbe(cmd);
     }
+    if (cmd.contains("FILE_PRESENT=1") && cmd.contains("FILE_MTIME_SEC=")) {
+      String p = extractSingleQuotedAfter(cmd, "if [ -f ");
+      Path file = resolvePath(p);
+      if (!Files.isRegularFile(file)) {
+        return new ExecResult(0, "FILE_PRESENT=0\n", "");
+      }
+      long mtSec = Files.getLastModifiedTime(file).toMillis() / 1_000L;
+      String body = Files.readString(file, StandardCharsets.UTF_8);
+      return new ExecResult(0, "FILE_PRESENT=1\nFILE_MTIME_SEC=" + mtSec + "\n" + body, "");
+    }
+    if (cmd.contains("LOG_SCAN=MISSING")) {
+      String p = extractSingleQuotedAfter(cmd, "if [ ! -e ");
+      Path file = resolvePath(p);
+      if (!Files.exists(file)) {
+        return new ExecResult(0, "LOG_SCAN=MISSING\n", "");
+      }
+      if (!robotLogReadable) {
+        return new ExecResult(0, "LOG_SCAN=UNREADABLE\n", "");
+      }
+      List<String> all = Files.readAllLines(file, StandardCharsets.UTF_8);
+      int start = Math.max(0, all.size() - 200);
+      List<String> matched = new ArrayList<>();
+      for (int i = start; i < all.size(); i++) {
+        String ln = all.get(i);
+        if (ln.contains("FirmwareVersNotCompatible")
+            || ln.contains("CanConfigFailures")
+            || ln.contains("failed to write heartbeat")
+            || ln.contains("Unhandled exception")) {
+          matched.add(ln);
+        }
+      }
+      StringBuilder sb = new StringBuilder("LOG_SCAN=OK\n");
+      for (String ln : matched) {
+        sb.append(ln).append('\n');
+      }
+      return new ExecResult(0, sb.toString(), "");
+    }
     if (cmd.equals(FluxSystemSnapshot.REMOTE_CAPTURE_SH_COMMAND)) {
       String raw =
           nextSnapshotRaw != null
@@ -402,6 +464,9 @@ public final class MockRobotServer implements RobotTransport {
       lastRestartedJar = RobotFileOps.parseJarPathFromRobotCommand(cmdText);
       restartCount.incrementAndGet();
       recordOp("restart:" + lastRestartedJar);
+      if (simulateRebootOnRestart && robotJvmRunning) {
+        simulateRobotBootAfterRestart();
+      }
       return new ExecResult(0, "", "");
     }
     if (cmd.contains("&& tar -xf - -C ")) {
@@ -482,6 +547,97 @@ public final class MockRobotServer implements RobotTransport {
     }
 
     throw new IOException("MockRobotServer unsupported command: " + cmd);
+  }
+
+  private void simulateRobotBootAfterRestart() throws IOException {
+    int nextPid = simulatedPid.incrementAndGet();
+    long nowMs = clockMs.getAsLong();
+    String id = "roborio-2026".equalsIgnoreCase(controllerPlatform) ? "FUEL" : "COMP_2027";
+    Path idFile = rootDir.resolve(FluxContracts.ROBOT_IDENTITY_FILENAME);
+    if (Files.isRegularFile(idFile)) {
+      String rawId = Files.readString(idFile, StandardCharsets.UTF_8).trim();
+      if (!rawId.isEmpty()) {
+        id = rawId;
+      }
+    } else {
+      Path hbPath = resolvePath(FluxContracts.ROBOT_STATE_HEARTBEAT_REMOTE_PATH);
+      if (Files.isRegularFile(hbPath)) {
+        for (String ln : Files.readAllLines(hbPath, StandardCharsets.UTF_8)) {
+          if (ln.startsWith("ROBOT_ID=") && !ln.substring(9).trim().isEmpty()) {
+            id = ln.substring(9).trim();
+          }
+        }
+      }
+    }
+    Path stampPath = rootDir.resolve("deploy/" + FluxContracts.DEPLOY_STAMP_FILENAME);
+    if (Files.isRegularFile(stampPath)) {
+      PackageDeployer.DeployStamp stamp =
+          PackageDeployer.DeployStamp.fromJson(Files.readString(stampPath, StandardCharsets.UTF_8));
+      if (stamp != null) {
+        Path metaPath = rootDir.resolve("logs/" + FluxContracts.RUN_META_FILENAME);
+        Files.createDirectories(metaPath.getParent());
+        // Mirror ConfigChangeWatchdog.resolveBootConfigChannel: package deploys leave
+        // configChannel as STABLE unless an explicit active-profile.txt directive overrides it.
+        String ch = "STABLE";
+        String preset = "STABLE";
+        Path directivePath = rootDir.resolve("deploy/configs/" + FluxFig.ACTIVE_PROFILE_FILE);
+        if (Files.isRegularFile(directivePath)) {
+          try {
+            FluxFig.ActiveProfileDirective dir =
+                FluxFig.parseActiveProfileDirective(
+                    Files.readString(directivePath, StandardCharsets.UTF_8));
+            if (dir != null && dir.channel() != null && !dir.channel().isBlank()) {
+              ch = dir.channel().trim();
+            }
+            if (dir != null && dir.preset() != null && !dir.preset().isBlank()) {
+              preset = dir.preset().trim();
+            }
+          } catch (IllegalArgumentException ignored) {
+          }
+        }
+        int loopMs = 20;
+        String metaJson =
+            "{\n"
+                + "  \"robotId\": \""
+                + id
+                + "\",\n"
+                + "  \"profile\": \""
+                + id
+                + "\",\n"
+                + "  \"configSha256\": \""
+                + stamp.configSha()
+                + "\",\n"
+                + "  \"gitSha\": \""
+                + stamp.gitSha()
+                + "\",\n"
+                + "  \"configChannel\": \""
+                + ch
+                + "\",\n"
+                + "  \"configPreset\": \""
+                + preset
+                + "\",\n"
+                + "  \"loopPeriodMs\": "
+                + loopMs
+                + ",\n"
+                + "  \"source\": \"robot\",\n"
+                + "  \"robotIdSource\": \"robot\"\n"
+                + "}\n";
+        Files.writeString(metaPath, metaJson, StandardCharsets.UTF_8);
+        Files.setLastModifiedTime(metaPath, java.nio.file.attribute.FileTime.fromMillis(nowMs));
+      }
+    }
+    String payload =
+        "STATE=DISABLED\nENABLED=false\nFMS=false\nEPOCH_MS="
+            + nowMs
+            + "\nROBOT_ID="
+            + id
+            + "\nPID="
+            + nextPid
+            + "\n";
+    Path stateFile = resolvePath(FluxContracts.ROBOT_STATE_HEARTBEAT_REMOTE_PATH);
+    Files.createDirectories(stateFile.getParent());
+    Files.writeString(stateFile, payload, StandardCharsets.UTF_8);
+    this.autoRefreshHeartbeat = true;
   }
 
   private ExecResult handleHeartbeatProbe(String cmd) throws IOException {

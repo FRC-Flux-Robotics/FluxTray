@@ -639,7 +639,8 @@ public final class DriveWatcher {
         (robotId, preLogs, attempt) -> {
           PackageDeployer.DeployStamp stamp;
           try {
-            stamp = deployer.deployPackage(latestPkg, robot, true);
+            String deployRobotId = BOOTSTRAP_ROBOT_KEY.equals(robotId) ? null : robotId;
+            stamp = deployer.deployPackage(latestPkg, robot, true, deployRobotId);
           } catch (IOException | RuntimeException deployEx) {
             if (deployer.didLastDeploySwapConfigs()) {
               String failWarn = deployer.getLastDeployConfigWarning();

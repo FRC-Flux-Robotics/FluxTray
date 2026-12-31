@@ -59,11 +59,17 @@ final class RobotSetupDialog {
   private final JTextField hostField = new JTextField(22);
   private final JTextField pkgField = new JTextField(34);
   private final JCheckBox skipSshCheck = new JCheckBox("Skip SSH key step (already configured)");
+  private final JCheckBox identityOnlyCheck =
+      new JCheckBox(
+          "Identity & SSH key only (mentor/advanced — no STABLE install or restore copy)");
+  private final JCheckBox allowReplacementCheck =
+      new JCheckBox("Supervised controller replacement (mentor — allow new/unregistered serial)");
   private final JButton checkTargetBtn = new JButton(TrayLabels.BTN_CHECK_TARGET);
   private final JTextArea probeArea = new JTextArea(9, 68);
   private final JCheckBox confirmTargetCheck =
       new JCheckBox(
-          "I confirmed the physical robot label matches and the robot is on blocks / Disabled.");
+          "I confirmed the physical robot label and serial match, and the robot is on blocks /"
+              + " Disabled.");
   private final JButton runSetupBtn = new JButton(TrayLabels.BTN_RUN_GUIDED_SETUP);
   private final JButton consoleBtn = new JButton(TrayLabels.BTN_OPEN_SSH_CONSOLE);
   private final JButton refreshSavedBtn = new JButton(TrayLabels.BTN_REFRESH_SAVED);
@@ -86,6 +92,28 @@ final class RobotSetupDialog {
       Path browseDir,
       Consumer<Boolean> setAutoDeployPausedUi,
       DriveWatcher.NotificationSink notify) {
+    this(
+        controller,
+        runningJarPath,
+        stateDir,
+        defaultStablePkg,
+        browseDir,
+        null,
+        null,
+        setAutoDeployPausedUi,
+        notify);
+  }
+
+  RobotSetupDialog(
+      TrayController controller,
+      Path runningJarPath,
+      Path stateDir,
+      Path defaultStablePkg,
+      Path browseDir,
+      String initialRobotId,
+      String initialHost,
+      Consumer<Boolean> setAutoDeployPausedUi,
+      DriveWatcher.NotificationSink notify) {
     this.controller = controller;
     this.runningJarPath = runningJarPath;
     this.stateDir = stateDir;
@@ -96,7 +124,14 @@ final class RobotSetupDialog {
     List<String> ids = new ArrayList<>(FluxContracts.KNOWN_ROBOT_IDS);
     ids.sort(Comparator.naturalOrder());
     this.robotBox = new JComboBox<>(ids.toArray(new String[0]));
-    if (ids.contains("CHASSIS_3")) {
+    if (initialRobotId != null && !initialRobotId.isBlank()) {
+      String norm = initialRobotId.trim().toUpperCase(java.util.Locale.ROOT);
+      if (ids.contains(norm)) {
+        robotBox.setSelectedItem(norm);
+      } else if (ids.contains("CHASSIS_3")) {
+        robotBox.setSelectedItem("CHASSIS_3");
+      }
+    } else if (ids.contains("CHASSIS_3")) {
       robotBox.setSelectedItem("CHASSIS_3");
     }
 
@@ -153,16 +188,18 @@ final class RobotSetupDialog {
     JPanel form = new JPanel(new GridBagLayout());
     form.setBorder(BorderFactory.createTitledBorder("Target & STABLE Package"));
     String hostInit =
-        (controller.activeHost() != null && !controller.activeHost().isBlank())
-            ? controller.activeHost()
-            : "172.22.11.2";
+        (initialHost != null && !initialHost.isBlank())
+            ? initialHost.trim()
+            : ((controller.activeHost() != null && !controller.activeHost().isBlank())
+                ? controller.activeHost()
+                : "172.22.11.2");
     hostField.setText(hostInit);
     if (defaultStablePkg != null) {
       pkgField.setText(defaultStablePkg.toAbsolutePath().toString());
     }
     JButton browseBtn = new JButton("Browse...");
     browseBtn.addActionListener(e ->
-        TrayDialogs.chooseFluxPkg(dialog, "Select STABLE Package (Optional)", this.browseDir)
+        TrayDialogs.chooseFluxPkg(dialog, "Select Clean STABLE Package", this.browseDir)
             .ifPresent(p -> {
               pkgField.setText(p.toAbsolutePath().toString());
               invalidateProbe();
@@ -184,20 +221,42 @@ final class RobotSetupDialog {
             invalidateProbe();
           }
         };
-    robotBox.addActionListener(e -> invalidateProbe());
+    robotBox.addActionListener(e -> {
+      allowReplacementCheck.setSelected(false);
+      invalidateProbe();
+    });
     hostField.getDocument().addDocumentListener(resetOnEdit);
     pkgField.getDocument().addDocumentListener(resetOnEdit);
     skipSshCheck.addActionListener(e -> updateButtonStates());
+    identityOnlyCheck.addActionListener(e -> {
+      if (identityOnlyCheck.isSelected()) {
+        pkgField.setText("");
+      }
+      invalidateProbe();
+    });
+    allowReplacementCheck.addActionListener(e -> invalidateProbe());
 
     addRow(form, 0, "Physical robot label:", robotBox, null);
     addRow(form, 1, "Controller host / IP:", hostField, checkTargetBtn);
-    addRow(form, 2, "STABLE ZIP (optional):", pkgField, browseBtn);
+    addRow(form, 2, "STABLE ZIP (required):", pkgField, browseBtn);
     GridBagConstraints sc = new GridBagConstraints();
     sc.gridx = 0;
     sc.gridy = 3;
     sc.gridwidth = 3;
     sc.anchor = GridBagConstraints.WEST;
     form.add(skipSshCheck, sc);
+    GridBagConstraints ic = new GridBagConstraints();
+    ic.gridx = 0;
+    ic.gridy = 4;
+    ic.gridwidth = 3;
+    ic.anchor = GridBagConstraints.WEST;
+    form.add(identityOnlyCheck, ic);
+    GridBagConstraints rc = new GridBagConstraints();
+    rc.gridx = 0;
+    rc.gridy = 5;
+    rc.gridwidth = 3;
+    rc.anchor = GridBagConstraints.WEST;
+    form.add(allowReplacementCheck, rc);
     form.setAlignmentX(java.awt.Component.LEFT_ALIGNMENT);
     topStack.add(form);
 
@@ -329,10 +388,16 @@ final class RobotSetupDialog {
     probeArea.setText("Checking " + host + " against physical label " + robotId + "...\n");
     updateButtonStates();
     try {
+      RobotSetupStateStore.SetupMode mode =
+          identityOnlyCheck.isSelected()
+              ? RobotSetupStateStore.SetupMode.IDENTITY_ONLY
+              : RobotSetupStateStore.SetupMode.FULL_STABLE;
       controller.submitProbeSetupTarget(
           robotId,
           host,
           pkgOpt.orElse(null),
+          mode,
+          allowReplacementCheck.isSelected(),
           res ->
               SwingUtilities.invokeLater(() -> {
                 setupRunning = false;
@@ -367,6 +432,11 @@ final class RobotSetupDialog {
     progressArea.setText("Starting guided setup for " + robotId + " @ " + host + "...\n");
     updateButtonStates();
     try {
+      RobotSetupStateStore.SetupMode mode =
+          identityOnlyCheck.isSelected()
+              ? RobotSetupStateStore.SetupMode.IDENTITY_ONLY
+              : RobotSetupStateStore.SetupMode.FULL_STABLE;
+      String expectedSerial = lastProbe != null ? lastProbe.hardwareSerial() : null;
       controller.submitRunGuidedRobotSetup(
           robotId,
           host,
@@ -374,6 +444,9 @@ final class RobotSetupDialog {
           skipSshCheck.isSelected(),
           false,
           autoDeployWasPausedBefore,
+          mode,
+          allowReplacementCheck.isSelected(),
+          expectedSerial,
           line ->
               SwingUtilities.invokeLater(() -> {
                 progressArea.append(line + "\n");
@@ -408,10 +481,19 @@ final class RobotSetupDialog {
     Path pkg = pkgOpt.orElse(null);
     Path displayJar = runningJarPath != null ? runningJarPath : Path.of("FluxTray.jar");
     Path javaExe = UpdateSwapLauncher.resolveJavaExecutable(false);
+    boolean identityOnly = identityOnlyCheck.isSelected();
+    boolean allowReplacement = allowReplacementCheck.isSelected();
     try {
       if (TrayBootstrapConsole.isWindows() && runningJarPath != null) {
         TrayBootstrapConsole.launchInWindowsConsole(
-            runningJarPath, robotId, host, controller.robotPlatform(), pkg, stateDir);
+            runningJarPath,
+            robotId,
+            host,
+            controller.robotPlatform(),
+            pkg,
+            stateDir,
+            identityOnly,
+            allowReplacement);
         notify.notify(
             "INFO",
             "Initialize Robot",
@@ -424,7 +506,15 @@ final class RobotSetupDialog {
       }
       String cmd =
           TrayBootstrapConsole.formatDisplayCommand(
-              javaExe, displayJar, robotId, host, controller.robotPlatform(), pkg, stateDir);
+              javaExe,
+              displayJar,
+              robotId,
+              host,
+              controller.robotPlatform(),
+              pkg,
+              stateDir,
+              identityOnly,
+              allowReplacement);
       TrayDialogs.showCopyableText(
           "Initialize Robot — Mentor SSH Console",
           "Run this command in a terminal so SSH can prompt for the initial password:\n\n"
@@ -450,7 +540,10 @@ final class RobotSetupDialog {
     }
     closingHandled = true;
     controller.setupStore().load().ifPresent(s -> lastSession = s);
-    boolean completed = lastSession != null && lastSession.status() == SessionStatus.COMPLETE;
+    boolean completed =
+        lastSession != null
+            && (lastSession.status() == SessionStatus.COMPLETE
+                || lastSession.status() == SessionStatus.IDENTITY_ONLY_COMPLETE);
     if (!completed) {
       boolean stillPaused = controller.isAutoDeployPaused();
       if (!autoDeployWasPausedBefore && stillPaused) {
@@ -484,7 +577,9 @@ final class RobotSetupDialog {
     lastSession = loaded.orElse(null);
     if (loaded.isPresent()) {
       SetupSession s = loaded.get();
-      if (populateInputs && s.status() != SessionStatus.COMPLETE) {
+      if (populateInputs
+          && s.status() != SessionStatus.COMPLETE
+          && s.status() != SessionStatus.IDENTITY_ONLY_COMPLETE) {
         if (!s.intendedRobotId().isBlank()) {
           robotBox.setSelectedItem(s.intendedRobotId());
         }
@@ -523,7 +618,7 @@ final class RobotSetupDialog {
     checklistArea.setText(s.formatChecklist());
     checklistArea.setCaretPosition(0);
     closeBtn.setText(
-        s.status() == SessionStatus.COMPLETE
+        (s.status() == SessionStatus.COMPLETE || s.status() == SessionStatus.IDENTITY_ONLY_COMPLETE)
             ? TrayLabels.BTN_DONE_CLOSE
             : TrayLabels.BTN_CANCEL_CLOSE);
   }
@@ -535,8 +630,10 @@ final class RobotSetupDialog {
     checkTargetBtn.setEnabled(!setupRunning);
     robotBox.setEnabled(!setupRunning);
     hostField.setEnabled(!setupRunning);
-    pkgField.setEnabled(!setupRunning);
+    pkgField.setEnabled(!setupRunning && !identityOnlyCheck.isSelected());
     skipSshCheck.setEnabled(!setupRunning);
+    identityOnlyCheck.setEnabled(!setupRunning);
+    allowReplacementCheck.setEnabled(!setupRunning);
     confirmTargetCheck.setEnabled(!setupRunning && canProceed);
     runSetupBtn.setEnabled(
         !setupRunning && canProceed && !needsConsole && confirmTargetCheck.isSelected());

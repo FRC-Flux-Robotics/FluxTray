@@ -155,19 +155,24 @@ jobs:
           $cDir = Join-Path $tmp 'cleanup-inst'
           $cRepo = Join-Path $cDir 'Flux-RoboRIO-2027'
           New-Item -ItemType Directory -Force -Path $cDir, $cRepo | Out-Null
-          foreach ($f in @('FluxTray.jar.old','FluxTray.jar.bak','r2-diag.cmd','foo.tmp','EXPERIMENTAL_x_fluxpkg.zip','STABLE_old_fluxpkg.zip','STABLE_keep_fluxpkg.zip','student-notes.txt','laptop-id.txt')) {
+          foreach ($f in @('FluxTray.jar.old','FluxTray.jar.bak','FluxTray.jar.prev','r2-diag.cmd','foo.tmp','EXPERIMENTAL_x_fluxpkg.zip','STABLE_old_fluxpkg.zip','STABLE_keep_fluxpkg.zip','student-notes.txt','laptop-id.txt')) {
             [System.IO.File]::WriteAllText((Join-Path $cDir $f), "x", $utf8NoBom)
           }
           [System.IO.File]::WriteAllText((Join-Path $cRepo 'MyAuto.java'), "x", $utf8NoBom)
-          $rem = @(Remove-ObsoleteOwnedStagingFiles $cDir 'STABLE_keep_fluxpkg.zip' $true)
-          if ($rem.Count -ne 6) { throw "Expected 6 obsolete files removed, got $($rem.Count): $($rem -join ',')" }
-          foreach ($keep in @('STABLE_keep_fluxpkg.zip','student-notes.txt','laptop-id.txt','Flux-RoboRIO-2027\MyAuto.java')) {
+          # With empty KeepStableName (failed copy) and RelaunchVerified=$false, keep STABLE_old, .prev, and .bak.
+          $remFail = @(Remove-ObsoleteOwnedStagingFiles $cDir '' $true $false)
+          if ($remFail.Count -ne 4) { throw "Expected 4 obsolete files removed on failed copy/relaunch, got $($remFail.Count): $($remFail -join ',')" }
+          foreach ($keep in @('FluxTray.jar.bak','FluxTray.jar.prev','STABLE_old_fluxpkg.zip','STABLE_keep_fluxpkg.zip','student-notes.txt','laptop-id.txt','Flux-RoboRIO-2027\MyAuto.java')) {
             if (-not (Test-Path -LiteralPath (Join-Path $cDir $keep))) { throw "Cleanup deleted protected file: $keep" }
           }
+          # With verified STABLE and verified relaunch, .prev and STABLE_old are removed while .bak stays protected.
+          $remOk = @(Remove-ObsoleteOwnedStagingFiles $cDir 'STABLE_keep_fluxpkg.zip' $true $true)
+          if ($remOk.Count -ne 2) { throw "Expected 2 files removed after verified relaunch/copy, got $($remOk.Count): $($remOk -join ',')" }
+          if (-not (Test-Path -LiteralPath (Join-Path $cDir 'FluxTray.jar.bak'))) { throw "Cleanup deleted active rollback FluxTray.jar.bak!" }
           Write-Host "Bundle verification and safe cleanup OK"
 
-          # Verify Parse-RobotStatusOutput flags ENABLED/FMS/missing prev_stable/fw mismatch and accepts FRESH_DISABLED.
-          $okRaw = "Robot Identity    : CHASSIS_3`nHardware Serial   : 025CDDCC`nHeartbeat Live    : FRESH_DISABLED (jvmRunning=true, age=0s, pid=123)`nDeploy Stamp      : STABLE_v2027.1.0_roborio-2026 [STABLE] git=6a318b5a`nprev_stable.jar   : PRESENT`nRecent Log Errors : 0"
+          # Verify Parse-RobotStatusOutput checks serial match, run metadata, unreadable logs, ENABLED/FMS, prev_stable, fw mismatch.
+          $okRaw = "Robot Identity    : CHASSIS_3`nHardware Serial   : 025CDDCC`nExpected Serial   : 025CDDCC (CHASSIS_3)`nSerial Match      : MATCH`nHeartbeat Live    : FRESH_DISABLED (jvmRunning=true, age=0s, pid=123)`nDeploy Stamp      : STABLE_v2027.1.0_roborio-2026 [STABLE] git=6a318b5a`nRun Metadata      : robot=CHASSIS_3 git=6a318b5a cfg=87ad3d87 ch=STABLE`nprev_stable.jar   : PRESENT`nRecent Log Errors : 0"
           $pOk = Parse-RobotStatusOutput $okRaw 'CHASSIS_3'
           if (-not $pOk.Ok) { throw "Expected healthy status OK, got: $($pOk.Issues -join '; ')" }
           $enRaw = $okRaw.Replace('FRESH_DISABLED', 'FRESH_ENABLED')
@@ -176,10 +181,52 @@ jobs:
           $fmsRaw = $okRaw.Replace('FRESH_DISABLED', 'FRESH_FMS')
           $pFms = Parse-RobotStatusOutput $fmsRaw 'CHASSIS_3'
           if ($pFms.Ok -or -not (($pFms.Issues -join ' ') -match 'FMS')) { throw "Expected FMS to be flagged!" }
+          $serRaw = $okRaw.Replace('Serial Match      : MATCH', 'Serial Match      : MISMATCH (expected 025CDDCC, got 01234567)')
+          $pSer = Parse-RobotStatusOutput $serRaw 'CHASSIS_3'
+          if ($pSer.Ok -or -not $pSer.HasSerialMismatch) { throw "Expected serial mismatch to be flagged!" }
+          $unregRaw = $okRaw.Replace('Serial Match      : MATCH', 'Serial Match      : UNREGISTERED (no serial registered)')
+          $pUnreg = Parse-RobotStatusOutput $unregRaw 'CHASSIS_3'
+          if ($pUnreg.Ok) { throw "Expected unregistered serial to be flagged!" }
+          $logRaw = $okRaw.Replace('Recent Log Errors : 0', 'Recent Log Errors : UNKNOWN (UNREADABLE: denied)')
+          $pLog = Parse-RobotStatusOutput $logRaw 'CHASSIS_3'
+          if ($pLog.Ok -or -not (($pLog.Issues -join ' ') -match 'unreadable')) { throw "Expected unreadable log to be flagged!" }
+          $metaRaw = $okRaw.Replace('Run Metadata      : robot=CHASSIS_3 git=6a318b5a cfg=87ad3d87 ch=STABLE', 'Run Metadata      : UNKNOWN (absent)')
+          $pMeta = Parse-RobotStatusOutput $metaRaw 'CHASSIS_3'
+          if ($pMeta.Ok) { throw "Expected missing run metadata to be flagged!" }
           $badRaw = $okRaw.Replace('PRESENT', 'ABSENT').Replace('Recent Log Errors : 0', "Recent Log Errors : 3`n  ! FirmwareVersNotCompatible")
           $pBad = Parse-RobotStatusOutput $badRaw 'CHASSIS_3'
           if ($pBad.Ok -or -not $pBad.HasFwMismatch -or -not (($pBad.Issues -join ' ') -match '3 recent log')) { throw "Expected fw mismatch + 3 errors + missing prev_stable: $($pBad.Issues -join '; ')" }
           Write-Host "Robot status parser checks OK"
+
+          # End-to-end failed-copy / failed-self-test rollback in non-CheckOnly mode.
+          $rbRoot = Join-Path $tmp 'rollback-test'
+          $rbInst = Join-Path $rbRoot 'inst'
+          $rbState = Join-Path $rbRoot 'state'
+          $rbHub = Join-Path $rbRoot 'hub'
+          $rbBundle = Join-Path $rbHub 'bundles\v2027.1.4-ci'
+          New-Item -ItemType Directory -Force -Path $rbInst, $rbState, $rbBundle | Out-Null
+          [System.IO.File]::WriteAllText((Join-Path $rbInst 'FluxTray.jar'), 'GOOD_OLD_JAR', $utf8NoBom)
+          [System.IO.File]::WriteAllText((Join-Path $rbInst 'FluxTray.jar.bak'), 'APP_BAK', $utf8NoBom)
+          [System.IO.File]::WriteAllText((Join-Path $rbInst 'STABLE_old_roborio-2026_fluxpkg.zip'), 'GOOD_OLD_ZIP', $utf8NoBom)
+          [System.IO.File]::WriteAllText((Join-Path $rbBundle 'FluxTray.jar'), 'BROKEN_NEW_JAR', $utf8NoBom)
+          [System.IO.File]::WriteAllText((Join-Path $rbBundle 'STABLE_new_roborio-2026_fluxpkg.zip'), 'NEW_ZIP', $utf8NoBom)
+          Copy-Item -LiteralPath $ps1Path -Destination (Join-Path $rbBundle 'setup-ct-laptop.ps1') -Force
+          $rj = (Get-FileHash (Join-Path $rbBundle 'FluxTray.jar') -Algorithm SHA256).Hash.ToLowerInvariant()
+          $rz = (Get-FileHash (Join-Path $rbBundle 'STABLE_new_roborio-2026_fluxpkg.zip') -Algorithm SHA256).Hash.ToLowerInvariant()
+          $rp = (Get-FileHash (Join-Path $rbBundle 'setup-ct-laptop.ps1') -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText((Join-Path $rbBundle 'bundle-manifest.sha256'), "$rj  FluxTray.jar`n$rz  STABLE_new_roborio-2026_fluxpkg.zip`n$rp  setup-ct-laptop.ps1`n", $utf8NoBom)
+          # Lock target STABLE_new path as a directory so Copy-Item/Move-Item fails and STABLE_old must survive.
+          New-Item -ItemType Directory -Force -Path (Join-Path $rbInst 'STABLE_new_roborio-2026_fluxpkg.zip') | Out-Null
+          $prevEapRb = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          $rbOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ps1Path -NoLaunch -SkipRobotCheck -HubDir $rbHub -InstallDir $rbInst -StateDir $rbState -OnlyChecks 'java,fluxtray_jar,stable_package,staging_cleanup' 2>&1 | Out-String)
+          $rbRc = $LASTEXITCODE
+          $ErrorActionPreference = $prevEapRb
+          if ($rbRc -eq 0) { throw "Expected rollback run to exit non-zero on broken JAR/STABLE copy" }
+          if ((Get-Content -LiteralPath (Join-Path $rbInst 'FluxTray.jar') -Raw) -ne 'GOOD_OLD_JAR') { throw "Failed self-test did not revert FluxTray.jar!" }
+          if (-not (Test-Path -LiteralPath (Join-Path $rbInst 'FluxTray.jar.bak'))) { throw "FluxTray.jar.bak was deleted during rollback run!" }
+          if (-not (Test-Path -LiteralPath (Join-Path $rbInst 'STABLE_old_roborio-2026_fluxpkg.zip'))) { throw "Prior STABLE_old_roborio-2026_fluxpkg.zip was deleted after failed replacement copy!" }
+          Write-Host "Rollback & STABLE preservation smoke check OK"
 
           # End-to-end -CheckOnly -NoLaunch -SkipRobotCheck (Driver Station absent on runner -> exit 1).
           $failFile = Join-Path $tmp 'failed.txt'
@@ -213,7 +260,7 @@ jobs:
             echo Expected exit code 1 when Driver Station is absent, got %RC%
             exit /b 1
           )
-          findstr /C:"All checked required items passed!" "%RUNNER_TEMP%\cmd-out.txt" >nul
+          findstr /C:"Laptop required checks passed." "%RUNNER_TEMP%\cmd-out.txt" >nul
           if not errorlevel 1 (
             echo Failure exit printed success banner!
             exit /b 1
@@ -272,6 +319,20 @@ jobs:
           if not errorlevel 1 (
             type "%RUNNER_TEMP%\cmd-bbad.txt"
             echo Tampered bundle executed setup-ct-laptop.ps1!
+            exit /b 1
+          )
+          REM Restore valid stub manifest and verify --open-setup forwards -OpenSetup to setup-ct-laptop.ps1.
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$b = Join-Path $env:RUNNER_TEMP 'cmd-bhub\bundles\v2027.1.3-ci'; $p = Join-Path $b 'setup-ct-laptop.ps1'; $u = New-Object Text.UTF8Encoding($false); [IO.File]::WriteAllText($p, 'param([switch]$OpenSetup, [Parameter(ValueFromRemainingArguments=$true)]$Rest) if ($OpenSetup) { Write-Host OPEN_SETUP_OK }; exit 0', $u); $sha = (Get-FileHash $p -Algorithm SHA256).Hash.ToLowerInvariant(); [IO.File]::WriteAllText((Join-Path $b 'bundle-manifest.sha256'), ($sha + '  setup-ct-laptop.ps1'), $u)"
+          call "%RUNNER_TEMP%\cmd-bhub\Start-Practice.cmd" --open-setup --no-launch --skip-robot > "%RUNNER_TEMP%\cmd-open.txt" 2>&1
+          if not "%ERRORLEVEL%"=="0" (
+            type "%RUNNER_TEMP%\cmd-open.txt"
+            echo Expected --open-setup bundle exit 0
+            exit /b 1
+          )
+          findstr /C:"OPEN_SETUP_OK" "%RUNNER_TEMP%\cmd-open.txt" >nul
+          if errorlevel 1 (
+            type "%RUNNER_TEMP%\cmd-open.txt"
+            echo Expected -OpenSetup to be forwarded to setup-ct-laptop.ps1!
             exit /b 1
           )
           exit /b 0

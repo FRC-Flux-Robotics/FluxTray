@@ -13,14 +13,17 @@ set "RUN_TAG=%RANDOM%%RANDOM%"
 set "FAILED_FILE=%WORK_DIR%\failed-%RUN_TAG%.txt"
 set "PTR_FILE=%WORK_DIR%\report-%RUN_TAG%.txt"
 set "SYNC_FILE=%WORK_DIR%\sync-%RUN_TAG%.txt"
+set "ROBOT_FILE=%WORK_DIR%\robot-%RUN_TAG%.txt"
 set "LAST_FAILED="
 set "LAST_REPORT="
 set "LAST_SYNC="
+set "LAST_ROBOT="
 set "EXTRA_FLAGS="
 set "OPT_CHECK=0"
 set "OPT_DEV=0"
 set "OPT_NOLAUNCH=0"
 set "OPT_SKIPROBOT=0"
+set "OPT_OPENSETUP=0"
 set "OPT_LAPTOP_ID="
 set "BUNDLE_DIR="
 set "BATCH_MODE=0"
@@ -137,10 +140,16 @@ if /i "%~1"=="--skip-robot" (
   shift
   goto :parse_args
 )
+if /i "%~1"=="--open-setup" (
+  set "OPT_OPENSETUP=1"
+  set "BATCH_MODE=1"
+  shift
+  goto :parse_args
+)
 if /i "%~1"=="--laptop-id" goto :parse_laptop_id
 if /i "%~1"=="--retry" goto :parse_retry
 echo ERROR: Unknown option: "%~1"
-echo Usage: check-laptop.cmd [--check] [--repair] [--developer] [--no-launch] [--skip-robot] [--laptop-id id] [--retry id1,id2]
+echo Usage: check-laptop.cmd [--check] [--repair] [--developer] [--no-launch] [--skip-robot] [--open-setup] [--laptop-id id] [--retry id1,id2]
 endlocal & exit /b 2
 
 :parse_laptop_id
@@ -196,6 +205,13 @@ if "%OPT_SKIPROBOT%"=="1" (
     set "EXTRA_FLAGS=-SkipRobotCheck"
   )
 )
+if "%OPT_OPENSETUP%"=="1" (
+  if defined EXTRA_FLAGS (
+    set "EXTRA_FLAGS=%EXTRA_FLAGS% -OpenSetup"
+  ) else (
+    set "EXTRA_FLAGS=-OpenSetup"
+  )
+)
 if "%BATCH_MODE%"=="1" goto :run_checks
 
 :menu
@@ -208,10 +224,11 @@ echo.
 echo  [1] Start Practice - check/repair laptop and inspect robot (recommended)
 echo  [2] Check only (make no changes)
 echo  [3] Developer setup (also clone/update robot source repo)
+echo  [4] Full Initialize Robot - prepare laptop, inspect robot, open guided setup
 echo  [Q] Quit
 echo.
 set "PICK="
-set /p "PICK=Choose an option [1/2/3/Q] (default 1): "
+set /p "PICK=Choose an option [1/2/3/4/Q] (default 1): "
 if not defined PICK set "PICK=1"
 if /i "%PICK%"=="1" (
   set "EXTRA_FLAGS="
@@ -228,6 +245,11 @@ if /i "%PICK%"=="3" (
   set "LAST_FAILED="
   goto :run_checks
 )
+if /i "%PICK%"=="4" (
+  set "EXTRA_FLAGS=-OpenSetup"
+  set "LAST_FAILED="
+  goto :run_checks
+)
 if /i "%PICK%"=="Q" goto :cleanup_ok
 echo Unrecognized choice.
 goto :menu
@@ -236,22 +258,23 @@ goto :menu
 if exist "%FAILED_FILE%" del /f /q "%FAILED_FILE%" >nul 2>&1
 if exist "%PTR_FILE%" del /f /q "%PTR_FILE%" >nul 2>&1
 if exist "%SYNC_FILE%" del /f /q "%SYNC_FILE%" >nul 2>&1
+if exist "%ROBOT_FILE%" del /f /q "%ROBOT_FILE%" >nul 2>&1
 
 if defined OPT_LAPTOP_ID (
   if defined LAST_FAILED (
     echo.
     echo Retrying failed checks: %LAST_FAILED%
-    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -BundleDir "%BUNDLE_DIR%" -LaptopId "%OPT_LAPTOP_ID%" -OnlyChecks "%LAST_FAILED%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" <nul
+    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -BundleDir "%BUNDLE_DIR%" -LaptopId "%OPT_LAPTOP_ID%" -OnlyChecks "%LAST_FAILED%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" <nul
   ) else (
-    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -BundleDir "%BUNDLE_DIR%" -LaptopId "%OPT_LAPTOP_ID%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" <nul
+    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -BundleDir "%BUNDLE_DIR%" -LaptopId "%OPT_LAPTOP_ID%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" <nul
   )
 ) else (
   if defined LAST_FAILED (
     echo.
     echo Retrying failed checks: %LAST_FAILED%
-    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -BundleDir "%BUNDLE_DIR%" -OnlyChecks "%LAST_FAILED%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" <nul
+    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -BundleDir "%BUNDLE_DIR%" -OnlyChecks "%LAST_FAILED%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" <nul
   ) else (
-    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -BundleDir "%BUNDLE_DIR%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" <nul
+    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -BundleDir "%BUNDLE_DIR%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" <nul
   )
 )
 set "PS_RC=%ERRORLEVEL%"
@@ -262,6 +285,8 @@ set "LAST_REPORT="
 if exist "%PTR_FILE%" set /p LAST_REPORT=<"%PTR_FILE%"
 set "LAST_SYNC="
 if exist "%SYNC_FILE%" set /p LAST_SYNC=<"%SYNC_FILE%"
+set "LAST_ROBOT="
+if exist "%ROBOT_FILE%" set /p LAST_ROBOT=<"%ROBOT_FILE%"
 
 if "%BATCH_MODE%"=="1" goto :cleanup_exit
 
@@ -271,6 +296,11 @@ if defined LAST_REPORT echo Shareable report: "%LAST_REPORT%"
 if defined LAST_SYNC (
   setlocal EnableDelayedExpansion
   echo Drive report sync: !LAST_SYNC!
+  endlocal
+)
+if defined LAST_ROBOT (
+  setlocal EnableDelayedExpansion
+  echo Robot status     : !LAST_ROBOT!
   endlocal
 )
 set "POST_TRIES=0"
@@ -293,16 +323,27 @@ if defined LAST_FAILED (
   set "POST="
   set /p "POST=Choose an option [O/A/Q]: "
 ) else (
-  echo All checked required items passed!
+  echo Laptop required checks passed. Review robot status before enabling drive.
   echo.
+  echo  [I] Open guided Initialize Robot wizard ^(no writes until confirmed^)
   echo  [O] Open shareable report in Notepad
   echo  [A] Back to menu
   echo  [Q] Quit
   set "POST="
-  set /p "POST=Choose an option [O/A/Q]: "
+  set /p "POST=Choose an option [I/O/A/Q]: "
 )
 
 :post_dispatch
+if /i "%POST%"=="I" (
+  if "%PS_RC%"=="0" (
+    if not defined LAST_FAILED (
+      echo Opening guided Initialize Robot wizard...
+      "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -OnlyChecks "java,fluxtray_jar" -BundleDir "%BUNDLE_DIR%" -OpenSetup -SkipRobotCheck <nul
+      set "POST_TRIES=0"
+      goto :post_prompt_again
+    )
+  )
+)
 if /i "%POST%"=="R" (
   if defined LAST_FAILED goto :run_checks
   goto :menu
@@ -326,8 +367,10 @@ goto :post_prompt_again
 set "POST="
 if defined LAST_FAILED (
   set /p "POST=Choose an option [R/O/A/Q]: "
-) else (
+) else if not "%PS_RC%"=="0" (
   set /p "POST=Choose an option [O/A/Q]: "
+) else (
+  set /p "POST=Choose an option [I/O/A/Q]: "
 )
 goto :post_dispatch
 
@@ -337,4 +380,5 @@ set "PS_RC=0"
 if exist "%FAILED_FILE%" del /f /q "%FAILED_FILE%" >nul 2>&1
 if exist "%PTR_FILE%" del /f /q "%PTR_FILE%" >nul 2>&1
 if exist "%SYNC_FILE%" del /f /q "%SYNC_FILE%" >nul 2>&1
+if exist "%ROBOT_FILE%" del /f /q "%ROBOT_FILE%" >nul 2>&1
 endlocal & exit /b %PS_RC%

@@ -6,9 +6,11 @@ import frc.flux.tray.PackageDeployer.RobotCodeStatus;
 import frc.flux.tray.RobotFileOps.HeartbeatStatus;
 import frc.lib.fluxfig.FluxContracts;
 import frc.lib.fluxfig.FluxFig;
+import frc.lib.fluxfig.FluxJson;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 
@@ -37,7 +39,20 @@ public final class PostRestartVerifier {
       String channel,
       String preset,
       FluxFig.Mode mode,
-      boolean recoveryMode) {
+      boolean recoveryMode,
+      boolean requireRunMeta) {
+
+    public Expectation(
+        String robotId,
+        String packageName,
+        String gitSha,
+        String configSha,
+        String channel,
+        String preset,
+        FluxFig.Mode mode,
+        boolean recoveryMode) {
+      this(robotId, packageName, gitSha, configSha, channel, preset, mode, recoveryMode, false);
+    }
 
     public static Expectation forPackage(DeployStamp stamp, String robotId) {
       return new Expectation(
@@ -48,12 +63,13 @@ public final class PostRestartVerifier {
           stamp != null ? stamp.channel() : null,
           null,
           null,
-          false);
+          false,
+          true);
     }
 
     public static Expectation forConfig(
         String robotId, String configSha, String channel, String preset, FluxFig.Mode mode) {
-      return new Expectation(robotId, null, null, configSha, channel, preset, mode, false);
+      return new Expectation(robotId, null, null, configSha, channel, preset, mode, false, false);
     }
 
     public static Expectation forRestore(String robotId, DeployStamp expectedStamp) {
@@ -65,7 +81,8 @@ public final class PostRestartVerifier {
           expectedStamp != null ? expectedStamp.channel() : null,
           null,
           null,
-          true);
+          true,
+          expectedStamp != null);
     }
   }
 
@@ -84,13 +101,15 @@ public final class PostRestartVerifier {
 
   private PostRestartVerifier() {}
 
-  /** Tracks pre-restart heartbeat identity and post-restart monotonicity across polls. */
+  /** Tracks pre-restart JVM identity and post-restart monotonicity across polls. */
   static final class FreshnessTracker {
     final boolean hadPreValid;
     final long preEpochMs;
     final long preMonoMs;
     final long prePid;
+    final String preJvmStart;
     final long preRestartClockMs;
+    final long preRestartRemoteEpochSec;
     boolean samePidPostFloorRecorded;
     long samePidPostFloorEpochMs = Long.MIN_VALUE;
     long samePidPostFloorMonoMs = -1L;
@@ -101,19 +120,36 @@ public final class PostRestartVerifier {
       this.hadPreValid = preHb != null && preHb.valid() && preHb.heartbeat() != null;
       this.preEpochMs = hadPreValid ? preHb.epochMs() : Long.MIN_VALUE;
       this.preMonoMs = hadPreValid ? preHb.heartbeat().monoMs() : -1L;
-      this.prePid = hadPreValid ? preSample.heartbeatPid() : -1L;
+      this.prePid =
+          (preSample != null && preSample.heartbeatPid() > 0L) ? preSample.heartbeatPid() : -1L;
+      this.preJvmStart =
+          (preSample != null && preSample.jvmStartTicks() != null) ? preSample.jvmStartTicks() : "";
       this.preRestartClockMs = preRestartClockMs;
+      this.preRestartRemoteEpochSec =
+          (preSample != null && preSample.remoteEpochSec() > 0L) ? preSample.remoteEpochSec() : -1L;
     }
 
     FreshnessTracker(boolean hadPreValid, long prePid, long preEpochMs, long preMonoMs) {
+      this(hadPreValid, prePid, preEpochMs, preMonoMs, "", -1L);
+    }
+
+    FreshnessTracker(
+        boolean hadPreValid,
+        long prePid,
+        long preEpochMs,
+        long preMonoMs,
+        String preJvmStart,
+        long preRestartRemoteEpochSec) {
       this.hadPreValid = hadPreValid;
       this.prePid = prePid;
       this.preEpochMs = preEpochMs;
       this.preMonoMs = preMonoMs;
+      this.preJvmStart = preJvmStart != null ? preJvmStart : "";
       this.preRestartClockMs = Long.MIN_VALUE;
+      this.preRestartRemoteEpochSec = preRestartRemoteEpochSec;
     }
 
-    /** Returns {@code null} when {@code sample} proves a live, fresh, advancing DISABLED JVM. */
+    /** Returns {@code null} when {@code sample} proves a new, live, fresh DISABLED JVM. */
     String checkFreshDisabled(
         RobotHeartbeatGuard.HeartbeatSample sample, long nowMs, boolean requireTwoPollFloor) {
       if (sample == null || !sample.present()) {
@@ -132,11 +168,23 @@ public final class PostRestartVerifier {
         long ageSec = Math.abs(staleRefMs - hb.epochMs()) / 1_000L;
         return "heartbeat is stale (age=" + ageSec + " s)";
       }
-      if (!hadPreValid) {
-        return null;
-      }
       long curPid = sample.heartbeatPid();
-      if (prePid > 0L && curPid > 0L && curPid != prePid) {
+      if (prePid > 0L) {
+        if (curPid <= 0L) {
+          return "waiting for robot JVM PID after restart";
+        }
+        if (curPid != prePid) {
+          return null;
+        }
+        String curStart = sample.jvmStartTicks() != null ? sample.jvmStartTicks() : "";
+        if (!preJvmStart.isEmpty() && !curStart.isEmpty() && !preJvmStart.equals(curStart)) {
+          return null;
+        }
+        return "old robot JVM PID "
+            + prePid
+            + " is still running (waiting for new program instance)";
+      }
+      if (!hadPreValid) {
         return null;
       }
       long curMonoMs = hb.heartbeat().monoMs();
@@ -146,8 +194,6 @@ public final class PostRestartVerifier {
       if (!requireTwoPollFloor) {
         return advancedPastPre ? null : "waiting for heartbeat to advance after restart";
       }
-      // Record the first post-restart same-PID sample as a floor so a dying old JVM that wrote
-      // once more before exiting cannot pass as a live post-restart heartbeat.
       if (!samePidPostFloorRecorded) {
         samePidPostFloorRecorded = true;
         samePidPostFloorEpochMs = Math.max(preEpochMs, hb.epochMs());
@@ -168,7 +214,6 @@ public final class PostRestartVerifier {
         return "waiting for heartbeat to advance after restart";
       }
       if (nowMs == firstPostClockMs && (nowMs == preRestartClockMs || advancedPastPre)) {
-        // Injected frozen/step-once test clocks never advance inside the poll loop.
         return null;
       }
       return "waiting for heartbeat to advance after restart";
@@ -198,8 +243,118 @@ public final class PostRestartVerifier {
       long prePid,
       long preEpochMs,
       long preMonoMs) {
-    FreshnessTracker tracker = new FreshnessTracker(hadPreValid, prePid, preEpochMs, preMonoMs);
+    return verifyOnceWithBaseline(robot, expected, hadPreValid, prePid, preEpochMs, preMonoMs, -1L);
+  }
+
+  static VerificationResult verifyOnceWithBaseline(
+      RobotFileOps robot,
+      Expectation expected,
+      boolean hadPreValid,
+      long prePid,
+      long preEpochMs,
+      long preMonoMs,
+      long preRestartRemoteEpochSec) {
+    FreshnessTracker tracker =
+        new FreshnessTracker(
+            hadPreValid, prePid, preEpochMs, preMonoMs, "", preRestartRemoteEpochSec);
     return verifyLoop(robot, expected, 0L, DEFAULT_POLL_INTERVAL_MS, tracker, false);
+  }
+
+  /**
+   * Reads {@code logs/run-meta.json} and USB {@code /U/logs/run-meta.json}, returning the existing
+   * file with the newer modification time (matching {@code LogFileManager.resolveLogPath}).
+   */
+  static RobotFileOps.RemoteFileWithMtime readNewestRunMeta(RobotFileOps robot) throws IOException {
+    RobotFileOps.RemoteFileWithMtime internal =
+        robot.readRemoteFileWithMtime("logs/" + FluxContracts.RUN_META_FILENAME);
+    RobotFileOps.RemoteFileWithMtime usb =
+        robot.readRemoteFileWithMtime("/U/logs/" + FluxContracts.RUN_META_FILENAME);
+    if (usb.exists() && (!internal.exists() || usb.mtimeEpochSec() > internal.mtimeEpochSec())) {
+      return usb;
+    }
+    return internal;
+  }
+
+  /**
+   * Verifies robot-written {@code run-meta.json} (written at boot by the robot JVM when config is
+   * valid) against expected build, settings, channel, and robot ID. Returns {@code null} on match.
+   */
+  static String verifyBootRunMeta(
+      RobotFileOps robot, Expectation exp, long preRestartRemoteEpochSec) throws IOException {
+    if (exp == null) {
+      return null;
+    }
+    boolean hasExpectation =
+        nonBlank(exp.gitSha())
+            || nonBlank(exp.configSha())
+            || nonBlank(exp.channel())
+            || nonBlank(exp.preset())
+            || (nonBlank(exp.robotId()) && FluxContracts.isKnownRobotId(exp.robotId()));
+    if (!hasExpectation) {
+      return null;
+    }
+    RobotFileOps.RemoteFileWithMtime rf = readNewestRunMeta(robot);
+    if (!rf.exists() || rf.content() == null || rf.content().isBlank()) {
+      return "robot boot metadata (logs/run-meta.json) is absent";
+    }
+    if (preRestartRemoteEpochSec > 0L
+        && rf.mtimeEpochSec() > 0L
+        && rf.mtimeEpochSec() < preRestartRemoteEpochSec - 1L) {
+      return "robot boot metadata (logs/run-meta.json) predates restart";
+    }
+    Map<String, String> meta;
+    try {
+      meta = FluxJson.parseFlatObject(rf.content());
+    } catch (IllegalArgumentException malformed) {
+      return "robot boot metadata (logs/run-meta.json) is corrupt";
+    }
+    if (meta.isEmpty()) {
+      return "robot boot metadata (logs/run-meta.json) is empty";
+    }
+    List<String> errs = new ArrayList<>();
+    String src = FluxJson.optionalString(meta, "source", "").trim();
+    if (!src.isEmpty() && !FluxContracts.SOURCE_ROBOT.equalsIgnoreCase(src)) {
+      errs.add("run-meta source is '" + src + "' (expected robot)");
+    }
+    if (nonBlank(exp.robotId()) && FluxContracts.isKnownRobotId(exp.robotId())) {
+      String obsRobot = FluxJson.optionalString(meta, "robotId", "").trim();
+      if (!exp.robotId().equalsIgnoreCase(obsRobot)) {
+        errs.add("run-meta robotId is '" + obsRobot + "' (expected " + exp.robotId() + ")");
+      }
+    }
+    if (nonBlank(exp.gitSha())) {
+      String obsGit = FluxJson.optionalString(meta, "gitSha", "").trim();
+      if (!exp.gitSha().equalsIgnoreCase(obsGit)) {
+        errs.add("run-meta gitSha is '" + obsGit + "' (expected " + exp.gitSha() + ")");
+      }
+    }
+    if (nonBlank(exp.configSha())) {
+      String obsCfg = FluxJson.optionalString(meta, FluxContracts.CONFIG_SHA256_KEY, "").trim();
+      if (!exp.configSha().equalsIgnoreCase(obsCfg)) {
+        errs.add("run-meta configSha256 is '" + obsCfg + "' (expected " + exp.configSha() + ")");
+      }
+    }
+    // Robot.java resolves run-meta configChannel from active-profile.txt / FluxFig.Mode (defaulting
+    // to STABLE in PRODUCTION), never from deploy-stamp.json, so EXPERIMENTAL package deploys still
+    // report configChannel=STABLE here (the package channel itself is verified via deploy-stamp).
+    boolean checkConfigChannel =
+        nonBlank(exp.channel())
+            && ("STABLE".equalsIgnoreCase(exp.channel())
+                || nonBlank(exp.preset())
+                || exp.mode() != null);
+    if (checkConfigChannel) {
+      String obsCh = FluxJson.optionalString(meta, "configChannel", "").trim();
+      if (!exp.channel().equalsIgnoreCase(obsCh)) {
+        errs.add("run-meta configChannel is '" + obsCh + "' (expected " + exp.channel() + ")");
+      }
+    }
+    if (nonBlank(exp.preset())) {
+      String obsPreset = FluxJson.optionalString(meta, "configPreset", "").trim();
+      if (!exp.preset().equalsIgnoreCase(obsPreset)) {
+        errs.add("run-meta configPreset is '" + obsPreset + "' (expected " + exp.preset() + ")");
+      }
+    }
+    return errs.isEmpty() ? null : String.join("; ", errs);
   }
 
   private static VerificationResult verifyLoop(
@@ -316,6 +471,13 @@ public final class PostRestartVerifier {
                       + exp.configSha()
                       + " but saw "
                       + (stamp != null ? stamp.configSha() : "none"));
+            }
+          }
+
+          if (exp.requireRunMeta() && hbHealthy) {
+            String metaErr = verifyBootRunMeta(ops, exp, tracker.preRestartRemoteEpochSec);
+            if (metaErr != null) {
+              mismatches.add(metaErr);
             }
           }
 

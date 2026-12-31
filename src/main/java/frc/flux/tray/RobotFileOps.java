@@ -374,6 +374,48 @@ public final class RobotFileOps {
     return parseJarPathFromRobotCommand(readRemoteText("robotCommand"));
   }
 
+  /**
+   * Result of reading a remote UTF-8 text file alongside its modification time in epoch seconds.
+   */
+  public record RemoteFileWithMtime(boolean exists, long mtimeEpochSec, String content) {}
+
+  public RemoteFileWithMtime readRemoteFileWithMtime(String remoteRelativePath) throws IOException {
+    String full = resolveRemote(remoteRelativePath);
+    String q = shQuote(full);
+    String cmd =
+        "if [ -f "
+            + q
+            + " ]; then _mt=$(stat -c %Y "
+            + q
+            + " 2>/dev/null || echo -1); printf 'FILE_PRESENT=1\\nFILE_MTIME_SEC=%s\\n' \"$_mt\";"
+            + " cat "
+            + q
+            + "; else printf 'FILE_PRESENT=0\\n'; fi";
+    String out = runCheckedExec(cmd, null, COMMAND_TIMEOUT);
+    if (out == null || out.startsWith("FILE_PRESENT=0")) {
+      return new RemoteFileWithMtime(false, -1L, "");
+    }
+    if (!out.startsWith("FILE_PRESENT=1")) {
+      throw new IOException("Unexpected file-with-mtime response for " + remoteRelativePath);
+    }
+    int nl1 = out.indexOf('\n');
+    if (nl1 < 0) {
+      return new RemoteFileWithMtime(true, -1L, "");
+    }
+    int nl2 = out.indexOf('\n', nl1 + 1);
+    String mtLine = nl2 >= 0 ? out.substring(nl1 + 1, nl2) : out.substring(nl1 + 1);
+    if (mtLine.endsWith("\r")) {
+      mtLine = mtLine.substring(0, mtLine.length() - 1);
+    }
+    long mtimeSec = -1L;
+    if (mtLine.startsWith("FILE_MTIME_SEC=")) {
+      mtimeSec =
+          RemoteDiagnosticsParser.parseLongSafe(mtLine.substring("FILE_MTIME_SEC=".length()), -1L);
+    }
+    String body = nl2 >= 0 ? out.substring(nl2 + 1) : "";
+    return new RemoteFileWithMtime(true, mtimeSec, body);
+  }
+
   public String readRemoteText(String remoteRelativePath) throws IOException {
     String full = resolveRemote(remoteRelativePath);
     String out =
@@ -438,9 +480,35 @@ public final class RobotFileOps {
       return null;
     }
     lines.sort(String::compareTo);
+    return hashManifestLines(lines);
+  }
+
+  /**
+   * Computes the same deterministic lowercase 64-hex SHA-256 as {@link #remoteDirectorySha256} over
+   * a local directory tree, or {@code null} when absent or empty.
+   */
+  static String localDirectorySha256(Path localDir) throws IOException {
+    if (localDir == null || !Files.isDirectory(localDir)) {
+      return null;
+    }
+    List<String> lines = new ArrayList<>();
+    try (var walk = Files.walk(localDir)) {
+      for (Path p : walk.filter(Files::isRegularFile).sorted().toList()) {
+        String rel = "./" + localDir.relativize(p).toString().replace('\\', '/');
+        lines.add(DriveWatcherStateStore.sha256File(p) + "  " + rel);
+      }
+    }
+    if (lines.isEmpty()) {
+      return null;
+    }
+    lines.sort(String::compareTo);
+    return hashManifestLines(lines);
+  }
+
+  private static String hashManifestLines(List<String> sortedLines) {
     try {
       MessageDigest md = MessageDigest.getInstance("SHA-256");
-      byte[] payload = (String.join("\n", lines) + "\n").getBytes(StandardCharsets.UTF_8);
+      byte[] payload = (String.join("\n", sortedLines) + "\n").getBytes(StandardCharsets.UTF_8);
       return HexFormat.of().formatHex(md.digest(payload));
     } catch (NoSuchAlgorithmException e) {
       throw new IllegalStateException("SHA-256 unavailable", e);
@@ -739,17 +807,29 @@ public final class RobotFileOps {
     return FluxSystemSnapshot.parse(captureSystemSnapshotRaw());
   }
 
+  /** Outcome of scanning {@code FRC_UserProgram.log} for recent fault lines. */
+  public record LogErrorScanResult(String status, List<String> lines, String detail) {
+    public boolean isOk() {
+      return "OK".equals(status);
+    }
+  }
+
   /**
-   * Reads up to {@code maxLines} recent fault lines (firmware mismatch, CAN/heartbeat errors) from
-   * {@code FRC_UserProgram.log} without mutating the robot; returns empty list when unavailable.
+   * Scans up to {@code maxLines} recent fault lines (firmware mismatch, CAN/heartbeat errors) from
+   * {@code FRC_UserProgram.log} without mutating the robot, distinguishing readable zero-error logs
+   * ({@code OK}) from {@code MISSING}, {@code UNREADABLE}, or {@code ERROR}.
    */
-  public List<String> readRecentRobotLogErrors(int maxLines) {
+  public LogErrorScanResult readRecentRobotLogErrorsDetailed(int maxLines) {
     int limit = Math.max(1, Math.min(200, maxLines));
     String logPath = shQuote(transport.remoteHomeDir() + "/FRC_UserProgram.log");
     String cmd =
-        "if [ -r "
+        "if [ ! -e "
             + logPath
-            + " ]; then tail -n 200 "
+            + " ]; then printf 'LOG_SCAN=MISSING\\n'; "
+            + "elif [ ! -r "
+            + logPath
+            + " ]; then printf 'LOG_SCAN=UNREADABLE\\n'; "
+            + "else printf 'LOG_SCAN=OK\\n'; tail -n 200 "
             + logPath
             + " 2>/dev/null | grep -E"
             + " 'FirmwareVersNotCompatible|CanConfigFailures|failed to write heartbeat|Unhandled"
@@ -759,19 +839,39 @@ public final class RobotFileOps {
     try {
       String out = runCheckedExec(cmd, null, COMMAND_TIMEOUT);
       if (out == null || out.isBlank()) {
-        return List.of();
+        return new LogErrorScanResult("ERROR", List.of(), "empty log-scan response");
+      }
+      String[] rawLines = out.split("\\R");
+      String header = rawLines[0].trim();
+      if ("LOG_SCAN=MISSING".equals(header)) {
+        return new LogErrorScanResult("MISSING", List.of(), "FRC_UserProgram.log not found");
+      }
+      if ("LOG_SCAN=UNREADABLE".equals(header)) {
+        return new LogErrorScanResult("UNREADABLE", List.of(), "FRC_UserProgram.log not readable");
+      }
+      if (!"LOG_SCAN=OK".equals(header)) {
+        return new LogErrorScanResult("ERROR", List.of(), "missing LOG_SCAN marker");
       }
       List<String> lines = new ArrayList<>();
-      for (String line : out.split("\\R")) {
-        String trimmed = line.trim();
+      for (int i = 1; i < rawLines.length; i++) {
+        String trimmed = rawLines[i].trim();
         if (!trimmed.isEmpty()) {
           lines.add(trimmed.length() > 180 ? trimmed.substring(0, 180) + "..." : trimmed);
         }
       }
-      return List.copyOf(lines);
-    } catch (IOException ignored) {
-      return List.of();
+      return new LogErrorScanResult("OK", List.copyOf(lines), "");
+    } catch (IOException ex) {
+      String msg = ex.getMessage() != null ? ex.getMessage().trim() : ex.getClass().getSimpleName();
+      return new LogErrorScanResult("ERROR", List.of(), msg);
     }
+  }
+
+  /**
+   * Reads up to {@code maxLines} recent fault lines (firmware mismatch, CAN/heartbeat errors) from
+   * {@code FRC_UserProgram.log} without mutating the robot; returns empty list when unavailable.
+   */
+  public List<String> readRecentRobotLogErrors(int maxLines) {
+    return readRecentRobotLogErrorsDetailed(maxLines).lines();
   }
 
   public RobotDiagnostics readDiagnostics() throws IOException {

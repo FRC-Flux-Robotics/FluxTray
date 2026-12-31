@@ -194,7 +194,8 @@ public final class FluxTrayTest {
               TraySetupAndLaptopTest::testTrayUx08GuidedSetupTargetGuardCancellationAndPersistence,
               TrayLaptopUpdateTest::testTrayUx06SeparatedLaptopUpdatesStageVerifyAndRecover,
               TrayLabelsTest::testTrayUx11UiLabelsCatalogAndSingleSource,
-              TraySetupAndLaptopTest::testUt05PlatformAndPostHeartbeatPrevStablePromotion);
+              TraySetupAndLaptopTest::testUt05PlatformAndPostHeartbeatPrevStablePromotion,
+              TraySetupAndLaptopTest::testReview13FullInitializationAndDiagnostics);
       int ran = 0;
       for (RunnableTest suite : suites) {
         suite.run();
@@ -259,6 +260,7 @@ public final class FluxTrayTest {
   private static void testPackageDeployAndRollbackRing() throws IOException {
     Path temp = createTempDir("fluxtray-deploy-test-");
     MockRobotServer server = new MockRobotServer(temp.resolve("robot"), "systemcore-2027");
+    server.setSimulateRebootOnRestart(true);
     RobotSafetyLockout lockout = new RobotSafetyLockout();
     RobotFileOps robot = server.fileOps(lockout, CLOCK);
     PackageDeployer deployerA = new PackageDeployer(lockout, "pit-laptop-A", CLOCK);
@@ -748,6 +750,7 @@ public final class FluxTrayTest {
 
     Path temp = createTempDir("fluxtray-roborio-deploy-");
     MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setSimulateRebootOnRestart(true);
     rioServer.setRobotIdentityFile("FUEL");
     rioServer.setRobotStateFile(false, false, "FUEL");
 
@@ -882,6 +885,7 @@ public final class FluxTrayTest {
     Files.setLastModifiedTime(oldDs, FileTime.fromMillis(nowMs - 3L * 3600_000L));
 
     MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setSimulateRebootOnRestart(true);
     rioServer.setRobotIdentityFile("FUEL");
     rioServer.setRobotStateFile(false, false, "FUEL");
     rioServer.seedSimulatedMatchLogs("2026-11-20_17-59-30", "FUEL", "cafebabe");
@@ -1037,12 +1041,19 @@ public final class FluxTrayTest {
         entryNames.stream().noneMatch(n -> n.endsWith("driver-audio.ogg")),
         "Retired fake text driver-audio.ogg is not written");
 
-    // Incremental ledger: calling findUnsyncedRemoteLogs again returns 0 files.
+    // Incremental ledger: already-synced match files are skipped; only the post-restart
+    // run-meta.json written by the newly booted JVM appears as updated.
     assertTrue(Files.isRegularFile(ledgerFile), "synced-remote-files.json persisted");
+    List<RobotFileOps.RemoteLogEntry> unsynced = runMgr.findUnsyncedRemoteLogs(rio);
     assertEquals(
-        0,
-        runMgr.findUnsyncedRemoteLogs(rio).size(),
-        "Incremental ledger skips already-synced files");
+        1,
+        unsynced.size(),
+        "Incremental ledger skips already-synced files (only post-boot run-meta.json remains): "
+            + unsynced);
+    assertEquals(
+        FluxContracts.RUN_META_FILENAME,
+        unsynced.get(0).relativeKey(),
+        "Sole unsynced file is the refreshed post-boot run-meta.json");
 
     // Dropping invalid code/configs/*.csv must be rejected locally without touching the robot.
     Path badConfigsDir = codeDir.resolve("configs");
@@ -1289,6 +1300,7 @@ public final class FluxTrayTest {
     // fails.
     MockRobotServer mockRioServer =
         new MockRobotServer(temp.resolve("rollback-rio"), "roborio-2026");
+    mockRioServer.setSimulateRebootOnRestart(true);
     mockRioServer.setRobotIdentityFile("FUEL");
     RobotFileOps mockRio = mockRioServer.fileOps(lockout, CLOCK);
     Path cfgValid = createSampleFluxFigConfigs(temp.resolve("rb-cfg"), "Drivetrain", 60.0);
@@ -2140,6 +2152,7 @@ public final class FluxTrayTest {
     Files.createDirectories(dsDir);
 
     MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setSimulateRebootOnRestart(true);
     rioServer.seedSimulatedMatchLogs("2026-11-20_18-00-00", "FUEL", "11223344");
 
     CountDownLatch pullEnteredDownload = new CountDownLatch(1);
@@ -2512,6 +2525,7 @@ public final class FluxTrayTest {
     Files.createDirectories(dsDir);
 
     MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setSimulateRebootOnRestart(true);
     rioServer.setRobotIdentityFile("FUEL");
     RobotSafetyLockout lockout = new RobotSafetyLockout();
     RobotFileOps rio = rioServer.fileOps(lockout, CLOCK);
@@ -2806,6 +2820,7 @@ public final class FluxTrayTest {
     Files.createDirectories(dsDir);
 
     MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setSimulateRebootOnRestart(true);
     rioServer.setRobotIdentityFile("FUEL");
     RobotSafetyLockout lockout = new RobotSafetyLockout();
     RobotFileOps rio = rioServer.fileOps(lockout, CLOCK);
@@ -2998,6 +3013,7 @@ public final class FluxTrayTest {
       throws Exception {
     Path temp = createTempDir("fluxtray-tray09-");
     MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setSimulateRebootOnRestart(true);
     rioServer.setRobotIdentityFile("FUEL");
     RobotSafetyLockout lockout = new RobotSafetyLockout();
     RobotFileOps rio = rioServer.fileOps(lockout, CLOCK);
@@ -3329,6 +3345,7 @@ public final class FluxTrayTest {
   private static void testInspectRobotCodeDistinguishesLegacyFromFlux2027() throws Exception {
     Path workDir = createTempDir("fluxtray-inspect-code-");
     MockRobotServer server = new MockRobotServer(workDir.resolve("mock-robot"), "roborio-2026");
+    server.setSimulateRebootOnRestart(true);
     RobotSafetyLockout lockout = new RobotSafetyLockout();
     RobotFileOps robot = server.fileOps(lockout, CLOCK);
 
@@ -4029,6 +4046,7 @@ public final class FluxTrayTest {
     Files.createDirectories(dsDir);
 
     MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setSimulateRebootOnRestart(true);
     rioServer.setRobotIdentityFile("FUEL");
     rioServer.setReachable(false);
 
@@ -4212,6 +4230,7 @@ public final class FluxTrayTest {
     Files.createDirectories(dsDir);
 
     MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setSimulateRebootOnRestart(true);
     rioServer.setRobotIdentityFile("FUEL");
     rioServer.seedSimulatedMatchLogs("2026-11-21_12-00-00", "FUEL", "cafebabe");
 
@@ -4393,16 +4412,19 @@ public final class FluxTrayTest {
     Files.createDirectories(dsDir);
 
     MockRobotServer fuel = new MockRobotServer(temp.resolve("rio-fuel"), "roborio-2026");
+    fuel.setSimulateRebootOnRestart(true);
     fuel.setRobotIdentityFile("FUEL");
     fuel.setRobotStateFile(false, false, "FUEL");
     fuel.setReachable(false);
 
     MockRobotServer coral = new MockRobotServer(temp.resolve("rio-coral"), "roborio-2026");
+    coral.setSimulateRebootOnRestart(true);
     coral.setRobotIdentityFile("CORAL");
     coral.setRobotStateFile(false, false, "CORAL");
     coral.setReachable(true);
 
     MockRobotServer chassis3 = new MockRobotServer(temp.resolve("rio-chassis3"), "roborio-2026");
+    chassis3.setSimulateRebootOnRestart(true);
     chassis3.setRobotIdentityFile("CHASSIS_3");
     chassis3.setRobotStateFile(false, false, "CHASSIS_3");
     chassis3.setReachable(true);
@@ -4580,6 +4602,7 @@ public final class FluxTrayTest {
     Files.createDirectories(dsDir);
 
     MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio-a"), "roborio-2026");
+    rioServer.setSimulateRebootOnRestart(true);
     rioServer.setRobotIdentityFile("FUEL");
     rioServer.setRobotStateFile(false, false, "FUEL");
     RobotSafetyLockout lockout = new RobotSafetyLockout();
@@ -4709,6 +4732,7 @@ public final class FluxTrayTest {
         "prev_2 still JAR_V5 after recovery");
 
     MockRobotServer rioB = new MockRobotServer(temp.resolve("rio-b"), "roborio-2026");
+    rioB.setSimulateRebootOnRestart(true);
     rioB.setRobotIdentityFile("CORAL");
     rioB.setRobotStateFile(false, false, "CORAL");
     Files.writeString(rioB.rootDir().resolve(activeJar), "JAR_V6", StandardCharsets.UTF_8);
@@ -4791,8 +4815,10 @@ public final class FluxTrayTest {
     Files.createDirectories(dsDir);
 
     MockRobotServer rioA = new MockRobotServer(temp.resolve("rio-a"), "roborio-2026");
+    rioA.setSimulateRebootOnRestart(true);
     rioA.setRobotStateFile(false, false, "UNKNOWN");
     MockRobotServer rioB = new MockRobotServer(temp.resolve("rio-b"), "roborio-2026");
+    rioB.setSimulateRebootOnRestart(true);
     rioB.setRobotStateFile(false, false, "UNKNOWN");
 
     RobotSafetyLockout lockout = new RobotSafetyLockout();
@@ -4947,6 +4973,7 @@ public final class FluxTrayTest {
     Files.createDirectories(dsDir);
 
     MockRobotServer chassis3 = new MockRobotServer(temp.resolve("rio-chassis3"), "roborio-2026");
+    chassis3.setSimulateRebootOnRestart(true);
     chassis3.setRobotIdentityFile("CHASSIS_3");
     chassis3.setRobotStateFile(false, false, "CHASSIS_3");
 
@@ -5482,6 +5509,7 @@ public final class FluxTrayTest {
 
     MockRobotServer stableRioServer =
         new MockRobotServer(temp.resolve("stable-rio"), "roborio-2026");
+    stableRioServer.setSimulateRebootOnRestart(true);
     stableRioServer.setRobotIdentityFile("CHASSIS_3");
     stableRioServer.setRobotStateFile(false, false, "CHASSIS_3");
     RobotFileOps stableRio = stableRioServer.fileOps(lockout, CLOCK);
@@ -5927,6 +5955,7 @@ public final class FluxTrayTest {
         StandardCharsets.UTF_8);
 
     MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio-a"), "roborio-2026");
+    rioServer.setSimulateRebootOnRestart(true);
     rioServer.setRobotIdentityFile("CHASSIS_3");
     rioServer.setRobotStateFile(false, false, "CHASSIS_3");
     RobotSafetyLockout lockout = new RobotSafetyLockout();
@@ -6151,6 +6180,7 @@ public final class FluxTrayTest {
     Files.writeString(pkgCfg.resolve("mechanisms.csv"), mechs, StandardCharsets.UTF_8);
 
     MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setSimulateRebootOnRestart(true);
     rioServer.setRobotIdentityFile("CHASSIS_3");
     rioServer.setRobotStateFile(false, false, "CHASSIS_3");
     RobotSafetyLockout lockout = new RobotSafetyLockout();
@@ -6536,6 +6566,7 @@ public final class FluxTrayTest {
     Files.createDirectories(dsDir);
 
     MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setSimulateRebootOnRestart(true);
     rioServer.setRobotIdentityFile("FUEL");
     rioServer.seedSimulatedMatchLogs("2026-11-25_10-00-00", "FUEL", "11223344");
 
@@ -6679,6 +6710,7 @@ public final class FluxTrayTest {
             cfgDir);
 
     MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setSimulateRebootOnRestart(true);
     rioServer.setRobotIdentityFile("FUEL");
     RobotSafetyLockout lockout = new RobotSafetyLockout();
     RobotFileOps rio = rioServer.fileOps(lockout, CLOCK);
@@ -6785,6 +6817,7 @@ public final class FluxTrayTest {
   private static void testFailedDeployAcrossRestartsPreservesRollbackRingSlots() throws Exception {
     Path temp = createTempDir("fluxtray-pt24-ring-");
     MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setSimulateRebootOnRestart(true);
     rioServer.setRobotIdentityFile("FUEL");
     RobotSafetyLockout lockout = new RobotSafetyLockout();
     String activeJar = rioServer.fileOps(lockout, CLOCK).resolveActiveJarRemotePath();
@@ -6876,6 +6909,7 @@ public final class FluxTrayTest {
       throws Exception {
     Path temp = createTempDir("fluxtray-tg12-");
     MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setSimulateRebootOnRestart(true);
     rioServer.setRobotIdentityFile("FUEL");
     rioServer.setRobotStateFile(false, false, "FUEL");
     RobotSafetyLockout lockout = new RobotSafetyLockout();
@@ -7007,6 +7041,7 @@ public final class FluxTrayTest {
     Files.createDirectories(dsDir);
 
     MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setSimulateRebootOnRestart(true);
     rioServer.setRobotIdentityFile("FUEL");
     RobotSafetyLockout lockout = new RobotSafetyLockout();
     RobotFileOps rio = rioServer.fileOps(lockout, CLOCK);
@@ -7095,6 +7130,7 @@ public final class FluxTrayTest {
     Files.createDirectories(dsDir);
 
     MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setSimulateRebootOnRestart(true);
     rioServer.setRobotIdentityFile("FUEL");
     RobotSafetyLockout lockout = new RobotSafetyLockout();
     RobotFileOps rio = rioServer.fileOps(lockout, CLOCK);
@@ -7212,6 +7248,7 @@ public final class FluxTrayTest {
         rioOnlyWatcher.pollOnce(t + 11_000L).action(),
         "roboRIO rejects SystemCore-only package");
     MockRobotServer scServer = new MockRobotServer(temp.resolve("sc"), "systemcore-2027");
+    scServer.setSimulateRebootOnRestart(true);
     scServer.setRobotIdentityFile("COMP_2027");
     RobotFileOps scOps = scServer.fileOps(lockout, CLOCK);
     DriveWatcher scWatcher =
@@ -7248,12 +7285,15 @@ public final class FluxTrayTest {
     Files.createDirectories(dsDir);
 
     MockRobotServer fuel = new MockRobotServer(temp.resolve("rio-fuel"), "roborio-2026");
+    fuel.setSimulateRebootOnRestart(true);
     fuel.setRobotIdentityFile("FUEL");
     fuel.setRobotStateFile(false, false, "FUEL");
     MockRobotServer coral = new MockRobotServer(temp.resolve("rio-coral"), "roborio-2026");
+    coral.setSimulateRebootOnRestart(true);
     coral.setRobotIdentityFile("CORAL");
     coral.setRobotStateFile(false, false, "CORAL");
     MockRobotServer chassis3 = new MockRobotServer(temp.resolve("rio-c3"), "roborio-2026");
+    chassis3.setSimulateRebootOnRestart(true);
     chassis3.setRobotIdentityFile("CHASSIS_3");
     chassis3.setRobotStateFile(false, false, "CHASSIS_3");
 
@@ -7802,6 +7842,7 @@ public final class FluxTrayTest {
     // End-to-end TrayController.submitManualRestoreStable() during a boot-crash loop (absent
     // heartbeat + running JVM) restores prev_stable, while ENABLED and FMS still abort cleanly.
     MockRobotServer rio = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rio.setSimulateRebootOnRestart(true);
     rio.setRobotIdentityFile("CHASSIS_3");
     rio.setRobotStateFile(false, false, "CHASSIS_3");
     RobotSafetyLockout rioLockout = new RobotSafetyLockout();
@@ -7834,6 +7875,7 @@ public final class FluxTrayTest {
         "Broken EXP JAR active before crash-loop recovery");
 
     // Simulate boot-crash loop: JVM is alive but /tmp/flux-robot-state is absent.
+    rio.setSimulateRebootOnRestart(false);
     rio.setRobotJvmRunning(true);
     rio.clearRobotStateFile();
     assertThrowsLockout(
@@ -8002,28 +8044,13 @@ public final class FluxTrayTest {
     // heartbeat, interactive key upload enables passwordless SSH, identity written, robot restarts
     // and emits CHASSIS_3 DISABLED heartbeat, and --package seeds jars/prev_stable.*.
     MockRobotServer rio = new MockRobotServer(temp.resolve("virgin-rio"), "roborio-2026");
+    rio.setSimulateRebootOnRestart(true);
     rio.setReachable(false);
     rio.clearRobotStateFile();
     rio.setRobotJvmRunning(true);
-    rio.setHardwareSerial("0x032a1b4c");
+    rio.setHardwareSerial("0x025cddcc");
 
-    RobotTransport bootTransport =
-        new DelegatingRobotTransport(rio) {
-          @Override
-          public ExecResult exec(String remoteCommand, byte[] stdin, Duration timeout)
-              throws IOException {
-            ExecResult res = super.exec(remoteCommand, stdin, timeout);
-            if (remoteCommand != null && remoteCommand.contains("frcKillRobot.sh")) {
-              Path idFile = rio.rootDir().resolve("robot-identity.txt");
-              String id =
-                  Files.isRegularFile(idFile)
-                      ? Files.readString(idFile, StandardCharsets.UTF_8).trim()
-                      : "FUEL";
-              rio.setRobotStateFile(false, false, id);
-            }
-            return res;
-          }
-        };
+    RobotTransport bootTransport = new DelegatingRobotTransport(rio);
 
     RobotSafetyLockout lockout = new RobotSafetyLockout();
     RobotFileOps rioOps = new RobotFileOps(bootTransport, lockout, CLOCK, false);
@@ -8075,7 +8102,7 @@ public final class FluxTrayTest {
     assertTrue(first.usedInteractiveKeyInstall(), "Used interactive fallback on virgin roboRIO");
     assertEquals(1, interactiveInstalls.get(), "Interactive install invoked once");
     assertTrue(first.heartbeatConfirmed(), "Matching CHASSIS_3 DISABLED heartbeat confirmed");
-    assertEquals("032A1B4C", first.hardwareSerial(), "Hardware serial normalized without 0x");
+    assertEquals("025CDDCC", first.hardwareSerial(), "Hardware serial normalized without 0x");
     assertEquals(
         "CHASSIS_3\n",
         Files.readString(rio.rootDir().resolve("robot-identity.txt"), StandardCharsets.UTF_8),
@@ -8179,6 +8206,7 @@ public final class FluxTrayTest {
     Files.setLastModifiedTime(pkgV1, FileTime.fromMillis(1_766_000_000_000L));
 
     MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rioServer.setSimulateRebootOnRestart(true);
     rioServer.setRobotIdentityFile("CHASSIS_3");
     rioServer.setRobotStateFile(false, false, "CHASSIS_3");
     RobotSafetyLockout lockout = new RobotSafetyLockout();
@@ -8683,6 +8711,7 @@ public final class FluxTrayTest {
 
     // Cut permanently at every transport op so even in-flight rollback fails before retry.
     MockRobotServer cleanServer = new MockRobotServer(temp.resolve("clean"), "roborio-2026");
+    cleanServer.setSimulateRebootOnRestart(true);
     cleanServer.setRobotIdentityFile("FUEL");
     RobotSafetyLockout cleanLockout = new RobotSafetyLockout();
     RobotFileOps cleanOps = cleanServer.fileOps(cleanLockout, CLOCK);
@@ -8732,6 +8761,7 @@ public final class FluxTrayTest {
 
     for (int cutAt = 1; cutAt <= totalOps; cutAt++) {
       MockRobotServer cutServer = new MockRobotServer(temp.resolve("cut-" + cutAt), "roborio-2026");
+      cutServer.setSimulateRebootOnRestart(true);
       cutServer.setRobotIdentityFile("FUEL");
       RobotSafetyLockout lockout = new RobotSafetyLockout();
       RobotFileOps healthyOps = cutServer.fileOps(lockout, CLOCK);
@@ -8767,8 +8797,10 @@ public final class FluxTrayTest {
           };
       boolean cutThrew = false;
       try {
-        new PackageDeployer(lockout, "a", CLOCK)
-            .deployPackage(pkgV2, new RobotFileOps(cutTransport, lockout, CLOCK, false), true);
+        PackageDeployer cutDeployer = new PackageDeployer(lockout, "a", CLOCK);
+        cutDeployer.setStablePromoteVerifyTiming(150L, 10L);
+        cutDeployer.deployPackage(
+            pkgV2, new RobotFileOps(cutTransport, lockout, CLOCK, false), true);
       } catch (IOException expected) {
         cutThrew = true;
       }
@@ -8813,6 +8845,7 @@ public final class FluxTrayTest {
     // Populated-ring cuts across slot-1/slot-2 boundaries must resume without double-shifting V0.
     for (int phase : new int[] {0, 1, 2, 3}) {
       MockRobotServer srv = new MockRobotServer(temp.resolve("pop-" + phase), "roborio-2026");
+      srv.setSimulateRebootOnRestart(true);
       srv.setRobotIdentityFile("FUEL");
       RobotSafetyLockout lockout = new RobotSafetyLockout();
       RobotFileOps ops = srv.fileOps(lockout, CLOCK);
@@ -8856,8 +8889,9 @@ public final class FluxTrayTest {
           };
       boolean threw = false;
       try {
-        new PackageDeployer(lockout, "a", CLOCK)
-            .deployPackage(pkgV2, new RobotFileOps(flaky, lockout, CLOCK, false), true);
+        PackageDeployer popDeployer = new PackageDeployer(lockout, "a", CLOCK);
+        popDeployer.setStablePromoteVerifyTiming(150L, 10L);
+        popDeployer.deployPackage(pkgV2, new RobotFileOps(flaky, lockout, CLOCK, false), true);
       } catch (IOException expected) {
         threw = true;
       }
@@ -8890,6 +8924,7 @@ public final class FluxTrayTest {
 
     // Distinct config-only history (same JAR, deploy differs from prev_2) must still rotate.
     MockRobotServer cfgSrv = new MockRobotServer(temp.resolve("cfg-only"), "roborio-2026");
+    cfgSrv.setSimulateRebootOnRestart(true);
     cfgSrv.setRobotIdentityFile("FUEL");
     RobotSafetyLockout cfgLockout = new RobotSafetyLockout();
     RobotFileOps cfgOps = cfgSrv.fileOps(cfgLockout, CLOCK);

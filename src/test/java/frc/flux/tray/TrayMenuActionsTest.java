@@ -38,6 +38,7 @@ final class TrayMenuActionsTest {
   static void testRollbackSlotsAndActivePreservation() throws Exception {
     Path temp = createTempDir("fluxtray-menu-slots-");
     MockRobotServer server = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    server.setSimulateRebootOnRestart(true);
     server.setRobotIdentityFile("CHASSIS_3");
     AtomicLong clock = new AtomicLong(1_767_000_000_000L);
     RobotSafetyLockout lockout = new RobotSafetyLockout();
@@ -172,6 +173,7 @@ final class TrayMenuActionsTest {
     Files.createDirectories(dsDir);
 
     MockRobotServer server = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    server.setSimulateRebootOnRestart(true);
     server.setRobotIdentityFile("FUEL");
     server.setRobotStateFile(false, false, "FUEL");
     AtomicLong clock = new AtomicLong(1_767_000_000_000L);
@@ -699,6 +701,7 @@ final class TrayMenuActionsTest {
   static void testBootstrapEmitsOrderedProgressSteps() throws Exception {
     Path temp = createTempDir("fluxtray-boot-progress-");
     MockRobotServer rio = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    rio.setSimulateRebootOnRestart(true);
     rio.setReachable(true);
     rio.setRobotStateFile(false, false, "CHASSIS_3");
     rio.setHardwareSerial("025CDDCC");

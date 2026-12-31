@@ -7,7 +7,9 @@ import static frc.flux.tray.FluxTrayTest.createSampleFluxFigConfigs;
 import static frc.flux.tray.FluxTrayTest.createTempDir;
 import static frc.flux.tray.FluxTrayTest.writeMinimalJar;
 
+import frc.flux.tray.AttemptJournal.AttemptResult;
 import frc.flux.tray.RobotSetupStateStore.SessionStatus;
+import frc.flux.tray.RobotSetupStateStore.SetupMode;
 import frc.flux.tray.RobotSetupStateStore.SetupSession;
 import frc.flux.tray.RobotSetupStateStore.SetupStep;
 import frc.flux.tray.RobotSetupStateStore.TargetMatchVerdict;
@@ -15,10 +17,13 @@ import frc.flux.tray.RobotSetupStateStore.TargetProbeResult;
 import frc.flux.tray.TrayController.LiveStatusSnapshot;
 import frc.lib.fluxfig.FluxContracts;
 import frc.lib.fluxfig.FluxContracts.PackageManifest;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -196,8 +201,40 @@ final class TraySetupAndLaptopTest {
           "PowerShell #27558: never wrap New-Object List variable $" + varName + " in @(...)");
     }
     assertTrue(
-        ps1.contains("Start-Process -FilePath $launchExe -ArgumentList $trayLaunchArgs"),
+        ps1.contains("Start-Process -FilePath $launchExe -ArgumentList $effectiveLaunchArgs"),
         "Start-Process passes single pre-quoted string so spaces in My Drive survive PS 5.1");
+    int cleanStart = ps1.indexOf("function Remove-ObsoleteOwnedStagingFiles(");
+    int cleanEnd = ps1.indexOf("\n}\n", cleanStart);
+    String cleanBody =
+        cleanStart >= 0 && cleanEnd > cleanStart ? ps1.substring(cleanStart, cleanEnd) : "";
+    assertTrue(
+        !cleanBody.contains("\"FluxTray.jar.bak\"")
+            && cleanBody.contains("RelaunchVerified")
+            && cleanBody.contains("FluxTray.jar.prev"),
+        "Cleanup never deletes FluxTray.jar.bak and gates FluxTray.jar.prev on relaunch");
+    assertTrue(
+        ps1.contains("[switch]$OpenSetup")
+            && ps1.contains("[string]$RobotStatusFile")
+            && ps1.contains("Serial Match")
+            && ps1.contains("Run Metadata")
+            && ps1.contains("LAPTOP REQUIRED CHECKS PASSED")
+            && ps1.contains("Laptop checks passed, BUT robot needs attention")
+            && ps1.contains("(Should-RunCheck \"fluxtray_launch\")")
+            && ps1.contains("$explicitLaunchRetry")
+            && ps1.contains("-PathType Container"),
+        "setup-ct-laptop.ps1 supports -OpenSetup, status unknowns, honest banner, and safe"
+            + " staging");
+    assertTrue(
+        cmd.contains("--open-setup")
+            && cmd.contains("[4] Full Initialize Robot")
+            && cmd.contains("[I] Open guided Initialize Robot wizard")
+            && cmd.contains("Robot status     :")
+            && cmd.contains("Laptop required checks passed."),
+        "check-laptop.cmd supports single-start guided setup and honest robot status banner");
+    int againIdx = cmd.indexOf(":post_prompt_again");
+    assertTrue(
+        againIdx > 0 && cmd.substring(againIdx).contains("else if not \"%PS_RC%\"==\"0\""),
+        "check-laptop.cmd :post_prompt_again keeps [O/A/Q] on unexpected non-zero exit");
     assertTrue(
         ps1.contains("bootstrap-roborio")
             && ps1.contains("BUSY:FluxTray CLI operation")
@@ -385,7 +422,7 @@ final class TraySetupAndLaptopTest {
             cfg);
 
     MockRobotServer server = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
-    server.setHardwareSerial("030ABCDE");
+    server.setHardwareSerial("025CDDCC");
     server.setRobotIdentityFile("FUEL");
     server.setRobotStateFile(false, false, "FUEL");
     RobotSafetyLockout lockout = new RobotSafetyLockout();
@@ -414,7 +451,7 @@ final class TraySetupAndLaptopTest {
               }
               ExecResult r = super.exec(cmd, stdin, timeout);
               if (writeHbOnRestart.get()) {
-                server.setRobotStateFile(false, false, "CHASSIS_3");
+                server.simulateBootNow();
               }
               return r;
             }
@@ -529,7 +566,8 @@ final class TraySetupAndLaptopTest {
         server.setRobotIdentityFile("CHASSIS_3");
         server.setRobotStateFile(false, false, "FUEL");
         TargetProbeResult conflict =
-            ctrl.submitProbeSetupTarget("CHASSIS_3", "172.22.11.2", null).get(5, TimeUnit.SECONDS);
+            ctrl.submitProbeSetupTarget("CHASSIS_3", "172.22.11.2", rioStableZip)
+                .get(5, TimeUnit.SECONDS);
         assertEquals(
             TargetMatchVerdict.MISMATCH_CONFLICTING_IDENTITY,
             conflict.verdict(),
@@ -540,7 +578,8 @@ final class TraySetupAndLaptopTest {
         int cmdIdxBeforeDriving = execCommands.size();
         int opIdxBeforeDriving = server.operationLog().size();
         TargetProbeResult driving =
-            ctrl.submitProbeSetupTarget("CHASSIS_3", "172.22.11.2", null).get(5, TimeUnit.SECONDS);
+            ctrl.submitProbeSetupTarget("CHASSIS_3", "172.22.11.2", rioStableZip)
+                .get(5, TimeUnit.SECONDS);
         assertEquals(TargetMatchVerdict.BLOCKED_DRIVING, driving.verdict(), "Enabled blocked");
         List<String> drivingOps =
             server.operationLog().subList(opIdxBeforeDriving, server.operationLog().size());
@@ -558,7 +597,8 @@ final class TraySetupAndLaptopTest {
         }
         server.setRobotStateFile(false, true, "CHASSIS_3");
         TargetProbeResult fms =
-            ctrl.submitProbeSetupTarget("CHASSIS_3", "172.22.11.2", null).get(5, TimeUnit.SECONDS);
+            ctrl.submitProbeSetupTarget("CHASSIS_3", "172.22.11.2", rioStableZip)
+                .get(5, TimeUnit.SECONDS);
         assertEquals(TargetMatchVerdict.BLOCKED_DRIVING, fms.verdict(), "FMS blocked");
         server.setRobotStateFile(false, false, "CHASSIS_3");
 
@@ -735,7 +775,7 @@ final class TraySetupAndLaptopTest {
         assertEquals(
             SetupStep.HEARTBEAT_VERIFIED, done.lastVerifiedStep(), "Heartbeat verified persisted");
         assertTrue(done.seededVersion().contains("STABLE_v1"), "Seeded version saved");
-        assertEquals("030ABCDE", done.hardwareSerial(), "Hardware serial saved");
+        assertEquals("025CDDCC", done.hardwareSerial(), "Hardware serial saved");
         assertTrue(!ctrl.isMissingHeartbeatDetected(), "Missing-heartbeat flag cleared");
         assertTrue(
             progress.stream().anyMatch(l -> l.contains("[6/6]")),
@@ -787,6 +827,9 @@ final class TraySetupAndLaptopTest {
                     true,
                     false,
                     false,
+                    SetupMode.IDENTITY_ONLY,
+                    false,
+                    "025CDDCC",
                     null,
                     null,
                     bootstrapper,
@@ -805,7 +848,8 @@ final class TraySetupAndLaptopTest {
         // Local lockout while robot heartbeat claims disabled still blocks probe.
         lockout.updateState(true, false, clock.addAndGet(1_000L));
         TargetProbeResult localLocked =
-            ctrl.submitProbeSetupTarget("CHASSIS_3", "172.22.11.2", null).get(5, TimeUnit.SECONDS);
+            ctrl.submitProbeSetupTarget("CHASSIS_3", "172.22.11.2", rioStableZip)
+                .get(5, TimeUnit.SECONDS);
         assertEquals(
             TargetMatchVerdict.BLOCKED_DRIVING,
             localLocked.verdict(),
@@ -817,7 +861,8 @@ final class TraySetupAndLaptopTest {
         throwOnReachable.set(true);
         try {
           TargetProbeResult crashed =
-              ctrl.submitProbeSetupTarget("CHASSIS_3", "10.10.41.6", null).get(5, TimeUnit.SECONDS);
+              ctrl.submitProbeSetupTarget("CHASSIS_3", "10.10.41.6", rioStableZip)
+                  .get(5, TimeUnit.SECONDS);
           assertEquals(TargetMatchVerdict.INVALID_INPUT, crashed.verdict(), "Probe crash verdict");
           assertTrue(
               !crashed.explanation().contains("Alice") && !crashed.explanation().contains("abc123"),
@@ -843,7 +888,7 @@ final class TraySetupAndLaptopTest {
             new RobotFileOps(divergentTransport, lockout, clock::get, false);
         TargetProbeResult wrongPlat =
             RobotSetupStateStore.probeTarget(
-                "CHASSIS_3", "172.22.11.2", divergentRobot, null, lockout);
+                "CHASSIS_3", "172.22.11.2", divergentRobot, rioStableZip, lockout);
         assertEquals(
             TargetMatchVerdict.MISMATCH_PLATFORM,
             wrongPlat.verdict(),
@@ -1049,7 +1094,7 @@ final class TraySetupAndLaptopTest {
               if (dropHeartbeatOnRestart.get()) {
                 server.clearRobotStateFile();
               } else {
-                server.setRobotStateFile(false, false, "FUEL");
+                server.simulateBootNow();
               }
             }
             return res;
@@ -1209,10 +1254,7 @@ final class TraySetupAndLaptopTest {
                 && remoteCommand.contains("HEARTBEAT_PRESENT=")) {
               clock.addAndGet(20L);
               if (postProbes.incrementAndGet() >= 2) {
-                server.setRobotStateRaw(
-                    "STATE=DISABLED\nENABLED=false\nFMS=false\nEPOCH_MS="
-                        + clock.get()
-                        + "\nROBOT_ID=FUEL\nPID=2105\n");
+                server.simulateBootNow();
               }
             }
             return res;
@@ -1242,6 +1284,983 @@ final class TraySetupAndLaptopTest {
         "VALID_RIO_V5_NEWPID",
         FluxTrayTest.readJarMarker(server.rootDir().resolve("jars/prev_stable.jar")),
         "UT-05: prev_stable.jar promoted to V5 once new PID emits DISABLED heartbeat");
+  }
+
+  static void testReview13FullInitializationAndDiagnostics() throws Exception {
+    Path temp = createTempDir("fluxtray-review13-");
+    Path cfg = createSampleFluxFigConfigs(temp.resolve("cfg"), "Drivetrain", 60.0);
+    String cfgSha = configShaOf(cfg);
+    Path stableZip =
+        PackageDeployer.createFluxPkgZip(
+            temp.resolve("STABLE_v1_roborio-2026_fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_v1", "roborio-2026", "STABLE", "6a318b5a", false, cfgSha, "test"),
+            writeMinimalJar(temp.resolve("stable.jar"), "R13_STABLE"),
+            cfg);
+    Path stableZipV2 =
+        PackageDeployer.createFluxPkgZip(
+            temp.resolve("STABLE_v2_roborio-2026_fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_v2", "roborio-2026", "STABLE", "7b429c6b", false, cfgSha, "test"),
+            writeMinimalJar(temp.resolve("stable2.jar"), "R13_STABLE_V2"),
+            cfg);
+    Path expZip =
+        PackageDeployer.createFluxPkgZip(
+            temp.resolve("EXPERIMENTAL_v1_roborio-2026_fluxpkg.zip"),
+            new PackageManifest(
+                "EXP_v1", "roborio-2026", "EXPERIMENTAL", "b22d79bc", true, cfgSha, "test"),
+            writeMinimalJar(temp.resolve("exp.jar"), "R13_EXP"),
+            cfg);
+    Path dirtyStableZip =
+        PackageDeployer.createFluxPkgZip(
+            temp.resolve("STABLE_dirty_roborio-2026_fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_dirty", "roborio-2026", "STABLE", "deadbeef", true, cfgSha, "test"),
+            writeMinimalJar(temp.resolve("dirty.jar"), "R13_DIRTY"),
+            cfg);
+    RobotBootstrapper.LocalKeyInstaller noSshKeys =
+        new RobotBootstrapper.LocalKeyInstaller() {
+          @Override
+          public String ensureLocalEd25519PublicKey(Path p) {
+            throw new AssertionError("No keygen expected");
+          }
+
+          @Override
+          public void installKeyInteractively(String h, String u, String d, String k) {
+            throw new AssertionError("No interactive SSH expected");
+          }
+        };
+    java.util.function.LongSupplier clock = System::currentTimeMillis;
+
+    // 1) matching: pending logs backed up BEFORE restart, single restart, COMPLETE + recovery
+    // verified.
+    {
+      Path t = temp.resolve("matching");
+      Path hub = Files.createDirectories(t.resolve("hub"));
+      Path state = Files.createDirectories(t.resolve("state"));
+      Path logs = Files.createDirectories(hub.resolve("logs"));
+      Path ds = Files.createDirectories(t.resolve("ds"));
+      MockRobotServer srv = new MockRobotServer(t.resolve("rio"), "roborio-2026");
+      srv.setSimulateRebootOnRestart(true);
+      srv.setHardwareSerial("025CDDCC");
+      srv.setRobotIdentityFile("CHASSIS_3");
+      srv.setRobotStateFile(false, false, "CHASSIS_3");
+      srv.seedSimulatedMatchLogs("26-12-31_17-59-15", "CHASSIS_3", cfgSha);
+      RobotSafetyLockout lo = new RobotSafetyLockout();
+      RobotFileOps ops = srv.fileOps(lo, clock);
+      PackageDeployer dep = new PackageDeployer(lo, "test", clock);
+      dep.setStablePromoteVerifyTiming(400L, 15L);
+      RobotBootstrapper boot = new RobotBootstrapper(noSshKeys, 400L, 15L);
+      try (MultiMicAudioRecorder mic = new MultiMicAudioRecorder(f -> null, clock)) {
+        RunPullPipeline pipe =
+            new RunPullPipeline(hub, state, lo, mic, clock, ZoneOffset.UTC, null);
+        try (TrayController ctrl =
+            new TrayController(
+                ops,
+                dep,
+                pipe,
+                mic,
+                lo,
+                ds,
+                logs,
+                t.resolve("tray.log"),
+                clock,
+                (l, h, m) -> {},
+                null)) {
+          ctrl.setAutoDeployPaused(true);
+          TargetProbeResult pre =
+              ctrl.submitProbeSetupTarget("CHASSIS_3", "172.22.11.2", stableZip)
+                  .get(5, TimeUnit.SECONDS);
+          assertEquals(TargetMatchVerdict.MATCH, pre.verdict(), "matching verdict");
+          assertTrue(pre.allowsProceed(), "matching allows proceed");
+          SetupSession res =
+              ctrl.submitRunGuidedRobotSetup(
+                      "CHASSIS_3",
+                      "172.22.11.2",
+                      stableZip,
+                      true,
+                      false,
+                      false,
+                      SetupMode.FULL_STABLE,
+                      false,
+                      pre.hardwareSerial(),
+                      null,
+                      null,
+                      boot,
+                      null)
+                  .get(10, TimeUnit.SECONDS);
+          assertEquals(SessionStatus.COMPLETE, res.status(), "matching status: " + res);
+          assertEquals(SetupStep.HEARTBEAT_VERIFIED, res.lastVerifiedStep(), "matching step");
+          assertEquals(
+              1, srv.restartCount(), "matching uses single restart (no redundant restart)");
+          assertTrue(dep.didLastDeployPromoteStable(), "matching promoted prev_stable");
+          assertTrue(
+              Files.isRegularFile(srv.rootDir().resolve("jars/prev_stable.jar"))
+                  && Files.isRegularFile(
+                      srv.rootDir().resolve("jars/prev_stable_deploy/deploy-stamp.json"))
+                  && Files.isRegularFile(
+                      srv.rootDir().resolve(ConfigSwitcher.LAST_STABLE_CONFIG_SHA_FILE)),
+              "matching created and verified recovery copy files");
+          List<String> opLog = srv.operationLog();
+          int firstLogGet = -1;
+          int firstRestart = -1;
+          for (int i = 0; i < opLog.size(); i++) {
+            if (firstLogGet < 0 && opLog.get(i).startsWith("get:logs/")) {
+              firstLogGet = i;
+            }
+            if (firstRestart < 0 && opLog.get(i).startsWith("restart:")) {
+              firstRestart = i;
+            }
+          }
+          assertTrue(
+              firstLogGet >= 0 && firstLogGet < firstRestart,
+              "pending logs backed up BEFORE first restart: get="
+                  + firstLogGet
+                  + " restart="
+                  + firstRestart
+                  + " ops="
+                  + opLog);
+          try (var logStream = Files.list(logs)) {
+            assertTrue(
+                logStream.anyMatch(p -> p.getFileName().toString().endsWith(".zip")),
+                "matching wrote backup ZIP to logs dir");
+          }
+
+          // 2) differentSerial, reverse check (FUEL with 025CDDCC), and blank serial.
+          srv.setHardwareSerial("01234567");
+          TargetProbeResult diffPre =
+              ctrl.submitProbeSetupTarget("CHASSIS_3", "172.22.11.2", stableZip)
+                  .get(5, TimeUnit.SECONDS);
+          assertEquals(
+              TargetMatchVerdict.MISMATCH_HARDWARE_SERIAL, diffPre.verdict(), "different serial");
+          assertTrue(!diffPre.allowsProceed(), "different serial blocked");
+          int opsBefore = srv.operationLog().size();
+          int restartsBefore = srv.restartCount();
+          SetupSession diffRun =
+              ctrl.submitRunGuidedRobotSetup(
+                      "CHASSIS_3",
+                      "172.22.11.2",
+                      stableZip,
+                      true,
+                      false,
+                      false,
+                      null,
+                      null,
+                      boot,
+                      null)
+                  .get(5, TimeUnit.SECONDS);
+          assertEquals(
+              SessionStatus.BLOCKED_WRONG_TARGET, diffRun.status(), "different serial run blocked");
+          assertEquals(restartsBefore, srv.restartCount(), "0 restarts on wrong serial");
+          assertTrue(
+              srv.operationLog().subList(opsBefore, srv.operationLog().size()).stream()
+                  .noneMatch(o -> o.startsWith("put:") || o.startsWith("uploadAtomic:")),
+              "0 writes on wrong serial");
+
+          srv.setHardwareSerial("025CDDCC");
+          Files.deleteIfExists(srv.rootDir().resolve(FluxContracts.ROBOT_IDENTITY_FILENAME));
+          srv.clearRobotStateFile();
+          TargetProbeResult revPre =
+              ctrl.submitProbeSetupTarget("FUEL", "172.22.11.2", stableZip)
+                  .get(5, TimeUnit.SECONDS);
+          assertEquals(
+              TargetMatchVerdict.MISMATCH_HARDWARE_SERIAL,
+              revPre.verdict(),
+              "reverse serial check blocks FUEL on CHASSIS_3 hardware");
+
+          srv.setHardwareSerial("");
+          srv.setRobotIdentityFile("CHASSIS_3");
+          srv.setRobotStateFile(false, false, "CHASSIS_3");
+          TargetProbeResult blankPre =
+              ctrl.submitProbeSetupTarget("CHASSIS_3", "172.22.11.2", stableZip)
+                  .get(5, TimeUnit.SECONDS);
+          assertEquals(
+              TargetMatchVerdict.MISMATCH_HARDWARE_SERIAL,
+              blankPre.verdict(),
+              "blank serial blocked for registered CHASSIS_3");
+
+          // 3) serialChangedOnConfirm: swapped between probe and confirmation.
+          srv.setHardwareSerial("BBBB2222");
+          int rBeforeSwap = srv.restartCount();
+          SetupSession swapRun =
+              ctrl.submitRunGuidedRobotSetup(
+                      "CHASSIS_3",
+                      "172.22.11.2",
+                      stableZip,
+                      true,
+                      false,
+                      false,
+                      SetupMode.FULL_STABLE,
+                      true,
+                      "025CDDCC",
+                      null,
+                      null,
+                      boot,
+                      null)
+                  .get(5, TimeUnit.SECONDS);
+          assertEquals(
+              SessionStatus.BLOCKED_WRONG_TARGET,
+              swapRun.status(),
+              "serial change between probe and confirm blocked even with replacement flag");
+          assertEquals(rBeforeSwap, srv.restartCount(), "0 restarts on serial swap");
+
+          // 4) supervisedReplacement: explicit opt-in allows new serial when re-probed.
+          srv.setHardwareSerial("01234567");
+          SetupSession repRun =
+              ctrl.submitRunGuidedRobotSetup(
+                      "CHASSIS_3",
+                      "172.22.11.2",
+                      stableZip,
+                      true,
+                      false,
+                      false,
+                      SetupMode.FULL_STABLE,
+                      true,
+                      "01234567",
+                      null,
+                      null,
+                      boot,
+                      null)
+                  .get(10, TimeUnit.SECONDS);
+          assertEquals(
+              SessionStatus.COMPLETE, repRun.status(), "supervised replacement allowed: " + repRun);
+          srv.setHardwareSerial("025CDDCC");
+
+          // 5) changedLaptop: blocked BEFORE any write or restart.
+          new PackageDeployer(lo, "yesterday-laptop", clock).deployPackage(expZip, ops, true);
+          int rBeforeOwner = srv.restartCount();
+          int oBeforeOwner = srv.operationLog().size();
+          TargetProbeResult ownerPre =
+              ctrl.submitProbeSetupTarget("CHASSIS_3", "172.22.11.2", stableZip)
+                  .get(5, TimeUnit.SECONDS);
+          assertEquals(
+              TargetMatchVerdict.BLOCKED_OTHER_LAPTOP, ownerPre.verdict(), "changed laptop probe");
+          SetupSession ownerRun =
+              ctrl.submitRunGuidedRobotSetup(
+                      "CHASSIS_3",
+                      "172.22.11.2",
+                      stableZip,
+                      true,
+                      false,
+                      false,
+                      null,
+                      null,
+                      boot,
+                      null)
+                  .get(5, TimeUnit.SECONDS);
+          assertEquals(
+              SessionStatus.BLOCKED_WRONG_TARGET, ownerRun.status(), "changed laptop run blocked");
+          assertEquals(rBeforeOwner, srv.restartCount(), "0 restarts on changed laptop");
+          assertTrue(
+              srv.operationLog().subList(oBeforeOwner, srv.operationLog().size()).stream()
+                  .noneMatch(o -> o.startsWith("put:") || o.startsWith("uploadAtomic:")),
+              "0 writes on changed laptop");
+
+          // 7) experimental, dirtyStable, noPackage rejected in FULL_STABLE.
+          assertEquals(
+              TargetMatchVerdict.MISMATCH_PACKAGE_CHANNEL,
+              ctrl.submitProbeSetupTarget("CHASSIS_3", "172.22.11.2", expZip)
+                  .get(5, TimeUnit.SECONDS)
+                  .verdict(),
+              "experimental rejected");
+          assertEquals(
+              TargetMatchVerdict.MISMATCH_PACKAGE_CHANNEL,
+              ctrl.submitProbeSetupTarget("CHASSIS_3", "172.22.11.2", dirtyStableZip)
+                  .get(5, TimeUnit.SECONDS)
+                  .verdict(),
+              "dirty STABLE rejected");
+          assertEquals(
+              TargetMatchVerdict.MISSING_STABLE_PACKAGE,
+              ctrl.submitProbeSetupTarget("CHASSIS_3", "172.22.11.2", null)
+                  .get(5, TimeUnit.SECONDS)
+                  .verdict(),
+              "missing package rejected in FULL_STABLE");
+          for (Path bad : new Path[] {expZip, dirtyStableZip, null}) {
+            boolean threw = false;
+            try {
+              boot.bootstrap(
+                  "CHASSIS_3",
+                  ops,
+                  dep,
+                  null,
+                  true,
+                  bad,
+                  true,
+                  SetupMode.FULL_STABLE,
+                  false,
+                  "025CDDCC",
+                  null,
+                  null);
+            } catch (IllegalArgumentException expected) {
+              threw = true;
+            }
+            assertTrue(threw, "direct bootstrap rejects invalid FULL_STABLE package: " + bad);
+          }
+
+          // 8) identityOnly stays IDENTITY_ONLY_COMPLETE (never COMPLETE), rejects package.
+          assertEquals(
+              TargetMatchVerdict.MISMATCH_PACKAGE_PLATFORM,
+              ctrl.submitProbeSetupTarget(
+                      "CHASSIS_3", "172.22.11.2", stableZip, SetupMode.IDENTITY_ONLY, false, null)
+                  .get(5, TimeUnit.SECONDS)
+                  .verdict(),
+              "identity-only rejects package");
+          Files.deleteIfExists(srv.rootDir().resolve("jars/prev_stable.jar"));
+          SetupSession idOnly =
+              ctrl.submitRunGuidedRobotSetup(
+                      "CHASSIS_3",
+                      "172.22.11.2",
+                      null,
+                      true,
+                      true,
+                      false,
+                      SetupMode.IDENTITY_ONLY,
+                      false,
+                      "025CDDCC",
+                      null,
+                      null,
+                      boot,
+                      null)
+                  .get(5, TimeUnit.SECONDS);
+          assertEquals(
+              SessionStatus.IDENTITY_ONLY_COMPLETE,
+              idOnly.status(),
+              "identity-only records IDENTITY_ONLY_COMPLETE: " + idOnly);
+          assertTrue(
+              !Files.exists(srv.rootDir().resolve("jars/prev_stable.jar")),
+              "identity-only does not create prev_stable.jar");
+          assertEquals(
+              SessionStatus.IDENTITY_ONLY_COMPLETE,
+              ctrl.recordSetupCancelled(false, true).status(),
+              "cancel does not downgrade IDENTITY_ONLY_COMPLETE");
+        }
+      }
+      // CLI rejects --bootstrap-roborio without --package/--identity-only or with both.
+      String cliState = temp.resolve("cli-arg-check").toString();
+      assertEquals(
+          FluxTrayCli.USAGE_EXIT_CODE,
+          FluxTrayMain.execute(
+              new String[] {"--bootstrap-roborio", "CHASSIS_3", "--state-dir", cliState}, clock),
+          "CLI requires --package or --identity-only");
+      assertEquals(
+          FluxTrayCli.USAGE_EXIT_CODE,
+          FluxTrayMain.execute(
+              new String[] {
+                "--bootstrap-roborio",
+                "CHASSIS_3",
+                "--state-dir",
+                cliState,
+                "--identity-only",
+                "--package",
+                stableZip.toString()
+              },
+              clock),
+          "CLI rejects combining --identity-only and --package");
+    }
+
+    // 6) logBackupFailed: blocks setup with 0 writes and 0 restarts.
+    {
+      Path t = temp.resolve("backup-fail");
+      Path hub = Files.createDirectories(t.resolve("hub"));
+      Path state = Files.createDirectories(t.resolve("state"));
+      Path logs = Files.createDirectories(hub.resolve("logs"));
+      Path ds = Files.createDirectories(t.resolve("ds"));
+      MockRobotServer srv = new MockRobotServer(t.resolve("rio"), "roborio-2026");
+      srv.setHardwareSerial("025CDDCC");
+      srv.setRobotIdentityFile("CHASSIS_3");
+      srv.setRobotStateFile(false, false, "CHASSIS_3");
+      srv.seedSimulatedMatchLogs("26-12-31_18-00-00", "CHASSIS_3", cfgSha);
+      RobotTransport failGet =
+          new DelegatingRobotTransport(srv) {
+            @Override
+            public ExecResult get(String p, Path dst, String pre, Duration to) throws IOException {
+              throw new IOException("Simulated pending log read failure");
+            }
+          };
+      RobotSafetyLockout lo = new RobotSafetyLockout();
+      RobotFileOps ops = new RobotFileOps(failGet, lo, clock, false);
+      PackageDeployer dep = new PackageDeployer(lo, "test", clock);
+      RobotBootstrapper boot = new RobotBootstrapper(noSshKeys, 250L, 15L);
+      try (MultiMicAudioRecorder mic = new MultiMicAudioRecorder(f -> null, clock)) {
+        RunPullPipeline pipe =
+            new RunPullPipeline(hub, state, lo, mic, clock, ZoneOffset.UTC, null);
+        try (TrayController ctrl =
+            new TrayController(
+                ops,
+                dep,
+                pipe,
+                mic,
+                lo,
+                ds,
+                logs,
+                t.resolve("tray.log"),
+                clock,
+                (l, h, m) -> {},
+                null)) {
+          SetupSession held =
+              ctrl.submitRunGuidedRobotSetup(
+                      "CHASSIS_3",
+                      "172.22.11.2",
+                      stableZip,
+                      true,
+                      false,
+                      false,
+                      null,
+                      null,
+                      boot,
+                      null)
+                  .get(5, TimeUnit.SECONDS);
+          assertEquals(SessionStatus.FAILED, held.status(), "backup failure marks FAILED");
+          assertEquals(0, srv.restartCount(), "0 restarts on backup failure");
+          assertTrue(
+              srv.operationLog().stream().noneMatch(o -> o.startsWith("put:")),
+              "0 writes on backup failure");
+          assertEquals(
+              AttemptResult.HELD,
+              new AttemptJournal(state, clock, null, "test").listRecentAttempts(1).get(0).result(),
+              "backup failure records HELD attempt");
+        }
+      }
+    }
+
+    // 9) noRestart/oldProcess (same PID=1234 ticking EPOCH_MS): unverified, STABLE_SEEDED
+    // unchecked.
+    {
+      Path t = temp.resolve("old-pid");
+      Path hub = Files.createDirectories(t.resolve("hub"));
+      Path state = Files.createDirectories(t.resolve("state"));
+      Path logs = Files.createDirectories(hub.resolve("logs"));
+      Path ds = Files.createDirectories(t.resolve("ds"));
+      MockRobotServer srv = new MockRobotServer(t.resolve("rio"), "roborio-2026");
+      srv.setSimulateRebootOnRestart(false);
+      srv.setHardwareSerial("025CDDCC");
+      srv.setRobotIdentityFile("CHASSIS_3");
+      srv.setRobotStateFile(false, false, "CHASSIS_3");
+      RobotSafetyLockout lo = new RobotSafetyLockout();
+      RobotFileOps ops = srv.fileOps(lo, clock);
+      PackageDeployer dep = new PackageDeployer(lo, "test", clock);
+      dep.setStablePromoteVerifyTiming(200L, 15L);
+      RobotBootstrapper boot = new RobotBootstrapper(noSshKeys, 200L, 15L);
+      try (MultiMicAudioRecorder mic = new MultiMicAudioRecorder(f -> null, clock)) {
+        RunPullPipeline pipe =
+            new RunPullPipeline(hub, state, lo, mic, clock, ZoneOffset.UTC, null);
+        try (TrayController ctrl =
+            new TrayController(
+                ops,
+                dep,
+                pipe,
+                mic,
+                lo,
+                ds,
+                logs,
+                t.resolve("tray.log"),
+                clock,
+                (l, h, m) -> {},
+                null)) {
+          SetupSession res =
+              ctrl.submitRunGuidedRobotSetup(
+                      "CHASSIS_3",
+                      "172.22.11.2",
+                      stableZip,
+                      true,
+                      false,
+                      false,
+                      null,
+                      null,
+                      boot,
+                      null)
+                  .get(5, TimeUnit.SECONDS);
+          assertEquals(SessionStatus.COMPLETE_UNVERIFIED, res.status(), "old PID unverified");
+          assertEquals(SetupStep.RESTARTED, res.lastVerifiedStep(), "stops at RESTARTED");
+          assertTrue(!dep.didLastDeployPromoteStable(), "old PID never promotes prev_stable");
+          assertTrue(
+              !Files.exists(srv.rootDir().resolve("jars/prev_stable.jar")),
+              "old PID leaves prev_stable.jar absent");
+          assertTrue(res.seededVersion().isBlank(), "old PID leaves seededVersion blank");
+          assertTrue(
+              res.lastMessage().contains("1234"),
+              "old PID message names PID 1234: " + res.lastMessage());
+          assertTrue(
+              res.formatChecklist().contains("[ ] STABLE package seeded"),
+              "old PID does not check off STABLE_SEEDED:\n" + res.formatChecklist());
+        }
+      }
+    }
+
+    // 10) stale/mismatched run-meta.json checks.
+    {
+      Path t = temp.resolve("bad-meta");
+      MockRobotServer srv = new MockRobotServer(t.resolve("rio"), "roborio-2026");
+      RobotSafetyLockout lo = new RobotSafetyLockout();
+      RobotFileOps ops = srv.fileOps(lo, clock);
+      PostRestartVerifier.Expectation exp =
+          PostRestartVerifier.Expectation.forPackage(
+              new PackageDeployer.DeployStamp(
+                  "STABLE_v1", "STABLE", "6a318b5a", cfgSha, "test", 1000L),
+              "CHASSIS_3");
+      long nowSec = clock.getAsLong() / 1_000L;
+      assertTrue(
+          PostRestartVerifier.verifyBootRunMeta(ops, exp, nowSec) != null, "absent meta rejected");
+      Path meta = srv.rootDir().resolve("logs/run-meta.json");
+      Files.createDirectories(meta.getParent());
+      String goodJson =
+          "{\"robotId\":\"CHASSIS_3\",\"gitSha\":\"6a318b5a\",\"configSha256\":\""
+              + cfgSha
+              + "\",\"configChannel\":\"STABLE\",\"source\":\"robot\"}\n";
+      Files.writeString(meta, goodJson, StandardCharsets.UTF_8);
+      Files.setLastModifiedTime(meta, FileTime.fromMillis((nowSec - 10L) * 1_000L));
+      assertTrue(
+          PostRestartVerifier.verifyBootRunMeta(ops, exp, nowSec) != null,
+          "predating meta rejected");
+      Files.setLastModifiedTime(meta, FileTime.fromMillis(nowSec * 1_000L));
+      assertEquals(
+          null, PostRestartVerifier.verifyBootRunMeta(ops, exp, nowSec), "matching meta accepted");
+      for (String bad :
+          new String[] {
+            goodJson.replace("6a318b5a", "abcdef12"),
+            goodJson.replace(cfgSha, "00000000"),
+            goodJson.replace("STABLE", "EXPERIMENTAL"),
+            goodJson.replace("CHASSIS_3", "FUEL"),
+            goodJson.replace("\"robot\"", "\"tray\""),
+            "{not-json"
+          }) {
+        Files.writeString(meta, bad, StandardCharsets.UTF_8);
+        assertTrue(
+            PostRestartVerifier.verifyBootRunMeta(ops, exp, nowSec) != null,
+            "mismatched/corrupt meta rejected: " + bad);
+      }
+      // EXPERIMENTAL package deploy: real robot still reports configChannel=STABLE in PRODUCTION.
+      PostRestartVerifier.Expectation expPkg =
+          PostRestartVerifier.Expectation.forPackage(
+              new PackageDeployer.DeployStamp(
+                  "EXP_v1", "EXPERIMENTAL", "b22d79bc", cfgSha, "test", 1000L),
+              "CHASSIS_3");
+      Files.writeString(meta, goodJson.replace("6a318b5a", "b22d79bc"), StandardCharsets.UTF_8);
+      Files.setLastModifiedTime(meta, FileTime.fromMillis(nowSec * 1_000L));
+      assertEquals(
+          null,
+          PostRestartVerifier.verifyBootRunMeta(ops, expPkg, nowSec),
+          "EXPERIMENTAL package accepts run-meta configChannel=STABLE");
+      // USB /U/logs/run-meta.json newer than stale internal logs/run-meta.json wins.
+      Files.writeString(meta, goodJson.replace("6a318b5a", "abcdef12"), StandardCharsets.UTF_8);
+      Files.setLastModifiedTime(meta, FileTime.fromMillis((nowSec - 20L) * 1_000L));
+      Path usbMeta = srv.rootDir().resolve("U/logs/run-meta.json");
+      Files.createDirectories(usbMeta.getParent());
+      Files.writeString(usbMeta, goodJson, StandardCharsets.UTF_8);
+      Files.setLastModifiedTime(usbMeta, FileTime.fromMillis(nowSec * 1_000L));
+      assertEquals(
+          null,
+          PostRestartVerifier.verifyBootRunMeta(ops, exp, nowSec),
+          "newer /U/logs/run-meta.json overrides stale internal logs/run-meta.json");
+    }
+
+    // 11) failedFinal (JVM dies on first restart) -> COMPLETE_UNVERIFIED, CLI exit 3.
+    {
+      Path t = temp.resolve("dead-first");
+      Path state = Files.createDirectories(t.resolve("state"));
+      MockRobotServer srv = new MockRobotServer(t.resolve("rio"), "roborio-2026");
+      srv.setHardwareSerial("025CDDCC");
+      srv.setRobotIdentityFile("CHASSIS_3");
+      srv.setRobotStateFile(false, false, "CHASSIS_3");
+      RobotTransport killFirst =
+          new DelegatingRobotTransport(srv) {
+            @Override
+            public ExecResult exec(String cmd, byte[] in, Duration to) throws IOException {
+              ExecResult r = super.exec(cmd, in, to);
+              if (cmd != null && cmd.contains("frcKillRobot.sh")) {
+                srv.setRobotJvmRunning(false);
+              }
+              return r;
+            }
+          };
+      RobotSafetyLockout lo = new RobotSafetyLockout();
+      RobotFileOps ops = new RobotFileOps(killFirst, lo, clock, false);
+      PackageDeployer dep = new PackageDeployer(lo, "test", clock);
+      dep.setStablePromoteVerifyTiming(150L, 15L);
+      RobotBootstrapper boot = new RobotBootstrapper(noSshKeys, 150L, 15L);
+      AttemptJournal.AttemptHandle att =
+          new AttemptJournal(state, clock, null, "test")
+              .startAttempt(
+                  AttemptJournal.AttemptKind.INITIALIZE,
+                  "CHASSIS_3",
+                  "roborio-2026",
+                  stableZip.getFileName().toString(),
+                  "cli");
+      int rc =
+          FluxTrayMain.executeBootstrapWith(
+              "CHASSIS_3", stableZip, null, true, false, ops, dep, boot, state, att, clock);
+      assertEquals(3, rc, "CLI returns 3 when final restart dies");
+      SetupSession saved = new RobotSetupStateStore(state, clock).load().orElseThrow();
+      assertEquals(SessionStatus.COMPLETE_UNVERIFIED, saved.status(), "dead first restart status");
+      assertEquals(SetupStep.RESTARTED, saved.lastVerifiedStep(), "dead first restart step");
+      assertTrue(
+          saved.formatChecklist().contains("[ ] STABLE package seeded")
+              && saved.formatChecklist().contains("[ ] Heartbeat verified"),
+          "checklist keeps seeded & heartbeat unchecked:\n" + saved.formatChecklist());
+    }
+
+    // 12) corruptRecoveryCopyReadBack: tamper prev_stable.jar after copy -> not promoted/unchecked.
+    {
+      Path t = temp.resolve("corrupt-recovery");
+      MockRobotServer srv = new MockRobotServer(t.resolve("rio"), "roborio-2026");
+      srv.setSimulateRebootOnRestart(true);
+      srv.setHardwareSerial("025CDDCC");
+      srv.setRobotIdentityFile("CHASSIS_3");
+      srv.setRobotStateFile(false, false, "CHASSIS_3");
+      RobotTransport tamper =
+          new DelegatingRobotTransport(srv) {
+            @Override
+            public ExecResult exec(String cmd, byte[] in, Duration to) throws IOException {
+              ExecResult r = super.exec(cmd, in, to);
+              if (cmd != null && cmd.contains("cp -f ") && cmd.contains("jars/prev_stable.jar")) {
+                Files.writeString(
+                    srv.rootDir().resolve("jars/prev_stable.jar"),
+                    "CORRUPTED_BYTES",
+                    StandardCharsets.UTF_8);
+              }
+              return r;
+            }
+          };
+      RobotSafetyLockout lo = new RobotSafetyLockout();
+      RobotFileOps ops = new RobotFileOps(tamper, lo, clock, false);
+      PackageDeployer dep = new PackageDeployer(lo, "test", clock);
+      dep.setStablePromoteVerifyTiming(300L, 15L);
+      RobotBootstrapper boot = new RobotBootstrapper(noSshKeys, 300L, 15L);
+      List<SetupStep> steps = new ArrayList<>();
+      RobotBootstrapper.BootstrapResult res =
+          boot.bootstrap(
+              "CHASSIS_3",
+              ops,
+              dep,
+              null,
+              true,
+              stableZip,
+              false,
+              SetupMode.FULL_STABLE,
+              false,
+              "025CDDCC",
+              null,
+              (s, m) -> steps.add(s));
+      assertTrue(!res.stablePromoted(), "tampered prev_stable.jar not promoted");
+      assertTrue(!dep.didLastDeployPromoteStable(), "deployer marks not promoted");
+      assertTrue(!steps.contains(SetupStep.STABLE_SEEDED), "STABLE_SEEDED not emitted on tamper");
+      assertTrue(
+          res.verificationDetail().contains("recovery copy verification failed"),
+          "verification detail notes recovery copy failure: " + res.verificationDetail());
+      Files.writeString(
+          srv.rootDir().resolve("jars/prev_stable_deploy/deploy-stamp.json"),
+          "{}",
+          StandardCharsets.UTF_8);
+      assertTrue(
+          PackageDeployer.verifyRecoveryCopy(
+                  srv.fileOps(lo, clock), "x", "y", "STABLE_v1", "6a318b5a", cfgSha, cfgSha, true)
+              != null,
+          "verifyRecoveryCopy rejects corrupt deploy-stamp.json");
+    }
+
+    // 13) diagnosticsUnknowns: log scan statuses, serial match formatting, printRobotStatus stdout.
+    {
+      Path t = temp.resolve("diag");
+      MockRobotServer srv = new MockRobotServer(t.resolve("rio"), "roborio-2026");
+      srv.setHardwareSerial("01234567");
+      srv.setRobotIdentityFile("CHASSIS_3");
+      srv.setRobotStateFile(false, false, "CHASSIS_3");
+      RobotSafetyLockout lo = new RobotSafetyLockout();
+      RobotFileOps ops = srv.fileOps(lo, clock);
+      assertEquals("MISSING", ops.readRecentRobotLogErrorsDetailed(5).status(), "missing log");
+      Path logFile = srv.rootDir().resolve("FRC_UserProgram.log");
+      Files.writeString(logFile, "INFO ok\n", StandardCharsets.UTF_8);
+      assertEquals("OK", ops.readRecentRobotLogErrorsDetailed(5).status(), "ok empty log");
+      Files.writeString(logFile, "FirmwareVersNotCompatible CAN 6\n", StandardCharsets.UTF_8);
+      assertEquals(1, ops.readRecentRobotLogErrorsDetailed(5).lines().size(), "1 error line");
+      srv.setRobotLogReadable(false);
+      assertEquals(
+          "UNREADABLE", ops.readRecentRobotLogErrorsDetailed(5).status(), "unreadable log");
+      RobotFileOps errOps =
+          new RobotFileOps(
+              new DelegatingRobotTransport(srv) {
+                @Override
+                public ExecResult exec(String c, byte[] in, Duration to) throws IOException {
+                  throw new IOException("boom");
+                }
+              },
+              lo,
+              clock,
+              false);
+      assertEquals("ERROR", errOps.readRecentRobotLogErrorsDetailed(5).status(), "error log scan");
+      assertEquals(
+          "MATCH", RobotSetupStateStore.formatSerialMatchStatus("CHASSIS_3", "025CDDCC"), "match");
+      assertTrue(
+          RobotSetupStateStore.formatSerialMatchStatus("CHASSIS_3", "01234567")
+              .startsWith("MISMATCH"),
+          "mismatch");
+      assertTrue(
+          RobotSetupStateStore.formatSerialMatchStatus("CHASSIS_3", "").startsWith("UNKNOWN"),
+          "unknown");
+      assertTrue(
+          RobotSetupStateStore.formatSerialMatchStatus("FUEL", "99999999")
+              .startsWith("UNREGISTERED"),
+          "unregistered");
+      assertTrue(
+          RobotSetupStateStore.formatSerialMatchStatus("FUEL", "025CDDCC")
+              .startsWith("MISMATCH_OTHER_ROBOT"),
+          "mismatch other robot");
+      PrintStream origOut = System.out;
+      ByteArrayOutputStream buf = new ByteArrayOutputStream();
+      try {
+        System.setOut(new PrintStream(buf, true, StandardCharsets.UTF_8));
+        FluxTrayMain.printRobotStatus(ops, "CHASSIS_3");
+      } finally {
+        System.setOut(origOut);
+      }
+      String out = buf.toString(StandardCharsets.UTF_8);
+      assertTrue(
+          out.contains("Expected Serial")
+              && out.contains("025CDDCC")
+              && out.contains("Serial Match      : MISMATCH")
+              && out.contains("Run Metadata      : UNKNOWN")
+              && out.contains("Recent Log Errors : UNKNOWN (UNREADABLE")
+              && out.contains("Not Checked Here"),
+          "printRobotStatus prints expected serial, metadata, unknown log, and caveats:\n" + out);
+      // Virgin CHASSIS_3 with unknown identity and no --robot reports UNREGISTERED, not
+      // MISMATCH_OTHER_ROBOT, and reads newer /U/logs/run-meta.json.
+      srv.setHardwareSerial("025CDDCC");
+      Files.deleteIfExists(srv.rootDir().resolve(FluxContracts.ROBOT_IDENTITY_FILENAME));
+      srv.clearRobotStateFile();
+      long nowSec = clock.getAsLong() / 1_000L;
+      Path intMeta = srv.rootDir().resolve("logs/run-meta.json");
+      Path usbMeta = srv.rootDir().resolve("U/logs/run-meta.json");
+      Files.createDirectories(intMeta.getParent());
+      Files.createDirectories(usbMeta.getParent());
+      Files.writeString(
+          intMeta, "{\"robotId\":\"CHASSIS_3\",\"gitSha\":\"old00000\"}\n", StandardCharsets.UTF_8);
+      Files.setLastModifiedTime(intMeta, FileTime.fromMillis((nowSec - 30L) * 1_000L));
+      Files.writeString(
+          usbMeta, "{\"robotId\":\"CHASSIS_3\",\"gitSha\":\"new11111\"}\n", StandardCharsets.UTF_8);
+      Files.setLastModifiedTime(usbMeta, FileTime.fromMillis(nowSec * 1_000L));
+      ByteArrayOutputStream buf2 = new ByteArrayOutputStream();
+      try {
+        System.setOut(new PrintStream(buf2, true, StandardCharsets.UTF_8));
+        FluxTrayMain.printRobotStatus(ops, null);
+      } finally {
+        System.setOut(origOut);
+      }
+      String out2 = buf2.toString(StandardCharsets.UTF_8);
+      assertTrue(
+          out2.contains("Serial Match      : UNREGISTERED")
+              && !out2.contains("MISMATCH_OTHER_ROBOT")
+              && out2.contains("git=new11111"),
+          "virgin status avoids false MISMATCH_OTHER_ROBOT and picks newer USB run-meta:\n" + out2);
+    }
+
+    // 14) TrayUi.stripOneShotTrayArgs, FluxTrayCli flags, TrayBootstrapConsole forwarding.
+    assertEquals(
+        List.of("--tray", "--host", "172.22.11.2"),
+        TrayUi.stripOneShotTrayArgs(
+            new String[] {
+              "--tray", "--open-setup", "--robot", "CHASSIS_3", "--host", "172.22.11.2"
+            }),
+        "stripOneShotTrayArgs removes --open-setup and --robot <val>");
+    FluxTrayCli.ParsedCommand parsed =
+        FluxTrayCli.parse(
+            new String[] {
+              "--bootstrap-roborio", "CHASSIS_3", "--identity-only", "--allow-serial-replacement"
+            });
+    assertTrue(
+        parsed.hasFlag("--identity-only") && parsed.hasFlag("--allow-serial-replacement"),
+        "CLI parses new boolean flags");
+    assertTrue(
+        FluxTrayCli.parse(new String[] {"--tray", "--open-setup"}).hasFlag("--open-setup"),
+        "CLI parses --open-setup");
+    List<String> consoleArgs =
+        TrayBootstrapConsole.buildBootstrapArgs(
+            Path.of("FluxTray.jar"),
+            "CHASSIS_3",
+            "172.22.11.2",
+            "roborio-2026",
+            null,
+            temp.resolve("st"),
+            true,
+            true);
+    assertTrue(
+        consoleArgs.contains("--identity-only")
+            && consoleArgs.contains("--allow-serial-replacement"),
+        "TrayBootstrapConsole forwards --identity-only and --allow-serial-replacement");
+
+    // 15) pidReuseStartTicks: same PID accepted ONLY when both start ticks are non-blank & differ.
+    {
+      MockRobotServer srv = new MockRobotServer(temp.resolve("ticks"), "roborio-2026");
+      long nowMs = clock.getAsLong();
+      srv.setClock(() -> nowMs);
+      srv.setRobotStateFile(false, false, "CHASSIS_3", nowMs);
+      RobotFileOps.HeartbeatStatus hbStatus =
+          srv.fileOps(new RobotSafetyLockout(), () -> nowMs)
+              .readRobotStateHeartbeatSample()
+              .status();
+      long sec = nowMs / 1_000L;
+      RobotHeartbeatGuard.HeartbeatSample pre =
+          new RobotHeartbeatGuard.HeartbeatSample(true, sec, hbStatus, true, 1234L, "100");
+      RobotHeartbeatGuard.HeartbeatSample sameTick =
+          new RobotHeartbeatGuard.HeartbeatSample(true, sec, hbStatus, true, 1234L, "100");
+      RobotHeartbeatGuard.HeartbeatSample blankTick =
+          new RobotHeartbeatGuard.HeartbeatSample(true, sec, hbStatus, true, 1234L, "");
+      RobotHeartbeatGuard.HeartbeatSample diffTick =
+          new RobotHeartbeatGuard.HeartbeatSample(true, sec, hbStatus, true, 1234L, "250");
+      assertTrue(
+          new PostRestartVerifier.FreshnessTracker(pre, nowMs)
+                  .checkFreshDisabled(sameTick, nowMs, false)
+              != null,
+          "same PID + same start tick rejected");
+      assertTrue(
+          new PostRestartVerifier.FreshnessTracker(pre, nowMs)
+                  .checkFreshDisabled(blankTick, nowMs, false)
+              != null,
+          "same PID + blank start tick rejected");
+      assertEquals(
+          null,
+          new PostRestartVerifier.FreshnessTracker(pre, nowMs)
+              .checkFreshDisabled(diffTick, nowMs, false),
+          "same PID + different start tick accepted (PID reuse)");
+    }
+
+    // 16) packageChangeResetsSession: switching stablePackagePath resets lastVerifiedStep.
+    {
+      RobotSetupStateStore store = new RobotSetupStateStore(temp.resolve("sess-reset"), clock);
+      SetupSession s1 =
+          store.startOrResume(
+              "CHASSIS_3",
+              "172.22.11.2",
+              "roborio-2026",
+              stableZip.toString(),
+              SessionStatus.IN_PROGRESS,
+              "s1",
+              true,
+              false);
+      store.advanceVerifiedStep(
+          s1, SetupStep.IDENTITY_WRITTEN, SessionStatus.FAILED, "err", "CHASSIS_3", "025CDDCC", "");
+      SetupSession samePkg =
+          store.startOrResume(
+              "CHASSIS_3",
+              "172.22.11.2",
+              "roborio-2026",
+              stableZip.toString(),
+              SessionStatus.IN_PROGRESS,
+              "resume",
+              true,
+              false);
+      assertEquals(SetupStep.IDENTITY_WRITTEN, samePkg.lastVerifiedStep(), "same pkg keeps step");
+      SetupSession diffPkg =
+          store.startOrResume(
+              "CHASSIS_3",
+              "172.22.11.2",
+              "roborio-2026",
+              stableZipV2.toString(),
+              SessionStatus.IN_PROGRESS,
+              "new pkg",
+              true,
+              false);
+      assertEquals(SetupStep.NOT_STARTED, diffPkg.lastVerifiedStep(), "new pkg resets step");
+      store.advanceVerifiedStep(
+          diffPkg,
+          SetupStep.IDENTITY_WRITTEN,
+          SessionStatus.FAILED,
+          "e",
+          "CHASSIS_3",
+          "025CDDCC",
+          "");
+      SetupSession clearedPkg =
+          store.startOrResume(
+              "CHASSIS_3",
+              "172.22.11.2",
+              "roborio-2026",
+              "",
+              SessionStatus.IN_PROGRESS,
+              "switch to identity-only",
+              true,
+              false);
+      assertEquals(
+          SetupStep.NOT_STARTED,
+          clearedPkg.lastVerifiedStep(),
+          "clearing package path resets prior FULL_STABLE step");
+    }
+
+    // 17) Interactive SSH CLI bootstrap backs up pending logs AFTER key install and BEFORE write.
+    {
+      Path t = temp.resolve("cli-interactive-backup");
+      Path hub = Files.createDirectories(t.resolve("hub"));
+      Path state = Files.createDirectories(t.resolve("state"));
+      Path logs = Files.createDirectories(hub.resolve("logs"));
+      Path ds = Files.createDirectories(t.resolve("ds"));
+      MockRobotServer srv = new MockRobotServer(t.resolve("rio"), "roborio-2026");
+      srv.setSimulateRebootOnRestart(true);
+      srv.setReachable(false);
+      srv.setHardwareSerial("025CDDCC");
+      srv.clearRobotStateFile();
+      srv.seedSimulatedMatchLogs("26-12-31_18-10-00", "CHASSIS_3", cfgSha);
+      RobotBootstrapper.LocalKeyInstaller interactiveKeys =
+          new RobotBootstrapper.LocalKeyInstaller() {
+            @Override
+            public String ensureLocalEd25519PublicKey(Path p) {
+              return "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestInteractiveBackup ct";
+            }
+
+            @Override
+            public void installKeyInteractively(String h, String u, String d, String k) {
+              srv.setReachable(true);
+            }
+          };
+      RobotSafetyLockout lo = new RobotSafetyLockout();
+      RobotFileOps ops = srv.fileOps(lo, clock);
+      PackageDeployer dep = new PackageDeployer(lo, "test", clock);
+      dep.setStablePromoteVerifyTiming(400L, 15L);
+      RobotBootstrapper boot = new RobotBootstrapper(interactiveKeys, 400L, 15L);
+      AttemptJournal.AttemptHandle att =
+          new AttemptJournal(state, clock, null, "test")
+              .startAttempt(
+                  AttemptJournal.AttemptKind.INITIALIZE,
+                  "CHASSIS_3",
+                  "roborio-2026",
+                  stableZip.getFileName().toString(),
+                  "cli-interactive");
+      int rc =
+          FluxTrayMain.executeBootstrapWith(
+              "CHASSIS_3",
+              stableZip,
+              t.resolve("id_ed25519"),
+              false,
+              false,
+              SetupMode.FULL_STABLE,
+              false,
+              ops,
+              dep,
+              boot,
+              state,
+              hub,
+              logs,
+              ds,
+              att,
+              clock);
+      assertEquals(0, rc, "interactive SSH CLI bootstrap succeeded");
+      List<String> opLog = srv.operationLog();
+      int firstGet = -1;
+      int firstPut = -1;
+      for (int i = 0; i < opLog.size(); i++) {
+        if (firstGet < 0 && opLog.get(i).startsWith("get:logs/")) {
+          firstGet = i;
+        }
+        if (firstPut < 0 && opLog.get(i).startsWith("put:")) {
+          firstPut = i;
+        }
+      }
+      assertTrue(
+          firstGet >= 0 && firstGet < firstPut,
+          "interactive SSH CLI backed up logs before first put: get="
+              + firstGet
+              + " put="
+              + firstPut
+              + " ops="
+              + opLog);
+    }
   }
 
   @FunctionalInterface

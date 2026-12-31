@@ -135,6 +135,7 @@ final class TrayPracticeUxTest {
     Path ds = Files.createDirectories(temp.resolve("ds"));
     AtomicLong clock = new AtomicLong(1_767_200_000_000L);
     MockRobotServer server = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    server.setSimulateRebootOnRestart(true);
     server.setRobotIdentityFile("FUEL");
     RobotSafetyLockout lockout = new RobotSafetyLockout();
     AtomicBoolean dropAfterRestart = new AtomicBoolean(false);

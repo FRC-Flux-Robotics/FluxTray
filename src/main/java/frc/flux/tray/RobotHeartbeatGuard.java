@@ -23,6 +23,13 @@ final class RobotHeartbeatGuard {
       "_jvm=0; for _c in /proc/[0-9]*/comm; do [ -r \"$_c\" ] && "
           + "case \"$(cat \"$_c\" 2>/dev/null)\" in java*) _jvm=1; break;; esac; done";
 
+  private static final String PROC_JAVA_INFO_SNIPPET =
+      "_jvm=0; _jpid=-1; _jstart=''; for _c in /proc/[0-9]*/comm; do [ -r \"$_c\" ] && "
+          + "case \"$(cat \"$_c\" 2>/dev/null)\" in java*) _jvm=1; _d=${_c%/comm}; "
+          + "_jpid=${_d#/proc/}; _stf=$(cat \"$_d/stat\" 2>/dev/null || true); "
+          + "_stf=${_stf##*) }; _jstart=$(printf '%s' \"$_stf\" | awk '{print $20}' 2>/dev/null"
+          + " || true); break;; esac; done";
+
   @FunctionalInterface
   interface CheckedCommandRunner {
     String run(String remoteCommand) throws IOException;
@@ -33,7 +40,17 @@ final class RobotHeartbeatGuard {
       long remoteEpochSec,
       HeartbeatStatus status,
       boolean robotJvmRunning,
-      long heartbeatPid) {}
+      long heartbeatPid,
+      String jvmStartTicks) {
+    HeartbeatSample(
+        boolean present,
+        long remoteEpochSec,
+        HeartbeatStatus status,
+        boolean robotJvmRunning,
+        long heartbeatPid) {
+      this(present, remoteEpochSec, status, robotJvmRunning, heartbeatPid, "");
+    }
+  }
 
   private final RobotSafetyLockout lockout;
   private final LongSupplier clockMs;
@@ -268,8 +285,9 @@ final class RobotHeartbeatGuard {
     String quotedHb = RobotFileOps.shQuote(heartbeatFilePath);
     String cmd =
         "printf 'REMOTE_EPOCH_SEC=%s\\n' \"$(date +%s)\" && "
-            + PROC_JAVA_RUNNING_SNIPPET
-            + "; printf 'ROBOT_JVM_RUNNING=%s\\n' \"$_jvm\" && "
+            + PROC_JAVA_INFO_SNIPPET
+            + "; printf 'ROBOT_JVM_RUNNING=%s\\nROBOT_JVM_PID=%s\\nROBOT_JVM_START=%s\\n'"
+            + " \"$_jvm\" \"$_jpid\" \"$_jstart\" && "
             + "if [ -f "
             + quotedHb
             + " ]; then printf 'HEARTBEAT_PRESENT=1\\n'; cat "
@@ -282,6 +300,8 @@ final class RobotHeartbeatGuard {
     boolean present = false;
     boolean robotJvmRunning = true;
     long heartbeatPid = -1L;
+    long robotJvmPid = -1L;
+    String jvmStartTicks = "";
     StringBuilder body = new StringBuilder();
     for (String line : out.split("\\R")) {
       if (line.startsWith("REMOTE_EPOCH_SEC=")) {
@@ -290,6 +310,12 @@ final class RobotHeartbeatGuard {
                 line.substring("REMOTE_EPOCH_SEC=".length()), -1L);
       } else if (line.startsWith("ROBOT_JVM_RUNNING=")) {
         robotJvmRunning = !"0".equals(line.substring("ROBOT_JVM_RUNNING=".length()).trim());
+      } else if (line.startsWith("ROBOT_JVM_PID=")) {
+        robotJvmPid =
+            RemoteDiagnosticsParser.parseLongSafe(line.substring("ROBOT_JVM_PID=".length()), -1L);
+      } else if (line.startsWith("ROBOT_JVM_START=")) {
+        String rawStart = line.substring("ROBOT_JVM_START=".length()).trim();
+        jvmStartTicks = rawStart.matches("[0-9]+") ? rawStart : "";
       } else if (line.startsWith("HEARTBEAT_PRESENT=")) {
         sawHeartbeatMarker = true;
         present = "1".equals(line.substring("HEARTBEAT_PRESENT=".length()).trim());
@@ -310,21 +336,38 @@ final class RobotHeartbeatGuard {
               + snippet
               + "'");
     }
+    long fallbackPid = (robotJvmRunning && robotJvmPid > 0L) ? robotJvmPid : -1L;
     if (!present) {
       return new HeartbeatSample(
-          false, remoteEpochSec, HeartbeatStatus.absent(), robotJvmRunning, -1L);
+          false,
+          remoteEpochSec,
+          HeartbeatStatus.absent(),
+          robotJvmRunning,
+          fallbackPid,
+          jvmStartTicks);
     }
     try {
       RobotStateHeartbeat parsed = RobotStateHeartbeat.parse(body.toString());
+      long effectivePid = heartbeatPid > 0L ? heartbeatPid : fallbackPid;
+      String startForPid =
+          (heartbeatPid > 0L && robotJvmPid > 0L && heartbeatPid != robotJvmPid)
+              ? ""
+              : jvmStartTicks;
       return new HeartbeatSample(
-          true, remoteEpochSec, HeartbeatStatus.valid(parsed), robotJvmRunning, heartbeatPid);
+          true,
+          remoteEpochSec,
+          HeartbeatStatus.valid(parsed),
+          robotJvmRunning,
+          effectivePid,
+          startForPid);
     } catch (IllegalArgumentException corrupt) {
       return new HeartbeatSample(
           true,
           remoteEpochSec,
           HeartbeatStatus.corrupt(corrupt.getMessage()),
           robotJvmRunning,
-          -1L);
+          fallbackPid,
+          jvmStartTicks);
     }
   }
 }

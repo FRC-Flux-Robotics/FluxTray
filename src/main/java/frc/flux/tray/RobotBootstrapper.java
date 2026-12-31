@@ -23,7 +23,7 @@ import java.util.function.Consumer;
  */
 public final class RobotBootstrapper {
 
-  public static final long DEFAULT_HEARTBEAT_WAIT_MS = 10_000L;
+  public static final long DEFAULT_HEARTBEAT_WAIT_MS = PostRestartVerifier.DEFAULT_TIMEOUT_MS;
   public static final long DEFAULT_POLL_INTERVAL_MS = 500L;
 
   /** Port isolating local {@code ssh-keygen} and interactive first-time key upload for testing. */
@@ -48,7 +48,31 @@ public final class RobotBootstrapper {
       String hardwareSerial,
       boolean heartbeatConfirmed,
       DeployStamp seededStableStamp,
-      RobotCodeStatus status) {}
+      RobotCodeStatus status,
+      boolean stablePromoted,
+      String verificationDetail) {
+    public BootstrapResult(
+        String robotId,
+        String host,
+        boolean sshKeyInstalled,
+        boolean usedInteractiveKeyInstall,
+        String hardwareSerial,
+        boolean heartbeatConfirmed,
+        DeployStamp seededStableStamp,
+        RobotCodeStatus status) {
+      this(
+          robotId,
+          host,
+          sshKeyInstalled,
+          usedInteractiveKeyInstall,
+          hardwareSerial,
+          heartbeatConfirmed,
+          seededStableStamp,
+          status,
+          seededStableStamp != null && heartbeatConfirmed,
+          "");
+    }
+  }
 
   private final LocalKeyInstaller keyInstaller;
   private final long heartbeatWaitMs;
@@ -139,17 +163,139 @@ public final class RobotBootstrapper {
       Consumer<String> progress,
       BiConsumer<RobotSetupStateStore.SetupStep, String> onStepVerified)
       throws IOException {
+    RobotSetupStateStore.SetupMode mode =
+        stablePackageZip != null
+            ? RobotSetupStateStore.SetupMode.FULL_STABLE
+            : RobotSetupStateStore.SetupMode.IDENTITY_ONLY;
+    return bootstrap(
+        rawRobotId,
+        robot,
+        deployer,
+        sshPrivateKeyPath,
+        skipSshKey,
+        stablePackageZip,
+        forceDeploy,
+        mode,
+        false,
+        null,
+        progress,
+        onStepVerified);
+  }
+
+  /** Hook invoked after serial/ownership verification and before any remote write or restart. */
+  @FunctionalInterface
+  interface PreWriteAction {
+    void run(RobotFileOps recoveryOps) throws IOException;
+  }
+
+  /**
+   * Bootstraps a controller with explicit setup mode, serial-replacement override, and optional
+   * expected hardware serial, checking serial and deploy ownership before any remote write.
+   */
+  public BootstrapResult bootstrap(
+      String rawRobotId,
+      RobotFileOps robot,
+      PackageDeployer deployer,
+      Path sshPrivateKeyPath,
+      boolean skipSshKey,
+      Path stablePackageZip,
+      boolean forceDeploy,
+      RobotSetupStateStore.SetupMode setupMode,
+      boolean allowSerialReplacement,
+      String expectedHardwareSerial,
+      Consumer<String> progress,
+      BiConsumer<RobotSetupStateStore.SetupStep, String> onStepVerified)
+      throws IOException {
+    return bootstrap(
+        rawRobotId,
+        robot,
+        deployer,
+        sshPrivateKeyPath,
+        skipSshKey,
+        stablePackageZip,
+        forceDeploy,
+        setupMode,
+        allowSerialReplacement,
+        expectedHardwareSerial,
+        null,
+        progress,
+        onStepVerified);
+  }
+
+  BootstrapResult bootstrap(
+      String rawRobotId,
+      RobotFileOps robot,
+      PackageDeployer deployer,
+      Path sshPrivateKeyPath,
+      boolean skipSshKey,
+      Path stablePackageZip,
+      boolean forceDeploy,
+      RobotSetupStateStore.SetupMode setupMode,
+      boolean allowSerialReplacement,
+      String expectedHardwareSerial,
+      PreWriteAction beforeWrite,
+      Consumer<String> progress,
+      BiConsumer<RobotSetupStateStore.SetupStep, String> onStepVerified)
+      throws IOException {
     Objects.requireNonNull(robot, "robot must not be null");
     Consumer<String> emit = progress != null ? progress : msg -> {};
     BiConsumer<RobotSetupStateStore.SetupStep, String> emitStep =
         onStepVerified != null ? onStepVerified : (s, m) -> {};
     String robotId = normalizeAndValidateRobotId(rawRobotId);
+    RobotSetupStateStore.SetupMode mode =
+        setupMode != null ? setupMode : RobotSetupStateStore.SetupMode.FULL_STABLE;
     RobotFileOps recoveryOps = robot.forRecoveryRestore();
+
+    if (mode == RobotSetupStateStore.SetupMode.FULL_STABLE) {
+      if (stablePackageZip == null) {
+        throw new IllegalArgumentException(
+            "Full initialization requires an approved clean STABLE .fluxpkg.zip (use"
+                + " identity-only mode for identity/SSH setup alone).");
+      }
+      if (!Files.isRegularFile(stablePackageZip)) {
+        throw new IOException("STABLE package not found: " + stablePackageZip);
+      }
+      FluxContracts.PackageManifest manifest =
+          PackageDeployer.validatePackageArchiveLocally(
+              stablePackageZip, recoveryOps.controllerPlatform());
+      if (!"STABLE".equalsIgnoreCase(manifest.channel()) || manifest.gitDirty()) {
+        throw new IllegalArgumentException(
+            "Full initialization requires a clean STABLE package (got channel="
+                + manifest.channel()
+                + ", gitDirty="
+                + manifest.gitDirty()
+                + ").");
+      }
+    } else if (stablePackageZip != null) {
+      throw new IllegalArgumentException(
+          "Identity-only setup cannot be combined with a robot package.");
+    }
+
     int totalSteps = (stablePackageZip != null) ? 6 : 5;
     int step = 0;
 
     boolean sshKeyInstalled = false;
     boolean usedInteractive = false;
+    String preSerial = "";
+    boolean beforeWriteRan = false;
+    boolean reachableBeforeKey = recoveryOps.isReachable();
+    if (reachableBeforeKey) {
+      recoveryOps.assertRobotDisabledForTransfer("bootstrapRoboRio:" + robotId);
+      preSerial = readSerialQuietly(recoveryOps);
+      assertSerialAndOwnershipBeforeWrite(
+          robotId,
+          preSerial,
+          allowSerialReplacement,
+          expectedHardwareSerial,
+          recoveryOps,
+          deployer,
+          forceDeploy);
+      if (beforeWrite != null) {
+        beforeWrite.run(recoveryOps);
+        beforeWriteRan = true;
+      }
+    }
+
     step++;
     if (!skipSshKey) {
       emit.accept(
@@ -163,7 +309,7 @@ public final class RobotBootstrapper {
       Path keyPath = sshPrivateKeyPath != null ? sshPrivateKeyPath : defaultEd25519KeyPath();
       String pubKey =
           RobotFileOps.validateSshPublicKeyLine(keyInstaller.ensureLocalEd25519PublicKey(keyPath));
-      if (recoveryOps.isReachable()) {
+      if (reachableBeforeKey) {
         recoveryOps.installSshPublicKey(pubKey);
         emit.accept("    SSH key verified.");
       } else {
@@ -200,80 +346,187 @@ public final class RobotBootstrapper {
       emit.accept("[" + step + "/" + totalSteps + "] Skipping SSH key setup (--skip-ssh-key).");
     }
 
-    step++;
-    emit.accept(
-        "["
-            + step
-            + "/"
-            + totalSteps
-            + "] Writing "
-            + FluxContracts.ROBOT_IDENTITY_FILENAME
-            + " = "
-            + robotId
-            + "...");
-    recoveryOps.assertRobotDisabledForTransfer("bootstrapRoboRio:" + robotId);
-    recoveryOps.writeRemoteText(FluxContracts.ROBOT_IDENTITY_FILENAME, robotId + "\n");
-    emitStep.accept(
-        RobotSetupStateStore.SetupStep.IDENTITY_WRITTEN,
-        "Wrote " + FluxContracts.ROBOT_IDENTITY_FILENAME + " = " + robotId);
+    if (!reachableBeforeKey) {
+      recoveryOps.assertRobotDisabledForTransfer("bootstrapRoboRio:" + robotId);
+      preSerial = readSerialQuietly(recoveryOps);
+      assertSerialAndOwnershipBeforeWrite(
+          robotId,
+          preSerial,
+          allowSerialReplacement,
+          expectedHardwareSerial,
+          recoveryOps,
+          deployer,
+          forceDeploy);
+    }
+    if (beforeWrite != null && !beforeWriteRan) {
+      beforeWrite.run(recoveryOps);
+    }
 
     step++;
-    emit.accept("[" + step + "/" + totalSteps + "] Restarting robot code...");
-    recoveryOps.restartRobotCode();
-    emitStep.accept(RobotSetupStateStore.SetupStep.RESTARTED, "Restarted robot code.");
+    String existingIdRaw = recoveryOps.readRemoteText(FluxContracts.ROBOT_IDENTITY_FILENAME);
+    String existingId =
+        existingIdRaw != null ? existingIdRaw.replace("\uFEFF", "").replace("\0", "").trim() : "";
+    boolean identityChanged = !robotId.equals(existingId);
+    if (identityChanged) {
+      emit.accept(
+          "["
+              + step
+              + "/"
+              + totalSteps
+              + "] Writing "
+              + FluxContracts.ROBOT_IDENTITY_FILENAME
+              + " = "
+              + robotId
+              + "...");
+      recoveryOps.assertRobotDisabledForTransfer("bootstrapRoboRio:" + robotId);
+      recoveryOps.writeRemoteText(FluxContracts.ROBOT_IDENTITY_FILENAME, robotId + "\n");
+      emitStep.accept(
+          RobotSetupStateStore.SetupStep.IDENTITY_WRITTEN,
+          "Wrote " + FluxContracts.ROBOT_IDENTITY_FILENAME + " = " + robotId);
+    } else {
+      emit.accept(
+          "["
+              + step
+              + "/"
+              + totalSteps
+              + "] "
+              + FluxContracts.ROBOT_IDENTITY_FILENAME
+              + " already matches "
+              + robotId
+              + ".");
+      emitStep.accept(
+          RobotSetupStateStore.SetupStep.IDENTITY_WRITTEN,
+          FluxContracts.ROBOT_IDENTITY_FILENAME + " already set to " + robotId);
+    }
 
-    step++;
-    emit.accept(
-        "["
-            + step
-            + "/"
-            + totalSteps
-            + "] Waiting up to "
-            + Math.max(1L, heartbeatWaitMs / 1_000L)
-            + "s for "
-            + robotId
-            + " DISABLED heartbeat...");
-    boolean heartbeatConfirmed = waitForMatchingDisabledHeartbeat(recoveryOps, robotId, emit);
-    emit.accept(
-        heartbeatConfirmed
-            ? "    Heartbeat confirmed DISABLED (" + robotId + ")."
-            : "    Heartbeat not confirmed yet"
-                + (stablePackageZip != null ? " — continuing to deploy STABLE package." : "."));
-
+    boolean heartbeatConfirmed = false;
+    String verificationDetail = "";
     DeployStamp seededStamp = null;
+    boolean stablePromoted = false;
+
     if (stablePackageZip != null) {
+      step++;
+      emit.accept(
+          "[" + step + "/" + totalSteps + "] Deferring restart to single STABLE package deploy...");
       step++;
       emit.accept(
           "["
               + step
               + "/"
               + totalSteps
-              + "] Deploying & seeding STABLE package "
+              + "] Waiting for STABLE package install before verifying new robot instance...");
+      step++;
+      emit.accept(
+          "["
+              + step
+              + "/"
+              + totalSteps
+              + "] Deploying & verifying STABLE package "
               + stablePackageZip.getFileName()
               + "...");
       Objects.requireNonNull(deployer, "deployer must not be null when --package is provided");
-      seededStamp = deployer.deployPackage(stablePackageZip, recoveryOps, forceDeploy);
+      DeployStamp deployedStamp =
+          deployer.deployPackage(stablePackageZip, recoveryOps, forceDeploy, robotId);
       emitStep.accept(
-          RobotSetupStateStore.SetupStep.STABLE_SEEDED,
-          "Seeded " + seededStamp.packageName() + " git=" + seededStamp.gitSha());
+          RobotSetupStateStore.SetupStep.RESTARTED,
+          "Deployed " + deployedStamp.packageName() + " and restarted robot code.");
       String restartWarn = deployer.getLastDeployRestartWarning();
       if (restartWarn != null && !restartWarn.isBlank()) {
         emit.accept("    WARNING: " + restartWarn);
         heartbeatConfirmed = false;
+        verificationDetail = restartWarn;
+      } else if (!deployer.didLastDeployPromoteStable()) {
+        verificationDetail =
+            "STABLE recovery copy (jars/prev_stable) was not verified and promoted.";
+        emit.accept("    WARNING: " + verificationDetail);
+        heartbeatConfirmed = false;
       } else {
-        emit.accept("    Waiting for " + robotId + " DISABLED heartbeat after package restart...");
-        boolean hbOk =
-            waitForMatchingDisabledHeartbeat(
+        PostRestartVerifier.VerificationResult v =
+            PostRestartVerifier.verify(
                 recoveryOps,
-                robotId,
+                PostRestartVerifier.Expectation.forRestore(robotId, deployedStamp),
+                Math.min(heartbeatWaitMs, 5_000L),
+                pollIntervalMs,
                 deployer.getLastPreRestartSample(),
-                deployer.getLastPreRestartClockMs(),
-                emit);
-        boolean needsStable = deployer.didLastDeployRequireStablePromotion();
-        heartbeatConfirmed = hbOk && (!needsStable || deployer.didLastDeployPromoteStable());
-        if (hbOk && needsStable && !deployer.didLastDeployPromoteStable()) {
-          emit.accept("    WARNING: Heartbeat returned, but jars/prev_stable was not promoted.");
+                deployer.getLastPreRestartClockMs());
+        if (v.isVerified()) {
+          seededStamp = deployedStamp;
+          stablePromoted = true;
+          heartbeatConfirmed = true;
+          emitStep.accept(
+              RobotSetupStateStore.SetupStep.STABLE_SEEDED,
+              "Verified & seeded "
+                  + seededStamp.packageName()
+                  + " git="
+                  + seededStamp.gitSha()
+                  + " into jars/prev_stable.");
+          emit.accept("    " + v.summary());
+        } else {
+          heartbeatConfirmed = false;
+          verificationDetail = v.summary();
+          emit.accept("    WARNING: " + v.summary());
         }
+      }
+    } else {
+      RobotHeartbeatGuard.HeartbeatSample preSample = null;
+      try {
+        preSample = recoveryOps.readRobotStateHeartbeatSample();
+      } catch (IOException ignored) {
+      }
+      long preClockMs = recoveryOps.clockMs().getAsLong();
+      boolean alreadyFreshMatch =
+          !identityChanged
+              && new PostRestartVerifier.FreshnessTracker(null, 0L)
+                      .checkFreshDisabled(preSample, preClockMs, false)
+                  == null
+              && preSample != null
+              && preSample.status() != null
+              && robotId.equalsIgnoreCase(preSample.status().robotId());
+      if (alreadyFreshMatch) {
+        step++;
+        emit.accept(
+            "["
+                + step
+                + "/"
+                + totalSteps
+                + "] Identity and fresh DISABLED heartbeat already match; skipping restart.");
+        emitStep.accept(
+            RobotSetupStateStore.SetupStep.RESTARTED,
+            "Skipped restart (identity and fresh DISABLED heartbeat already match).");
+        step++;
+        emit.accept(
+            "["
+                + step
+                + "/"
+                + totalSteps
+                + "] Heartbeat already confirmed DISABLED ("
+                + robotId
+                + ").");
+        heartbeatConfirmed = true;
+      } else {
+        step++;
+        emit.accept("[" + step + "/" + totalSteps + "] Restarting robot code...");
+        recoveryOps.restartRobotCode();
+        emitStep.accept(RobotSetupStateStore.SetupStep.RESTARTED, "Restarted robot code.");
+        step++;
+        emit.accept(
+            "["
+                + step
+                + "/"
+                + totalSteps
+                + "] Waiting up to "
+                + Math.max(1L, heartbeatWaitMs / 1_000L)
+                + "s for new "
+                + robotId
+                + " DISABLED JVM heartbeat...");
+        String waitErr =
+            waitForMatchingDisabledHeartbeat(recoveryOps, robotId, preSample, preClockMs, emit);
+        heartbeatConfirmed = waitErr == null;
+        verificationDetail = waitErr != null ? waitErr : "";
+        emit.accept(
+            heartbeatConfirmed
+                ? "    Heartbeat confirmed DISABLED (" + robotId + ")."
+                : "    WARNING: " + verificationDetail);
       }
     }
 
@@ -286,10 +539,9 @@ public final class RobotBootstrapper {
     step++;
     emit.accept(
         "[" + step + "/" + totalSteps + "] Reading hardware serial and final robot status...");
-    String hardwareSerial = "";
-    try {
-      hardwareSerial = recoveryOps.readHardwareSerial();
-    } catch (IOException ignored) {
+    String hardwareSerial = readSerialQuietly(recoveryOps);
+    if (hardwareSerial.isEmpty()) {
+      hardwareSerial = preSerial;
     }
     RobotCodeStatus status = PackageDeployer.inspectRobotCode(recoveryOps);
     return new BootstrapResult(
@@ -300,15 +552,45 @@ public final class RobotBootstrapper {
         hardwareSerial,
         heartbeatConfirmed,
         seededStamp,
-        status);
+        status,
+        stablePromoted,
+        verificationDetail);
   }
 
-  private boolean waitForMatchingDisabledHeartbeat(
-      RobotFileOps robot, String expectedRobotId, Consumer<String> emit) {
-    return waitForMatchingDisabledHeartbeat(robot, expectedRobotId, null, 0L, emit);
+  private static String readSerialQuietly(RobotFileOps robot) {
+    try {
+      String s = robot.readHardwareSerial();
+      return s != null ? s : "";
+    } catch (IOException ignored) {
+      return "";
+    }
   }
 
-  private boolean waitForMatchingDisabledHeartbeat(
+  private static void assertSerialAndOwnershipBeforeWrite(
+      String robotId,
+      String observedSerial,
+      boolean allowSerialReplacement,
+      String expectedHardwareSerial,
+      RobotFileOps recoveryOps,
+      PackageDeployer deployer,
+      boolean forceDeploy)
+      throws IOException {
+    String serialErr =
+        RobotSetupStateStore.checkHardwareSerial(
+            robotId, observedSerial, allowSerialReplacement, expectedHardwareSerial);
+    if (serialErr != null) {
+      throw new IllegalStateException(serialErr);
+    }
+    if (deployer != null) {
+      var ownerErr =
+          PackageDeployer.checkDeployOwnership(recoveryOps, deployer.laptopId(), forceDeploy);
+      if (ownerErr.isPresent()) {
+        throw new IllegalStateException(ownerErr.get());
+      }
+    }
+  }
+
+  private String waitForMatchingDisabledHeartbeat(
       RobotFileOps robot,
       String expectedRobotId,
       RobotHeartbeatGuard.HeartbeatSample preRestartSample,
@@ -319,20 +601,30 @@ public final class RobotBootstrapper {
     long nextReportMs = 2_000L;
     PostRestartVerifier.FreshnessTracker tracker =
         new PostRestartVerifier.FreshnessTracker(preRestartSample, preRestartClockMs);
+    String lastReason = "no fresh DISABLED heartbeat after restart";
     while (true) {
       try {
         RobotHeartbeatGuard.HeartbeatSample sample = robot.readRobotStateHeartbeatSample();
         HeartbeatStatus hb = sample != null ? sample.status() : null;
-        if (tracker.checkFreshDisabled(sample, robot.clockMs().getAsLong(), true) == null
-            && hb != null
-            && expectedRobotId.equalsIgnoreCase(hb.robotId())) {
-          return true;
+        String err = tracker.checkFreshDisabled(sample, robot.clockMs().getAsLong(), true);
+        if (err != null) {
+          lastReason = err;
+        } else if (hb == null || !expectedRobotId.equalsIgnoreCase(hb.robotId())) {
+          lastReason =
+              "expected robot "
+                  + expectedRobotId
+                  + " but saw "
+                  + (hb != null ? hb.robotId() : "ABSENT");
+        } else {
+          return null;
         }
-      } catch (IOException ignored) {
+      } catch (IOException ioEx) {
+        lastReason =
+            ioEx.getMessage() != null ? ioEx.getMessage() : ioEx.getClass().getSimpleName();
       }
       long nowNs = System.nanoTime();
       if (nowNs >= deadlineNs) {
-        return false;
+        return lastReason;
       }
       long elapsedMs = TimeUnit.NANOSECONDS.toMillis(nowNs - startNs);
       if (elapsedMs >= nextReportMs) {
@@ -343,7 +635,7 @@ public final class RobotBootstrapper {
         Thread.sleep(pollIntervalMs);
       } catch (InterruptedException ie) {
         Thread.currentThread().interrupt();
-        return false;
+        return "interrupted while waiting for heartbeat";
       }
     }
   }

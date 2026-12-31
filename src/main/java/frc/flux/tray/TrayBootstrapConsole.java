@@ -45,6 +45,19 @@ final class TrayBootstrapConsole {
       String platform,
       Path stablePackageZip,
       Path stateDir) {
+    return buildBootstrapArgs(
+        jarPath, robotId, host, platform, stablePackageZip, stateDir, false, false);
+  }
+
+  static List<String> buildBootstrapArgs(
+      Path jarPath,
+      String robotId,
+      String host,
+      String platform,
+      Path stablePackageZip,
+      Path stateDir,
+      boolean identityOnly,
+      boolean allowSerialReplacement) {
     Objects.requireNonNull(jarPath, "jarPath must not be null");
     String normalizedId = RobotBootstrapper.normalizeAndValidateRobotId(robotId);
     List<String> args = new ArrayList<>();
@@ -61,9 +74,14 @@ final class TrayBootstrapConsole {
       args.add(trimmedHost);
     }
     args.add("systemcore-2027".equalsIgnoreCase(platform) ? "--systemcore" : "--roborio");
-    if (stablePackageZip != null && !stablePackageZip.toString().isBlank()) {
+    if (identityOnly) {
+      args.add("--identity-only");
+    } else if (stablePackageZip != null && !stablePackageZip.toString().isBlank()) {
       args.add("--package");
       args.add(stablePackageZip.toAbsolutePath().toString());
+    }
+    if (allowSerialReplacement) {
+      args.add("--allow-serial-replacement");
     }
     if (stateDir != null && !stateDir.toString().isBlank()) {
       args.add("--state-dir");
@@ -91,8 +109,30 @@ final class TrayBootstrapConsole {
       String platform,
       Path stablePackageZip,
       Path stateDir) {
+    return formatDisplayCommand(
+        javaExe, jarPath, robotId, host, platform, stablePackageZip, stateDir, false, false);
+  }
+
+  static String formatDisplayCommand(
+      Path javaExe,
+      Path jarPath,
+      String robotId,
+      String host,
+      String platform,
+      Path stablePackageZip,
+      Path stateDir,
+      boolean identityOnly,
+      boolean allowSerialReplacement) {
     List<String> args =
-        buildBootstrapArgs(jarPath, robotId, host, platform, stablePackageZip, stateDir);
+        buildBootstrapArgs(
+            jarPath,
+            robotId,
+            host,
+            platform,
+            stablePackageZip,
+            stateDir,
+            identityOnly,
+            allowSerialReplacement);
     StringBuilder sb = new StringBuilder();
     sb.append(quoteForDisplay(javaExe.toString()));
     for (String arg : args) {
@@ -145,15 +185,37 @@ final class TrayBootstrapConsole {
       Path stablePackageZip,
       Path stateDir)
       throws IOException {
+    return launchInWindowsConsole(
+        jarPath, robotId, host, platform, stablePackageZip, stateDir, false, false);
+  }
+
+  static Process launchInWindowsConsole(
+      Path jarPath,
+      String robotId,
+      String host,
+      String platform,
+      Path stablePackageZip,
+      Path stateDir,
+      boolean identityOnly,
+      boolean allowSerialReplacement)
+      throws IOException {
     if (!isWindows()) {
       throw new UnsupportedOperationException("Visible console launch is only wired for Windows.");
     }
-    if (stablePackageZip != null && !Files.isRegularFile(stablePackageZip)) {
+    if (!identityOnly && stablePackageZip != null && !Files.isRegularFile(stablePackageZip)) {
       throw new IOException("STABLE package not found: " + stablePackageZip);
     }
     Path javaExe = UpdateSwapLauncher.resolveJavaExecutable(false);
     List<String> args =
-        buildBootstrapArgs(jarPath, robotId, host, platform, stablePackageZip, stateDir);
+        buildBootstrapArgs(
+            jarPath,
+            robotId,
+            host,
+            platform,
+            stablePackageZip,
+            stateDir,
+            identityOnly,
+            allowSerialReplacement);
     Path tempDir = Files.createTempDirectory("fluxtray-init-");
     Path runScript = tempDir.resolve("run-bootstrap.cmd");
     Path launchScript = tempDir.resolve("launch-bootstrap.cmd");

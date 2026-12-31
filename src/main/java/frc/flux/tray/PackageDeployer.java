@@ -259,6 +259,8 @@ public final class PackageDeployer {
     boolean preRestartCaptured;
     RobotHeartbeatGuard.HeartbeatSample preRestartSample;
     long preRestartClockMs;
+    long preRestartRemoteEpochSec = -1L;
+    String expectedDeploySha;
     String configWarning = "";
     List<String> differingCsvs = List.of();
     DeployStamp stamp;
@@ -291,6 +293,36 @@ public final class PackageDeployer {
     this.lockout = Objects.requireNonNull(lockout, "lockout must not be null");
     this.laptopId = laptopId != null ? laptopId : "ds-laptop";
     this.clockMs = Objects.requireNonNull(clockMs, "clockMs must not be null");
+  }
+
+  String laptopId() {
+    return laptopId;
+  }
+
+  /**
+   * Checks whether the connected controller's {@code deploy-stamp.json} belongs to a different
+   * laptop without performing any remote write. Returns an {@code OVERWRITE GUARD} message on
+   * conflict, or empty when clear (or when {@code forceOverwrite} is set).
+   */
+  static Optional<String> checkDeployOwnership(
+      RobotFileOps robot, String laptopId, boolean forceOverwrite) throws IOException {
+    if (forceOverwrite || laptopId == null || laptopId.isBlank()) {
+      return Optional.empty();
+    }
+    DeployStamp existing = DeployStamp.fromJson(robot.readRemoteText(REMOTE_DEPLOY_STAMP_PATH));
+    if (existing != null
+        && !existing.deployedByLaptop().isEmpty()
+        && !existing.deployedByLaptop().equalsIgnoreCase(laptopId)) {
+      return Optional.of(
+          "OVERWRITE GUARD: Robot currently holds package '"
+              + existing.packageName()
+              + "' (git="
+              + existing.gitSha()
+              + ") deployed by '"
+              + existing.deployedByLaptop()
+              + "'. Pass forceOverwrite=true to override.");
+    }
+    return Optional.empty();
   }
 
   public static String parseJarPathFromRobotCommand(String robotCommandContent) {
@@ -396,6 +428,27 @@ public final class PackageDeployer {
       if (activeJarSha == null || activeJarSha.isBlank()) {
         return false;
       }
+      String liveDeploySha = robot.remoteDirectorySha256("deploy");
+      if (liveDeploySha == null || liveDeploySha.isBlank()) {
+        return false;
+      }
+      String metaErr =
+          PostRestartVerifier.verifyBootRunMeta(
+              robot,
+              new PostRestartVerifier.Expectation(
+                  null,
+                  stamp.packageName(),
+                  stamp.gitSha(),
+                  stamp.configSha(),
+                  "STABLE",
+                  null,
+                  null,
+                  false,
+                  true),
+              -1L);
+      if (metaErr != null) {
+        return false;
+      }
       if (!robot.copyRemoteDirectory("deploy", "jars/prev_stable_deploy")) {
         throw new IOException("Failed to snapshot deploy/ into jars/prev_stable_deploy.");
       }
@@ -412,6 +465,20 @@ public final class PackageDeployer {
               : stamp.configSha();
       if (cfgSha != null && !cfgSha.isBlank()) {
         robot.writeRemoteText(ConfigSwitcher.LAST_STABLE_CONFIG_SHA_FILE, cfgSha + "\n");
+      }
+      boolean hasParams = robot.remoteFileExists("deploy/configs/parameters.csv");
+      String recErr =
+          verifyRecoveryCopy(
+              robot,
+              activeJarSha,
+              liveDeploySha,
+              stamp.packageName(),
+              stamp.gitSha(),
+              stamp.configSha(),
+              cfgSha,
+              hasParams);
+      if (recErr != null) {
+        return false;
       }
       lastStablePromoted = true;
       return true;
@@ -432,6 +499,15 @@ public final class PackageDeployer {
    */
   public synchronized DeployStamp deployPackage(
       Path fluxPkgZip, RobotFileOps robot, boolean forceOverwriteOtherLaptop) throws IOException {
+    return deployPackage(fluxPkgZip, robot, forceOverwriteOtherLaptop, null);
+  }
+
+  synchronized DeployStamp deployPackage(
+      Path fluxPkgZip,
+      RobotFileOps robot,
+      boolean forceOverwriteOtherLaptop,
+      String expectedRobotId)
+      throws IOException {
     lastDeployConfigWarning = "";
     lastDeployRestartWarning = "";
     lastDeployDifferingCsvs = List.of();
@@ -460,19 +536,10 @@ public final class PackageDeployer {
       boolean resumingSamePackage = progress != null && pkgSha256.equals(progress.packageSha256);
 
       if (!resumingSamePackage || (!progress.jarUploaded && !progress.deploySwapped)) {
-        DeployStamp existing = DeployStamp.fromJson(robot.readRemoteText(REMOTE_DEPLOY_STAMP_PATH));
-        if (existing != null
-            && !existing.deployedByLaptop().isEmpty()
-            && !existing.deployedByLaptop().equalsIgnoreCase(laptopId)
-            && !forceOverwriteOtherLaptop) {
-          throw new IllegalStateException(
-              "OVERWRITE GUARD: Robot currently holds package '"
-                  + existing.packageName()
-                  + "' (git="
-                  + existing.gitSha()
-                  + ") deployed by '"
-                  + existing.deployedByLaptop()
-                  + "'. Pass forceOverwrite=true to override.");
+        Optional<String> ownerErr =
+            checkDeployOwnership(robot, laptopId, forceOverwriteOtherLaptop);
+        if (ownerErr.isPresent()) {
+          throw new IllegalStateException(ownerErr.get());
         }
       }
 
@@ -558,6 +625,7 @@ public final class PackageDeployer {
             deployDir.resolve(FluxContracts.DEPLOY_STAMP_FILENAME),
             newStamp.toJson(),
             StandardCharsets.UTF_8);
+        progress.expectedDeploySha = RobotFileOps.localDirectorySha256(deployDir);
         try {
           robot.replaceRemoteDirectoryAtomic(deployDir, "deploy");
           progress.deploySwapped = true;
@@ -589,6 +657,10 @@ public final class PackageDeployer {
       if (!progress.restarted && !progress.preRestartCaptured) {
         progress.preRestartClockMs = clockMs.getAsLong();
         progress.preRestartSample = robot.readRobotStateHeartbeatSample();
+        progress.preRestartRemoteEpochSec =
+            (progress.preRestartSample != null && progress.preRestartSample.remoteEpochSec() > 0L)
+                ? progress.preRestartSample.remoteEpochSec()
+                : -1L;
         progress.preRestartCaptured = true;
       }
       lastPreRestartSample = progress.preRestartSample;
@@ -599,15 +671,19 @@ public final class PackageDeployer {
         progress.restarted = true;
       }
 
-      // UT-05: promote jars/prev_stable.* only after restart returns a fresh DISABLED heartbeat.
+      // UT-05: promote jars/prev_stable.* only after a new JVM instance reports DISABLED with the
+      // expected build/settings, and read back the recovery copy before marking promoted.
       if (cleanStable && !progress.stableSnapshotSaved) {
-        boolean freshDisabled = waitForFreshDisabledHeartbeat(robot, progress);
-        if (!freshDisabled) {
+        String verifyErr =
+            waitForFreshVerifiedPackage(
+                robot, progress, activeJarTarget, incomingJarSha, expectedRobotId);
+        if (verifyErr != null) {
           String warn =
               "Deployed STABLE package '"
                   + manifest.packageName()
-                  + "' but did not observe a fresh DISABLED heartbeat after restart;"
-                  + " jars/prev_stable was left untouched.";
+                  + "' but did not observe a verified restart ("
+                  + verifyErr
+                  + "); jars/prev_stable was left untouched.";
           lastDeployRestartWarning = warn;
           System.err.println("WARNING: " + warn);
         } else {
@@ -623,12 +699,39 @@ public final class PackageDeployer {
             }
           }
           Path pkgConfigsDir = tempExtract.resolve("deploy").resolve("configs");
-          if (Files.isRegularFile(pkgConfigsDir.resolve("parameters.csv"))) {
-            String stableCfgSha = new FluxFig(pkgConfigsDir).getConfigSha256();
+          boolean hasParams = Files.isRegularFile(pkgConfigsDir.resolve("parameters.csv"));
+          String stableCfgSha = null;
+          if (hasParams) {
+            stableCfgSha = new FluxFig(pkgConfigsDir).getConfigSha256();
             robot.writeRemoteText(ConfigSwitcher.LAST_STABLE_CONFIG_SHA_FILE, stableCfgSha + "\n");
           }
-          progress.stableSnapshotSaved = true;
-          lastStablePromoted = true;
+          String expectedDeploySha =
+              progress.expectedDeploySha != null
+                  ? progress.expectedDeploySha
+                  : robot.remoteDirectorySha256("deploy");
+          String recErr =
+              verifyRecoveryCopy(
+                  robot,
+                  incomingJarSha,
+                  expectedDeploySha,
+                  manifest.packageName(),
+                  manifest.gitSha(),
+                  manifest.configSha(),
+                  stableCfgSha,
+                  hasParams);
+          if (recErr != null) {
+            String warn =
+                "Deployed STABLE package '"
+                    + manifest.packageName()
+                    + "' but recovery copy verification failed ("
+                    + recErr
+                    + "); jars/prev_stable was not verified.";
+            lastDeployRestartWarning = warn;
+            System.err.println("WARNING: " + warn);
+          } else {
+            progress.stableSnapshotSaved = true;
+            lastStablePromoted = true;
+          }
         }
       }
 
@@ -639,7 +742,12 @@ public final class PackageDeployer {
     }
   }
 
-  private boolean waitForFreshDisabledHeartbeat(RobotFileOps robot, InProgressDeploy progress)
+  private String waitForFreshVerifiedPackage(
+      RobotFileOps robot,
+      InProgressDeploy progress,
+      String activeJarTarget,
+      String expectedJarSha,
+      String expectedRobotId)
       throws IOException {
     long timeoutMs = stablePromoteTimeoutMs;
     long pollMs = stablePromotePollMs;
@@ -647,7 +755,10 @@ public final class PackageDeployer {
     PostRestartVerifier.FreshnessTracker tracker =
         new PostRestartVerifier.FreshnessTracker(
             progress.preRestartSample, progress.preRestartClockMs);
+    PostRestartVerifier.Expectation exp =
+        PostRestartVerifier.Expectation.forPackage(progress.stamp, expectedRobotId);
     IOException lastIoEx = null;
+    String lastReason = "no fresh DISABLED heartbeat after restart";
 
     while (true) {
       long nowMs = clockMs.getAsLong();
@@ -655,27 +766,117 @@ public final class PackageDeployer {
       try {
         RobotHeartbeatGuard.HeartbeatSample sample = robot.readRobotStateHeartbeatSample();
         lastIoEx = null;
-        if (tracker.checkFreshDisabled(sample, nowMs, true) == null) {
-          return true;
+        String freshErr = tracker.checkFreshDisabled(sample, nowMs, true);
+        if (freshErr != null) {
+          lastReason = freshErr;
+          shortPollNext = tracker.samePidPostFloorRecorded;
+        } else {
+          List<String> errs = new ArrayList<>();
+          RobotFileOps.HeartbeatStatus hb = sample != null ? sample.status() : null;
+          if (expectedRobotId != null && FluxContracts.isKnownRobotId(expectedRobotId)) {
+            String obsId = hb != null && hb.robotId() != null ? hb.robotId().trim() : "";
+            if (!expectedRobotId.equalsIgnoreCase(obsId)) {
+              errs.add("heartbeat robotId is '" + obsId + "' (expected " + expectedRobotId + ")");
+            }
+          }
+          String liveJarSha = robot.remoteFileSha256(activeJarTarget);
+          if (liveJarSha == null || !liveJarSha.equalsIgnoreCase(expectedJarSha)) {
+            errs.add("active JAR SHA-256 mismatch on controller");
+          }
+          if (progress.expectedDeploySha != null) {
+            String liveDeploySha = robot.remoteDirectorySha256("deploy");
+            if (!progress.expectedDeploySha.equalsIgnoreCase(liveDeploySha)) {
+              errs.add("active deploy/ SHA-256 mismatch on controller");
+            }
+          }
+          DeployStamp liveStamp =
+              DeployStamp.fromJson(robot.readRemoteText(REMOTE_DEPLOY_STAMP_PATH));
+          if (liveStamp == null
+              || !progress.stamp.packageName().equals(liveStamp.packageName())
+              || !progress.stamp.gitSha().equalsIgnoreCase(liveStamp.gitSha())
+              || !progress.stamp.configSha().equalsIgnoreCase(liveStamp.configSha())
+              || !"STABLE".equalsIgnoreCase(liveStamp.channel())) {
+            errs.add("deploy-stamp.json mismatch after restart");
+          }
+          String metaErr =
+              PostRestartVerifier.verifyBootRunMeta(robot, exp, progress.preRestartRemoteEpochSec);
+          if (metaErr != null) {
+            errs.add(metaErr);
+          }
+          if (errs.isEmpty()) {
+            return null;
+          }
+          lastReason = String.join("; ", errs);
         }
-        shortPollNext = tracker.samePidPostFloorRecorded;
       } catch (IOException ioEx) {
         lastIoEx = ioEx;
-      } catch (RuntimeException ignored) {
+        lastReason =
+            ioEx.getMessage() != null ? ioEx.getMessage() : ioEx.getClass().getSimpleName();
+      } catch (RuntimeException ex) {
+        lastReason = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
       }
       if (System.nanoTime() >= deadlineNs) {
         if (lastIoEx != null) {
           throw lastIoEx;
         }
-        return false;
+        return lastReason;
       }
       try {
         Thread.sleep(shortPollNext ? Math.min(5L, pollMs) : pollMs);
       } catch (InterruptedException ie) {
         Thread.currentThread().interrupt();
-        return false;
+        return "interrupted while confirming restart";
       }
     }
+  }
+
+  /**
+   * Reads back {@code jars/prev_stable.jar}, {@code jars/prev_stable_deploy/}, its deploy stamp,
+   * {@code parameters.csv}, and {@code last_stable_config_sha.txt}. Returns {@code null} on match.
+   */
+  static String verifyRecoveryCopy(
+      RobotFileOps robot,
+      String expectedJarSha,
+      String expectedDeploySha,
+      String expectedPackageName,
+      String expectedGitSha,
+      String expectedConfigSha,
+      String expectedStableCfgSha,
+      boolean requireParametersCsv)
+      throws IOException {
+    List<String> errs = new ArrayList<>();
+    String prevJarSha = robot.remoteFileSha256("jars/prev_stable.jar");
+    if (prevJarSha == null || !prevJarSha.equalsIgnoreCase(expectedJarSha)) {
+      errs.add("jars/prev_stable.jar missing or SHA-256 mismatch");
+    }
+    if (expectedDeploySha != null && !expectedDeploySha.isBlank()) {
+      String prevDeploySha = robot.remoteDirectorySha256("jars/prev_stable_deploy");
+      if (prevDeploySha == null || !prevDeploySha.equalsIgnoreCase(expectedDeploySha)) {
+        errs.add("jars/prev_stable_deploy SHA-256 mismatch");
+      }
+    }
+    DeployStamp prevStamp =
+        DeployStamp.fromJson(
+            robot.readRemoteText("jars/prev_stable_deploy/" + FluxContracts.DEPLOY_STAMP_FILENAME));
+    if (prevStamp == null
+        || !expectedPackageName.equals(prevStamp.packageName())
+        || !expectedGitSha.equalsIgnoreCase(prevStamp.gitSha())
+        || !expectedConfigSha.equalsIgnoreCase(prevStamp.configSha())
+        || !"STABLE".equalsIgnoreCase(prevStamp.channel())) {
+      errs.add("jars/prev_stable_deploy/deploy-stamp.json missing or mismatch");
+    }
+    if (requireParametersCsv
+        && !robot.remoteFileExists("jars/prev_stable_deploy/configs/parameters.csv")) {
+      errs.add("jars/prev_stable_deploy/configs/parameters.csv missing");
+    }
+    if (expectedStableCfgSha != null && !expectedStableCfgSha.isBlank()) {
+      String rawSha = robot.readRemoteText(ConfigSwitcher.LAST_STABLE_CONFIG_SHA_FILE);
+      String trimmed = rawSha != null ? rawSha.trim() : "";
+      if (!expectedStableCfgSha.equalsIgnoreCase(trimmed)) {
+        errs.add(ConfigSwitcher.LAST_STABLE_CONFIG_SHA_FILE + " mismatch");
+      }
+    }
+    return errs.isEmpty() ? null : String.join("; ", errs);
   }
 
   public synchronized void restoreStable(RobotFileOps robot) throws IOException {

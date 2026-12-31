@@ -442,6 +442,8 @@ public final class TrayUi {
             ? runningJarPath.getParent()
             : hubDir;
     AtomicReference<RobotSetupDialog> setupDialogRef = new AtomicReference<>();
+    String initialSetupRobot = cmd.optionOrNull("--robot");
+    String initialSetupHost = cmd.optionOrNull("--host");
     Runnable openSetupDialog =
         () ->
             runOnEdt(() -> {
@@ -458,6 +460,8 @@ public final class TrayUi {
                       stateDir,
                       defaultStable,
                       defaultBrowseDir,
+                      initialSetupRobot,
+                      initialSetupHost,
                       setAutoDeployPausedUi,
                       controller::recordUserAlert);
               setupDialogRef.set(created);
@@ -528,7 +532,7 @@ public final class TrayUi {
       FluxTrayMain.appendTrayLog(logFile, "WARN", badRepo.getMessage());
       releaseUpdater = new GitHubReleaseUpdater();
     }
-    List<String> relaunchArgs = List.of(rawArgs);
+    List<String> relaunchArgs = stripOneShotTrayArgs(rawArgs);
     Runnable restartTrayForUpdate =
         () -> {
           try {
@@ -682,6 +686,26 @@ public final class TrayUi {
     controller.verifyAppUpdateRelaunchOnStartup();
     LaptopUpdateStateStore.writeRelaunchReadyMarker(
         stateDir, ReleaseVersionHelper.detectCurrentVersion());
+    Path openSetupRequestFile = stateDir.resolve("open-setup.request");
+    if (cmd.hasFlag("--open-setup")) {
+      try {
+        Files.deleteIfExists(openSetupRequestFile);
+      } catch (IOException ignored) {
+      }
+      openSetupDialog.run();
+    }
+    scheduler.scheduleWithFixedDelay(
+        () -> {
+          try {
+            if (Files.deleteIfExists(openSetupRequestFile)) {
+              openSetupDialog.run();
+            }
+          } catch (IOException ignored) {
+          }
+        },
+        2L,
+        2L,
+        TimeUnit.SECONDS);
     FluxTrayMain.appendTrayLog(
         logFile,
         "INFO",
@@ -980,6 +1004,25 @@ public final class TrayUi {
       }
     }
     return null;
+  }
+
+  static List<String> stripOneShotTrayArgs(String[] rawArgs) {
+    if (rawArgs == null || rawArgs.length == 0) {
+      return List.of();
+    }
+    java.util.ArrayList<String> out = new java.util.ArrayList<>(rawArgs.length);
+    for (int i = 0; i < rawArgs.length; i++) {
+      String tok = rawArgs[i];
+      if ("--open-setup".equalsIgnoreCase(tok)) {
+        continue;
+      }
+      if ("--robot".equalsIgnoreCase(tok)) {
+        i++;
+        continue;
+      }
+      out.add(tok);
+    }
+    return List.copyOf(out);
   }
 
   private static String truncate(String text) {

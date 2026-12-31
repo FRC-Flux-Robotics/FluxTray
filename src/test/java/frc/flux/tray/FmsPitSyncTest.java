@@ -261,6 +261,7 @@ final class FmsPitSyncTest {
     AtomicLong clock = new AtomicLong(m1);
 
     MockRobotServer server = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    server.setSimulateRebootOnRestart(true);
     server.setRobotIdentityFile("FUEL");
     server.setRobotStateFile(false, false, "FUEL");
     RobotSafetyLockout lockout = new RobotSafetyLockout();
@@ -433,6 +434,7 @@ final class FmsPitSyncTest {
     long m1 = Instant.parse("2027-03-20T13:00:00Z").toEpochMilli();
     AtomicLong clock = new AtomicLong(m1 + 120_000L);
     MockRobotServer server = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    server.setSimulateRebootOnRestart(true);
     server.setRobotIdentityFile("FUEL");
     server.setRobotStateFile(false, false, "FUEL");
     server.seedSimulatedMatchLogs("2027-03-20_13-00-00", "FUEL", "cafebabe");
@@ -554,6 +556,7 @@ final class FmsPitSyncTest {
     long m1 = Instant.parse("2027-03-20T15:00:00Z").toEpochMilli();
     AtomicLong clock = new AtomicLong(m1);
     MockRobotServer server = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    server.setSimulateRebootOnRestart(true);
     server.setRobotIdentityFile("FUEL");
     server.setRobotStateFile(false, false, "FUEL");
     RobotSafetyLockout lockout = new RobotSafetyLockout();

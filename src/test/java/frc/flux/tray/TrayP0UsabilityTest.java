@@ -445,6 +445,7 @@ final class TrayP0UsabilityTest {
     AtomicLong clock = new AtomicLong(Instant.parse("2027-01-05T16:00:00Z").toEpochMilli());
 
     MockRobotServer server = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    server.setSimulateRebootOnRestart(true);
     server.setRobotIdentityFile("FUEL");
     server.setClock(clock::get);
     server.setRobotStateFile(false, false, "FUEL");
@@ -655,6 +656,7 @@ final class TrayP0UsabilityTest {
     AtomicLong clock = new AtomicLong(Instant.parse("2027-01-05T17:00:00Z").toEpochMilli());
 
     MockRobotServer server = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    server.setSimulateRebootOnRestart(true);
     server.setRobotIdentityFile("FUEL");
     server.setClock(clock::get);
     server.setRobotStateFile(false, false, "FUEL");
@@ -1029,10 +1031,15 @@ final class TrayP0UsabilityTest {
       dwRelaunch.pollOnce(clock.addAndGet(1_000L));
       assertTrue(dwRelaunch.hasUnverifiedDeploy(), "Remains unverified while JVM stays dead");
       assertEquals(restartsAfterDead, server.restartCount(), "No blind redeploy while dead");
-      // Once JVM returns with fresh advancing heartbeat, status-only reconciliation clears it.
+      // Continuing old PID 1234 keeps the deploy unverified; only a fresh JVM boot clears it.
       server.setRobotJvmRunning(true);
       clock.addAndGet(5_000L);
       server.setRobotStateFile(false, false, "FUEL");
+      dwRelaunch.pollOnce(clock.get());
+      assertTrue(
+          dwRelaunch.hasUnverifiedDeploy(),
+          "Continuing old PID 1234 must remain unverified across relaunch");
+      server.simulateBootNow();
       dwRelaunch.pollOnce(clock.get());
       assertTrue(!dwRelaunch.hasUnverifiedDeploy(), "Reconciled once fresh JVM returned");
       assertEquals(restartsAfterDead, server.restartCount(), "Reconciled with zero extra restarts");
