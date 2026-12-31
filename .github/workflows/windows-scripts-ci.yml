@@ -146,6 +146,7 @@ jobs:
           $syncTxt = (Get-Content -LiteralPath $syncFile -Raw).Trim()
           if (-not $syncTxt.StartsWith('[SYNCED]')) { throw "Expected [SYNCED] in sync status file, got: $syncTxt" }
           Write-Host "End-to-end -CheckOnly OK ($syncTxt)"
+          exit 0
 
       - name: Run check-laptop.cmd --check --no-launch
         shell: cmd
@@ -188,6 +189,7 @@ jobs:
             echo Missing bottom Drive report sync line in interactive output!
             exit /b 1
           )
+          exit /b 0
 
       - name: Compile FluxTray with Windows javac @argfile (UT-09 compile check)
         shell: cmd
