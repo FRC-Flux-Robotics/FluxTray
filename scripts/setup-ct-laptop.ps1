@@ -478,7 +478,8 @@ function Get-RunningFluxTrayProcesses {
       $raw = @()
     }
   }
-  $matched = New-Object System.Collections.Generic.List[object]
+  # Avoid @($list) on New-Object List[object] (PowerShell #27558: "Argument types do not match").
+  $matched = @()
   foreach ($p in $raw) {
     if ($null -eq $p) { continue }
     $cl = [string]$p.CommandLine
@@ -486,19 +487,21 @@ function Get-RunningFluxTrayProcesses {
     if ($p.ProcessId -eq $PID) { continue }
     if ($cl -notmatch '(?i)(?:^|[\s"\\/])FluxTray\.jar(?:$|[\s"])') { continue }
     if ($cl -match '(?i)(?:^|\s)--(self-test|version|print-ui-labels|help)(?:$|\s)') { continue }
-    $matched.Add($p) | Out-Null
+    $matched += $p
   }
-  return @($matched)
+  return $matched
 }
 
 function Get-FluxTrayStopBlockReason([string]$StateDirPath, [object[]]$Procs) {
   $pidSet = New-Object "System.Collections.Generic.HashSet[int]"
-  foreach ($p in @($Procs)) {
-    if ($null -eq $p) { continue }
-    $pidSet.Add([int]$p.ProcessId) | Out-Null
-    $cl = [string]$p.CommandLine
-    if ($cl -match '(?i)(?:^|\s)--(deploy|pull-logs|pull|push-configs|switch-[a-z-]+|set-mode|promote-tuning|restore-stable|rollback|sync-pending|bootstrap-roborio|self-update)(?:$|\s)') {
-      return "BUSY:FluxTray CLI operation ($($Matches[1])) is in progress."
+  if ($null -ne $Procs) {
+    foreach ($p in $Procs) {
+      if ($null -eq $p) { continue }
+      $pidSet.Add([int]$p.ProcessId) | Out-Null
+      $cl = [string]$p.CommandLine
+      if ($cl -match '(?i)(?:^|\s)--(deploy|pull-logs|pull|push-configs|switch-[a-z-]+|set-mode|promote-tuning|restore-stable|rollback|sync-pending|bootstrap-roborio|self-update)(?:$|\s)') {
+        return "BUSY:FluxTray CLI operation ($($Matches[1])) is in progress."
+      }
     }
   }
   $statusFile = Join-Path $StateDirPath "tray-runtime-status.txt"
@@ -702,6 +705,7 @@ $savedSharePath = ""
 $exitCode = 1
 
 try {
+  Write-Host "FLUX 10413 Laptop Setup (rev 2026-12-31b)" -ForegroundColor Cyan
   Write-Section "1. Required Tools (Java 17+, OpenSSH & Driver Station)"
 
   $wpilibJdkBin = "C:\Users\Public\wpilib\2026\jdk\bin"
@@ -1209,15 +1213,24 @@ try {
 } catch {
   $script:attemptResult = "FAILED"
   $script:attemptExitCode = "1"
-  $script:attemptSummary = ConvertTo-SanitizedLine $_.Exception.Message
+  $errLine = 0
+  try { $errLine = [int]$_.InvocationInfo.ScriptLineNumber } catch { $errLine = 0 }
+  $errMsg = ConvertTo-SanitizedLine $_.Exception.Message
+  $errDetail = if ($errLine -gt 0) { "$errMsg (line $errLine)" } else { $errMsg }
+  $script:attemptSummary = $errDetail
   $exitCode = 1
   try {
     $errReport = Build-ShareableReportText $modeLabel 1 $warnings.Count
-    $errReport += "`r`nUnexpected Error  : $(ConvertTo-ShareableLine $_.Exception.Message)`r`n"
+    $errReport += "`r`nUnexpected Error  : $(ConvertTo-ShareableLine $errDetail)`r`n"
     $savedSharePath = Write-ShareableReport $errReport
-    if (-not [string]::IsNullOrWhiteSpace($ReportPointerFile)) {
+    if (-not [string]::IsNullOrWhiteSpace($ReportPointerFile) -and -not [string]::IsNullOrWhiteSpace($savedSharePath)) {
       Write-TextAtomic $ReportPointerFile ($savedSharePath + "`n")
     }
+    $pendingChecksDir = Join-Path $StateDir "laptop-checks-pending"
+    $utcStamp = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
+    $shortRunId = $attemptId.Substring([Math]::Max(0, $attemptId.Length - 8))
+    Write-TextAtomic (Join-Path $pendingChecksDir ("{0}_FAIL_{1}.txt" -f $utcStamp, $shortRunId)) $errReport
+    Sync-PendingLaptopChecks $HubDir $resolvedLaptopId $pendingChecksDir | Out-Null
   } catch { }
   $script:attemptFinished = $true
   Record-AttemptPhase "failed" $script:attemptSummary

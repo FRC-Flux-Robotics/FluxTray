@@ -158,6 +158,19 @@ final class TraySetupAndLaptopTest {
         ps1.contains("(Should-RunCheck \"desktop_shortcut\") -and"),
         "PS 5.1 parenthesizes command call before -and");
     assertTrue(
+        ps1.contains("InvocationInfo.ScriptLineNumber"),
+        "Unexpected catch block records ScriptLineNumber for remote triage");
+    java.util.regex.Matcher listDecl =
+        java.util.regex.Pattern.compile(
+                "\\$([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*New-Object[^\\r\\n]*List\\[")
+            .matcher(ps1);
+    while (listDecl.find()) {
+      String varName = listDecl.group(1);
+      assertTrue(
+          !ps1.contains("@($" + varName + ")"),
+          "PowerShell #27558: never wrap New-Object List variable $" + varName + " in @(...)");
+    }
+    assertTrue(
         ps1.contains("Start-Process -FilePath $launchExe -ArgumentList $trayLaunchArgs"),
         "Start-Process passes single pre-quoted string so spaces in My Drive survive PS 5.1");
     assertTrue(
