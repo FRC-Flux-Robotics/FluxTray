@@ -20,12 +20,82 @@ set "EXTRA_FLAGS="
 set "OPT_CHECK=0"
 set "OPT_DEV=0"
 set "OPT_NOLAUNCH=0"
+set "OPT_SKIPROBOT=0"
 set "OPT_LAPTOP_ID="
+set "BUNDLE_DIR="
 set "BATCH_MODE=0"
 
+if exist "%SCRIPT_DIR%bundles\" goto :verify_bundle
+goto :check_ps1
+
+:verify_bundle
+set "VERIFY_PS1=%WORK_DIR%\verify-bundle-%RUN_TAG%.ps1"
+set "BUNDLE_FILE=%WORK_DIR%\bundle-%RUN_TAG%.txt"
+if exist "%BUNDLE_FILE%" del /f /q "%BUNDLE_FILE%" >nul 2>&1
+> "%VERIFY_PS1%" echo $ErrorActionPreference = 'Stop'
+>> "%VERIFY_PS1%" echo $root = $args[0]
+>> "%VERIFY_PS1%" echo $outFile = $args[1]
+>> "%VERIFY_PS1%" echo $dirs = @(Get-ChildItem -LiteralPath $root -Directory -Filter 'v*' -ErrorAction SilentlyContinue)
+>> "%VERIFY_PS1%" echo if ($dirs.Count -eq 0) { exit 0 }
+>> "%VERIFY_PS1%" echo $keys = @()
+>> "%VERIFY_PS1%" echo foreach ($d in $dirs) {
+>> "%VERIFY_PS1%" echo   $k = '000000.000000.000000.0:' + $d.Name
+>> "%VERIFY_PS1%" echo   if ($d.Name -match '^^v(\d+)\.(\d+)\.(\d+)(.*)$') { $rt = '0'; if ([string]::IsNullOrEmpty($matches[4])) { $rt = '1' }; $k = ('{0:D6}.{1:D6}.{2:D6}.{3}:' -f [int]$matches[1],[int]$matches[2],[int]$matches[3],$rt) + $d.Name }
+>> "%VERIFY_PS1%" echo   $keys += $k
+>> "%VERIFY_PS1%" echo }
+>> "%VERIFY_PS1%" echo [Array]::Sort($keys)
+>> "%VERIFY_PS1%" echo [Array]::Reverse($keys)
+>> "%VERIFY_PS1%" echo $topName = $keys[0].Substring($keys[0].IndexOf(':') + 1)
+>> "%VERIFY_PS1%" echo $bDir = [System.IO.Path]::Combine($root, $topName)
+>> "%VERIFY_PS1%" echo foreach ($f in @(Get-ChildItem -LiteralPath $bDir -File -ErrorAction SilentlyContinue)) {
+>> "%VERIFY_PS1%" echo   if ($f.Name -match '\.(part^|tmp^|gdownload^|partial^|crdownload^|download)$') { Write-Host ('Bundle syncing: ' + $f.Name); exit 3 }
+>> "%VERIFY_PS1%" echo }
+>> "%VERIFY_PS1%" echo $mPath = [System.IO.Path]::Combine($bDir, 'bundle-manifest.sha256')
+>> "%VERIFY_PS1%" echo if (-not (Test-Path -LiteralPath $mPath -PathType Leaf)) { Write-Host ('Missing bundle-manifest.sha256 in ' + $topName); exit 3 }
+>> "%VERIFY_PS1%" echo $hasSetup = $false
+>> "%VERIFY_PS1%" echo $count = 0
+>> "%VERIFY_PS1%" echo foreach ($raw in @(Get-Content -LiteralPath $mPath -Encoding UTF8)) {
+>> "%VERIFY_PS1%" echo   $line = ''; if ($null -ne $raw) { $line = $raw.Trim() }
+>> "%VERIFY_PS1%" echo   if ([string]::IsNullOrEmpty($line) -or $line.StartsWith('#')) { continue }
+>> "%VERIFY_PS1%" echo   if ($line -notmatch '^^([0-9a-fA-F]{64})\s+\*?(.+)$') { Write-Host 'Malformed bundle-manifest.sha256'; exit 3 }
+>> "%VERIFY_PS1%" echo   $exp = $matches[1].ToUpperInvariant()
+>> "%VERIFY_PS1%" echo   $rel = $matches[2].Trim()
+>> "%VERIFY_PS1%" echo   if ($rel.Contains('..') -or $rel.Contains('\') -or $rel.Contains('/') -or $rel.Contains(':')) { Write-Host ('Invalid path: ' + $rel); exit 3 }
+>> "%VERIFY_PS1%" echo   $fp = [System.IO.Path]::Combine($bDir, $rel)
+>> "%VERIFY_PS1%" echo   if (-not (Test-Path -LiteralPath $fp -PathType Leaf)) { Write-Host ('Missing file: ' + $rel); exit 3 }
+>> "%VERIFY_PS1%" echo   $act = (Get-FileHash -LiteralPath $fp -Algorithm SHA256).Hash.ToUpperInvariant()
+>> "%VERIFY_PS1%" echo   if ($act -ne $exp) { Write-Host ('Checksum mismatch: ' + $rel); exit 3 }
+>> "%VERIFY_PS1%" echo   if ($rel -ieq 'setup-ct-laptop.ps1') { $hasSetup = $true }
+>> "%VERIFY_PS1%" echo   $count++
+>> "%VERIFY_PS1%" echo }
+>> "%VERIFY_PS1%" echo if ($count -eq 0 -or (-not $hasSetup)) { Write-Host 'Bundle manifest missing setup-ct-laptop.ps1'; exit 3 }
+>> "%VERIFY_PS1%" echo [System.IO.File]::WriteAllText($outFile, $bDir, (New-Object System.Text.UTF8Encoding($false)))
+"%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%VERIFY_PS1%" "%SCRIPT_DIR%bundles" "%BUNDLE_FILE%" <nul
+set "V_RC=%ERRORLEVEL%"
+if exist "%VERIFY_PS1%" del /f /q "%VERIFY_PS1%" >nul 2>&1
+if not "%V_RC%"=="0" goto :bundle_bad
+if exist "%BUNDLE_FILE%" set /p BUNDLE_DIR=<"%BUNDLE_FILE%"
+if exist "%BUNDLE_FILE%" del /f /q "%BUNDLE_FILE%" >nul 2>&1
+if defined BUNDLE_DIR set "PS1=%BUNDLE_DIR%\setup-ct-laptop.ps1"
+goto :check_ps1
+
+:bundle_bad
+if exist "%BUNDLE_FILE%" del /f /q "%BUNDLE_FILE%" >nul 2>&1
+echo ====================================================================
+echo  FLUX 10413 - Start Practice / Check This Laptop
+echo ====================================================================
+echo.
+echo ERROR: Practice bundle is incomplete or mismatched.
+echo Wait for Google Drive to finish syncing, then run Start Practice again.
+echo No installed files were changed.
+echo.
+if "%~1"=="" pause
+endlocal & exit /b 1
+
+:check_ps1
 if not exist "%PS1%" (
   echo ====================================================================
-  echo  FLUX 10413 - Check or Repair This Laptop
+  echo  FLUX 10413 - Start Practice / Check This Laptop
   echo ====================================================================
   echo.
   echo ERROR: Missing setup-ct-laptop.ps1 next to this launcher.
@@ -61,10 +131,16 @@ if /i "%~1"=="--no-launch" (
   shift
   goto :parse_args
 )
+if /i "%~1"=="--skip-robot" (
+  set "OPT_SKIPROBOT=1"
+  set "BATCH_MODE=1"
+  shift
+  goto :parse_args
+)
 if /i "%~1"=="--laptop-id" goto :parse_laptop_id
 if /i "%~1"=="--retry" goto :parse_retry
 echo ERROR: Unknown option: "%~1"
-echo Usage: check-laptop.cmd [--check] [--repair] [--developer] [--no-launch] [--laptop-id id] [--retry id1,id2]
+echo Usage: check-laptop.cmd [--check] [--repair] [--developer] [--no-launch] [--skip-robot] [--laptop-id id] [--retry id1,id2]
 endlocal & exit /b 2
 
 :parse_laptop_id
@@ -113,16 +189,23 @@ if "%OPT_NOLAUNCH%"=="1" (
     set "EXTRA_FLAGS=-NoLaunch"
   )
 )
+if "%OPT_SKIPROBOT%"=="1" (
+  if defined EXTRA_FLAGS (
+    set "EXTRA_FLAGS=%EXTRA_FLAGS% -SkipRobotCheck"
+  ) else (
+    set "EXTRA_FLAGS=-SkipRobotCheck"
+  )
+)
 if "%BATCH_MODE%"=="1" goto :run_checks
 
 :menu
 echo.
 echo ====================================================================
-echo  FLUX 10413 - Check or Repair This Laptop
+echo  FLUX 10413 - Start Practice / Check This Laptop
 echo  (No Java or robot source checkout required)
 echo ====================================================================
 echo.
-echo  [1] Check and repair this laptop (stops/restarts FluxTray - recommended)
+echo  [1] Start Practice - check/repair laptop and inspect robot (recommended)
 echo  [2] Check only (make no changes)
 echo  [3] Developer setup (also clone/update robot source repo)
 echo  [Q] Quit
@@ -158,17 +241,17 @@ if defined OPT_LAPTOP_ID (
   if defined LAST_FAILED (
     echo.
     echo Retrying failed checks: %LAST_FAILED%
-    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -LaptopId "%OPT_LAPTOP_ID%" -OnlyChecks "%LAST_FAILED%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" <nul
+    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -BundleDir "%BUNDLE_DIR%" -LaptopId "%OPT_LAPTOP_ID%" -OnlyChecks "%LAST_FAILED%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" <nul
   ) else (
-    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -LaptopId "%OPT_LAPTOP_ID%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" <nul
+    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -BundleDir "%BUNDLE_DIR%" -LaptopId "%OPT_LAPTOP_ID%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" <nul
   )
 ) else (
   if defined LAST_FAILED (
     echo.
     echo Retrying failed checks: %LAST_FAILED%
-    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -OnlyChecks "%LAST_FAILED%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" <nul
+    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -BundleDir "%BUNDLE_DIR%" -OnlyChecks "%LAST_FAILED%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" <nul
   ) else (
-    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" <nul
+    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -BundleDir "%BUNDLE_DIR%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" <nul
   )
 )
 set "PS_RC=%ERRORLEVEL%"

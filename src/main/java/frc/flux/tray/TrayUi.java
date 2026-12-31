@@ -408,7 +408,7 @@ public final class TrayUi {
               if (TrayDialogs.confirmAction(
                   TrayLabels.DIALOG_RESTORE_FULL_TITLE,
                   "FULL RESTORE: Replace BOTH robot code (prev_stable.jar) AND driving settings"
-                      + " (deploy/configs), then restart robot code (~5 s)?\n\n"
+                      + " (deploy/configs), then restart robot code (~30-60 s)?\n\n"
                       + "To reset driving settings only while keeping current robot code, cancel"
                       + " and choose 'Reset Settings to STABLE'.\n\n"
                       + "Pending logs are backed up first. If backup fails during crash recovery,"
@@ -814,7 +814,7 @@ public final class TrayUi {
                   "Restore "
                       + slot.label()
                       + "?\n\nThe currently active code and deploy/ will be saved to"
-                      + " Slot 1, and robot code will restart (~5 s).",
+                      + " Slot 1, and robot code will restart (~30-60 s).",
                   true)) {
                 controller.submitRollbackToSlot(slot.slot());
               }

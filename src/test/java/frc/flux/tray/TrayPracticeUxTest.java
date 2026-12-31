@@ -203,7 +203,7 @@ final class TrayPracticeUxTest {
         assertTrue(
             switchPreview.contains("Current (active):")
                 && switchPreview.contains("Proposed")
-                && switchPreview.contains("~5 s")
+                && switchPreview.contains("~30-60 s")
                 && switchPreview.contains("Settings only")
                 && switchPreview.contains("Reset Settings to STABLE")
                 && switchPreview.contains("Restore Stable Code and Settings"),
@@ -214,7 +214,7 @@ final class TrayPracticeUxTest {
             resetPreview.contains("Settings reset ONLY")
                 && resetPreview.contains("keeps the currently installed robot code")
                 && resetPreview.contains("Full restore")
-                && resetPreview.contains("~5 s"),
+                && resetPreview.contains("~30-60 s"),
             "Settings reset preview contrasts with full restore: " + resetPreview);
 
         ctrl.submitSwitchToPreset(crawl, FluxFig.Mode.PRODUCTION).get(5, TimeUnit.SECONDS);

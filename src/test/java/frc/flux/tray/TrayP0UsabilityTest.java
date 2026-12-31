@@ -878,6 +878,164 @@ final class TrayP0UsabilityTest {
           1L,
           notes.stream().filter(n -> n.startsWith("WARN|FluxTray Code Folder Empty|")).count(),
           "Strictly 1 empty-folder WARN");
+
+      // PostRestartVerifier must reject dead JVM, stale heartbeat, and blank ROBOT_ID.
+      server.setRobotJvmRunning(false);
+      assertTrue(
+          !PostRestartVerifier.verify(
+                  robot,
+                  PostRestartVerifier.Expectation.forPackage(
+                      new PackageDeployer.DeployStamp(
+                          "EXP_v2", "EXPERIMENTAL", "22222222", sha, "x", 0L),
+                      "FUEL"),
+                  20L,
+                  10L)
+              .isVerified(),
+          "PostRestartVerifier rejects dead JVM even with valid DISABLED file");
+      server.setRobotJvmRunning(true);
+      server.setRobotStateFile(false, false, "FUEL", clock.get() - 60_000L);
+      assertTrue(
+          !PostRestartVerifier.verify(
+                  robot,
+                  PostRestartVerifier.Expectation.forPackage(
+                      new PackageDeployer.DeployStamp(
+                          "EXP_v2", "EXPERIMENTAL", "22222222", sha, "x", 0L),
+                      "FUEL"),
+                  20L,
+                  10L)
+              .isVerified(),
+          "PostRestartVerifier rejects stale 60 s old heartbeat");
+      server.setRobotStateRaw(
+          "STATE=DISABLED\nENABLED=false\nFMS=false\nEPOCH_MS="
+              + clock.get()
+              + "\nROBOT_ID=\nPID=1234\n");
+      assertTrue(
+          !PostRestartVerifier.verify(
+                  robot,
+                  PostRestartVerifier.Expectation.forPackage(
+                      new PackageDeployer.DeployStamp(
+                          "EXP_v2", "EXPERIMENTAL", "22222222", sha, "x", 0L),
+                      "FUEL"),
+                  20L,
+                  10L)
+              .isVerified(),
+          "PostRestartVerifier rejects blank ROBOT_ID when a known robot is expected");
+
+      // Clean STABLE dead restart (no-boot.txt) must yield DEPLOYED_UNVERIFIED (never SUCCESS),
+      // never pollute lastDeployConfigWarning, persist across relaunch, and reconcile status-only.
+      server.setRobotStateFile(false, false, "FUEL");
+      Path pkgV3 =
+          PackageDeployer.createFluxPkgZip(
+              codeDir.resolve("STABLE_v3_roborio-2026_fluxpkg.zip"),
+              new PackageManifest(
+                  "STABLE_v3", "roborio-2026", "STABLE", "33333333", false, sha, "mentor"),
+              writeMinimalJar(temp.resolve("v3.jar"), "V3"),
+              cfg);
+      Files.setLastModifiedTime(pkgV3, FileTime.fromMillis(clock.addAndGet(2_000L)));
+      server.setReachable(false);
+      dw2.onRobotDisconnected();
+      dw2.setApplyMode(ApplyMode.STAGE_CONFIRM);
+      dw2.pollOnce(clock.addAndGet(1_000L));
+      dw2.pollOnce(clock.addAndGet(1_000L));
+      assertTrue(
+          dw2.stagedChange() != null && !dw2.stagedChange().hasConfirmedTarget(),
+          "Disconnected staging leaves target unconfirmed");
+      int restartsBeforeBlocked = server.restartCount();
+      assertEquals(
+          ActionType.NONE,
+          dw2.confirmAndApplyStaged(dw2.stagedChange().contentHash(), clock.get()).action(),
+          "Refuses apply while target robot is unknown");
+      assertEquals(restartsBeforeBlocked, server.restartCount(), "Zero restarts on unknown target");
+      server.setReachable(true);
+      dw2.onRobotConnected();
+      dw2.pollOnce(clock.addAndGet(1_000L));
+      assertTrue(
+          dw2.stagedChange().hasConfirmedTarget()
+              && "FUEL".equals(dw2.stagedChange().targetRobot()),
+          "Reconnecting refreshes staged target robot to FUEL");
+      // Kill JVM on next restart by dropping state file auto-refresh and stopping JVM.
+      AtomicBoolean killJvmNextRestart = new AtomicBoolean(true);
+      RobotTransport deadRestartTransport =
+          (RobotTransport)
+              java.lang.reflect.Proxy.newProxyInstance(
+                  RobotTransport.class.getClassLoader(),
+                  new Class<?>[] {RobotTransport.class},
+                  (proxy, method, args) -> {
+                    Object res = method.invoke(server, args);
+                    if ("exec".equals(method.getName())
+                        && args != null
+                        && args.length > 0
+                        && String.valueOf(args[0]).contains("frcKillRobot")
+                        && killJvmNextRestart.compareAndSet(true, false)) {
+                      server.setRobotJvmRunning(false);
+                      server.setRobotStateFile(false, false, "FUEL", clock.get() - 60_000L);
+                    }
+                    return res;
+                  });
+      RobotFileOps deadOps = new RobotFileOps(deadRestartTransport, lockout, clock::get, false);
+      PackageDeployer deadDeployer = new PackageDeployer(lockout, "ct-1", clock::get);
+      deadDeployer.setStablePromoteVerifyTiming(40L, 10L);
+      Path stateDirDead = temp.resolve("state-dead");
+      DriveWatcher dwDead =
+          new DriveWatcher(
+              codeDir,
+              logsDir,
+              dsDir,
+              deadOps,
+              deadDeployer,
+              pipeline,
+              lockout,
+              sink,
+              stateDirDead,
+              25_000L,
+              null);
+      dwDead.setAttemptJournal(journal);
+      dwDead.setVerificationTimings(40L, 10L);
+      dwDead.pollOnce(clock.addAndGet(1_000L));
+      dwDead.pollOnce(clock.addAndGet(1_000L));
+      assertTrue(
+          dwDead.stagedChange() != null && "FUEL".equals(dwDead.stagedChange().targetRobot()),
+          "Initial staging immediately resolves connected robot FUEL");
+      PollOutcome deadOut =
+          dwDead.confirmAndApplyStaged(
+              dwDead.stagedChange().contentHash(), clock.addAndGet(1_000L));
+      assertEquals(ActionType.DEPLOYED_UNVERIFIED, deadOut.action(), "Dead restart unverified");
+      assertEquals(
+          AttemptResult.INSTALLED_NOT_VERIFIED,
+          journal.listRecentAttempts(1).get(0).result(),
+          "Dead restart never records SUCCESS");
+      assertTrue(
+          deadDeployer.getLastDeployConfigWarning().isBlank(),
+          "Dead restart warning must stay out of lastDeployConfigWarning");
+      assertTrue(
+          !deadDeployer.didLastDeployPromoteStable(), "prev_stable not promoted on dead JVM");
+      assertTrue(dwDead.hasUnverifiedDeploy(), "Unverified deploy tracked");
+      int restartsAfterDead = server.restartCount();
+      // Relaunch DriveWatcher on same stateDir: unverified state persists until robot returns.
+      DriveWatcher dwRelaunch =
+          new DriveWatcher(
+              codeDir,
+              logsDir,
+              dsDir,
+              deadOps,
+              deadDeployer,
+              pipeline,
+              lockout,
+              sink,
+              stateDirDead,
+              25_000L,
+              null);
+      assertTrue(dwRelaunch.hasUnverifiedDeploy(), "Unverified state persists across relaunch");
+      dwRelaunch.pollOnce(clock.addAndGet(1_000L));
+      assertTrue(dwRelaunch.hasUnverifiedDeploy(), "Remains unverified while JVM stays dead");
+      assertEquals(restartsAfterDead, server.restartCount(), "No blind redeploy while dead");
+      // Once JVM returns with fresh advancing heartbeat, status-only reconciliation clears it.
+      server.setRobotJvmRunning(true);
+      clock.addAndGet(5_000L);
+      server.setRobotStateFile(false, false, "FUEL");
+      dwRelaunch.pollOnce(clock.get());
+      assertTrue(!dwRelaunch.hasUnverifiedDeploy(), "Reconciled once fresh JVM returned");
+      assertEquals(restartsAfterDead, server.restartCount(), "Reconciled with zero extra restarts");
     }
   }
 

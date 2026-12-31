@@ -2398,19 +2398,31 @@ public final class TrayController implements Closeable {
         PackageDeployer.DeployStamp stamp =
             deployer.deployPackage(fluxPkgZip, robot, forceOverwriteOtherLaptop);
         attempt.recordPhase("verify-restart", "Confirming version and heartbeat after restart");
+        String suffix = formatLogSuffix(preLogs);
+        String restartWarn = deployer.getLastDeployRestartWarning();
+        if (restartWarn != null && !restartWarn.isBlank()) {
+          knownRunningCode =
+              stamp.packageName() + " [" + stamp.channel() + "] git=" + stamp.gitSha();
+          applyDrivingVerification(false, "unknown", stamp.channel(), null);
+          String unv = PostRestartVerifier.UNVERIFIED_PREFIX + ": " + restartWarn + suffix;
+          attempt.finish(AttemptJournal.AttemptResult.INSTALLED_NOT_VERIFIED, "UNVERIFIED", unv);
+          notify.notify("WARN", PostRestartVerifier.UNVERIFIED_PREFIX, unv);
+          return;
+        }
         PostRestartVerifier.VerificationResult verify =
             PostRestartVerifier.verify(
                 robot,
                 PostRestartVerifier.Expectation.forPackage(stamp, null),
                 verifyTimeoutMs,
-                verifyPollIntervalMs);
+                verifyPollIntervalMs,
+                deployer.getLastPreRestartSample(),
+                deployer.getLastPreRestartClockMs());
         if (!verify.observedRobot().isBlank()) {
           attempt.setObservedRobot(verify.observedRobot());
           knownRobotName = verify.observedRobot();
         }
         attempt.setObservedVersion(verify.observedVersion());
         knownRunningCode = stamp.packageName() + " [" + stamp.channel() + "] git=" + stamp.gitSha();
-        String suffix = formatLogSuffix(preLogs);
         if (!verify.isVerified()) {
           applyDrivingVerification(false, "unknown", stamp.channel(), null);
           String unv = verify.summary() + suffix;
@@ -2478,13 +2490,17 @@ public final class TrayController implements Closeable {
           setProposedDrivingSettings(
               ConfigSwitcher.formatPlainPresetName(targetPreset),
               null,
-              "Pushing configs (~5 s)...");
+              "Pushing configs (~30-60 s)...");
+          long preClock = robot.clockMs().getAsLong();
+          RobotHeartbeatGuard.HeartbeatSample preSample = capturePreRestartSampleQuietly();
           String sha = configSwitcher.pushFluxFigConfigs(configDir, null, effective, robot);
           MutationOutcome outcome =
               verifyAndFormat(
                   PostRestartVerifier.Expectation.forConfig(
                       null, sha, targetChannel, targetPreset, effective),
-                  "Pushed configs (sha=" + sha + ", mode=" + effective + ") and restarted robot");
+                  "Pushed configs (sha=" + sha + ", mode=" + effective + ") and restarted robot",
+                  preSample,
+                  preClock);
           applyDrivingVerification(outcome.verified(), targetPreset, targetChannel, null);
           return outcome;
         });
@@ -2503,14 +2519,18 @@ public final class TrayController implements Closeable {
           setProposedDrivingSettings(
               ConfigSwitcher.formatPlainPresetName(profileOverlay),
               null,
-              "Switching profile (~5 s)...");
+              "Switching profile (~30-60 s)...");
+          long preClock = robot.clockMs().getAsLong();
+          RobotHeartbeatGuard.HeartbeatSample preSample = capturePreRestartSampleQuietly();
           FluxFig.ActiveProfileDirective dir =
               configSwitcher.switchActiveMode(profileOverlay, effective, null, robot);
           MutationOutcome outcome =
               verifyAndFormat(
                   PostRestartVerifier.Expectation.forConfig(
                       null, dir.expectedConfigSha256(), dir.channel(), dir.preset(), dir.mode()),
-                  "Switched to " + dir.profile() + " (" + dir.mode() + ") and restarted robot");
+                  "Switched to " + dir.profile() + " (" + dir.mode() + ") and restarted robot",
+                  preSample,
+                  preClock);
           applyDrivingVerification(outcome.verified(), dir.preset(), dir.channel(), null);
           return outcome;
         });
@@ -2525,7 +2545,10 @@ public final class TrayController implements Closeable {
         "Save Live Tuning Failed",
         false,
         () -> {
-          setProposedDrivingSettings("Stable (Locked Base)", null, "Saving live tuning (~5 s)...");
+          setProposedDrivingSettings(
+              "Stable (Locked Base)", null, "Saving live tuning (~30-60 s)...");
+          long preClock = robot.clockMs().getAsLong();
+          RobotHeartbeatGuard.HeartbeatSample preSample = capturePreRestartSampleQuietly();
           FluxFig.ReleaseEntry entry =
               configSwitcher.promoteRemoteTuningSnapshot(targetConfigsDir, author, notes, robot);
           MutationOutcome outcome =
@@ -2536,7 +2559,9 @@ public final class TrayController implements Closeable {
                       + entry.version()
                       + " (sha="
                       + entry.configSha256()
-                      + ") and restarted robot");
+                      + ") and restarted robot",
+                  preSample,
+                  preClock);
           applyDrivingVerification(outcome.verified(), "STABLE", "STABLE", null);
           return outcome;
         });
@@ -2552,7 +2577,7 @@ public final class TrayController implements Closeable {
         false,
         () -> {
           setProposedDrivingSettings(
-              "Slot " + slot + " Backup", null, "Rolling back slot " + slot + " (~5 s)...");
+              "Slot " + slot + " Backup", null, "Rolling back slot " + slot + " (~30-60 s)...");
           PackageDeployer.DeployStamp expectedStamp =
               PackageDeployer.DeployStamp.fromJson(
                   robot.readRemoteText(
@@ -2564,9 +2589,9 @@ public final class TrayController implements Closeable {
           MutationOutcome outcome =
               verifyAndFormat(
                   PostRestartVerifier.Expectation.forPackage(expectedStamp, null),
-                  "Rolled back to slot "
-                      + slot
-                      + " (previous saved to slot 1) and restarted robot");
+                  "Rolled back to slot " + slot + " (previous saved to slot 1) and restarted robot",
+                  deployer.getLastPreRestartSample(),
+                  deployer.getLastPreRestartClockMs());
           applyDrivingVerification(outcome.verified(), "unknown", "", null);
           return outcome;
         });
@@ -2635,12 +2660,14 @@ public final class TrayController implements Closeable {
           } catch (Exception ignored) {
           }
           setProposedDrivingSettings(
-              "Stable (Locked Base)", null, "Restoring stable code and settings (~5 s)...");
+              "Stable (Locked Base)", null, "Restoring stable code and settings (~30-60 s)...");
           deployer.restoreStable(robot);
           MutationOutcome outcome =
               verifyAndFormat(
                   PostRestartVerifier.Expectation.forRestore(null, expectedStamp),
-                  "Restored prev_stable.jar + deploy/ and restarted robot");
+                  "Restored prev_stable.jar + deploy/ and restarted robot",
+                  deployer.getLastPreRestartSample(),
+                  deployer.getLastPreRestartClockMs());
           applyDrivingVerification(outcome.verified(), "STABLE", "STABLE", null);
           return outcome;
         });
@@ -2657,6 +2684,8 @@ public final class TrayController implements Closeable {
         () -> {
           setProposedDrivingSettings(
               "Stable (Locked Base)", null, "Resetting settings (keeps code)...");
+          long preClock = robot.clockMs().getAsLong();
+          RobotHeartbeatGuard.HeartbeatSample preSample = capturePreRestartSampleQuietly();
           ConfigSwitcher.ConfigSwitchResult res = configSwitcher.switchToStableConfig(robot);
           MutationOutcome outcome =
               verifyAndFormat(
@@ -2670,7 +2699,9 @@ public final class TrayController implements Closeable {
                       + res.robotId()
                       + " to STABLE (sha="
                       + res.configSha256()
-                      + ") and restarted robot");
+                      + ") and restarted robot",
+                  preSample,
+                  preClock);
           applyDrivingVerification(outcome.verified(), "STABLE", "STABLE", null);
           return outcome;
         });
@@ -2694,8 +2725,10 @@ public final class TrayController implements Closeable {
             setProposedDrivingSettings(
                 preview.plainName(),
                 preview.speedCaps(),
-                "Applying preset (restarts robot ~5 s)...");
+                "Applying preset (restarts robot ~30-60 s)...");
           }
+          long preClock = robot.clockMs().getAsLong();
+          RobotHeartbeatGuard.HeartbeatSample preSample = capturePreRestartSampleQuietly();
           ConfigSwitcher.ConfigSwitchResult res =
               configSwitcher.switchToBehavioralPreset(presetCsv, mode, robot);
           MutationOutcome outcome =
@@ -2710,7 +2743,9 @@ public final class TrayController implements Closeable {
                       + res.channel()
                       + "] (sha="
                       + res.configSha256()
-                      + ") and restarted robot");
+                      + ") and restarted robot",
+                  preSample,
+                  preClock);
           applyDrivingVerification(
               outcome.verified(),
               res.preset(),
@@ -2729,7 +2764,9 @@ public final class TrayController implements Closeable {
         "Live Tuning Switch Failed",
         false,
         () -> {
-          setProposedDrivingSettings("Live Tuning", null, "Enabling live tuning (~5 s)...");
+          setProposedDrivingSettings("Live Tuning", null, "Enabling live tuning (~30-60 s)...");
+          long preClock = robot.clockMs().getAsLong();
+          RobotHeartbeatGuard.HeartbeatSample preSample = capturePreRestartSampleQuietly();
           ConfigSwitcher.ConfigSwitchResult res = configSwitcher.switchToLiveTuning(robot);
           MutationOutcome outcome =
               verifyAndFormat(
@@ -2741,7 +2778,9 @@ public final class TrayController implements Closeable {
                       + res.preset()
                       + ") ["
                       + res.channel()
-                      + "] and restarted robot");
+                      + "] and restarted robot",
+                  preSample,
+                  preClock);
           applyDrivingVerification(outcome.verified(), res.preset(), res.channel(), null);
           return outcome;
         });
@@ -2926,10 +2965,32 @@ public final class TrayController implements Closeable {
     MutationOutcome execute() throws Exception;
   }
 
+  private RobotHeartbeatGuard.HeartbeatSample capturePreRestartSampleQuietly() {
+    try {
+      return robot.readRobotStateHeartbeatSample();
+    } catch (Exception ignored) {
+      return null;
+    }
+  }
+
   private MutationOutcome verifyAndFormat(
       PostRestartVerifier.Expectation expectation, String verifiedMessage) {
+    return verifyAndFormat(expectation, verifiedMessage, null, 0L);
+  }
+
+  private MutationOutcome verifyAndFormat(
+      PostRestartVerifier.Expectation expectation,
+      String verifiedMessage,
+      RobotHeartbeatGuard.HeartbeatSample preRestartSample,
+      long preRestartClockMs) {
     PostRestartVerifier.VerificationResult v =
-        PostRestartVerifier.verify(robot, expectation, verifyTimeoutMs, verifyPollIntervalMs);
+        PostRestartVerifier.verify(
+            robot,
+            expectation,
+            verifyTimeoutMs,
+            verifyPollIntervalMs,
+            preRestartSample,
+            preRestartClockMs);
     if (!v.observedRobot().isBlank()) {
       knownRobotName = v.observedRobot();
     }

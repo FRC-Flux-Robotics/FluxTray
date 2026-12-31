@@ -84,6 +84,10 @@ final class RobotHeartbeatGuard {
             lockout, clockMs, allowMissingHeartbeat, true, heartbeatFilePath, commandRunner);
   }
 
+  LongSupplier clockMs() {
+    return clockMs;
+  }
+
   String heartbeatFilePath() {
     return heartbeatFilePath;
   }

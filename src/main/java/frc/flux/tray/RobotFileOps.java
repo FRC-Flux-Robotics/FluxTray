@@ -271,6 +271,10 @@ public final class RobotFileOps {
     return heartbeatGuard.readSample();
   }
 
+  java.util.function.LongSupplier clockMs() {
+    return heartbeatGuard.clockMs();
+  }
+
   public void assertRobotDisabledForTransfer(String operationName) throws IOException {
     heartbeatGuard.assertDisabledForTransfer(operationName);
   }
@@ -733,6 +737,41 @@ public final class RobotFileOps {
 
   public FluxSystemSnapshot captureSystemSnapshot() throws IOException {
     return FluxSystemSnapshot.parse(captureSystemSnapshotRaw());
+  }
+
+  /**
+   * Reads up to {@code maxLines} recent fault lines (firmware mismatch, CAN/heartbeat errors) from
+   * {@code FRC_UserProgram.log} without mutating the robot; returns empty list when unavailable.
+   */
+  public List<String> readRecentRobotLogErrors(int maxLines) {
+    int limit = Math.max(1, Math.min(200, maxLines));
+    String logPath = shQuote(transport.remoteHomeDir() + "/FRC_UserProgram.log");
+    String cmd =
+        "if [ -r "
+            + logPath
+            + " ]; then tail -n 200 "
+            + logPath
+            + " 2>/dev/null | grep -E"
+            + " 'FirmwareVersNotCompatible|CanConfigFailures|failed to write heartbeat|Unhandled"
+            + " exception' | tail -n "
+            + limit
+            + " || true; fi";
+    try {
+      String out = runCheckedExec(cmd, null, COMMAND_TIMEOUT);
+      if (out == null || out.isBlank()) {
+        return List.of();
+      }
+      List<String> lines = new ArrayList<>();
+      for (String line : out.split("\\R")) {
+        String trimmed = line.trim();
+        if (!trimmed.isEmpty()) {
+          lines.add(trimmed.length() > 180 ? trimmed.substring(0, 180) + "..." : trimmed);
+        }
+      }
+      return List.copyOf(lines);
+    } catch (IOException ignored) {
+      return List.of();
+    }
   }
 
   public RobotDiagnostics readDiagnostics() throws IOException {

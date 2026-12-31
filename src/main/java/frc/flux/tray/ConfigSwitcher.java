@@ -167,13 +167,13 @@ public final class ConfigSwitcher {
         }
       }
       sb.append("\nRestart & reset guide:\n");
-      sb.append("  - Changing a preset restarts robot code (~5 s); keeps the robot program.\n");
+      sb.append("  - Changing a preset restarts robot code (~30-60 s); keeps the robot program.\n");
       sb.append(
           "  - Settings reset (Reset Settings to STABLE): resets driving settings only, keeps"
-              + " current robot code (~5 s restart).\n");
+              + " current robot code (~30-60 s restart).\n");
       sb.append(
           "  - Full restore (Restore Stable Code and Settings): replaces BOTH robot code and"
-              + " settings from prev_stable (~5 s restart).\n");
+              + " settings from prev_stable (~30-60 s restart).\n");
       if (restartImpactNote != null && !restartImpactNote.isBlank()) {
         sb.append("  - Note: ").append(restartImpactNote).append('\n');
       }
@@ -414,7 +414,8 @@ public final class ConfigSwitcher {
         + capDesc
         + " [Practice / EXPERIMENTAL]\n"
         + "What changes    : Settings only (keeps the currently installed robot code).\n"
-        + "Restart impact  : Restarts robot code (~5 s). Robot must be Disabled and off FMS.\n\n"
+        + "Restart impact  : Restarts robot code (~30-60 s). Robot must be Disabled and off"
+        + " FMS.\n\n"
         + "Pending logs are backed up first. Use 'Reset Settings to STABLE' to undo settings, or"
         + " 'Restore Stable Code and Settings' for a full code + settings restore.";
   }
@@ -429,7 +430,7 @@ public final class ConfigSwitcher {
         + " Clears any practice preset and locks dashboard tuning off.\n"
         + "Full restore    : To replace BOTH robot code and settings, cancel and choose 'Restore"
         + " Stable Code and Settings'.\n"
-        + "Restart impact  : Restarts robot code (~5 s). Robot must be Disabled and off FMS.";
+        + "Restart impact  : Restarts robot code (~30-60 s). Robot must be Disabled and off FMS.";
   }
 
   private static ConfigPresetInfo invalidPreset(

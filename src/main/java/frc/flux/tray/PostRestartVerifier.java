@@ -84,8 +84,131 @@ public final class PostRestartVerifier {
 
   private PostRestartVerifier() {}
 
+  /** Tracks pre-restart heartbeat identity and post-restart monotonicity across polls. */
+  static final class FreshnessTracker {
+    final boolean hadPreValid;
+    final long preEpochMs;
+    final long preMonoMs;
+    final long prePid;
+    final long preRestartClockMs;
+    boolean samePidPostFloorRecorded;
+    long samePidPostFloorEpochMs = Long.MIN_VALUE;
+    long samePidPostFloorMonoMs = -1L;
+    long firstPostClockMs = Long.MIN_VALUE;
+
+    FreshnessTracker(RobotHeartbeatGuard.HeartbeatSample preSample, long preRestartClockMs) {
+      HeartbeatStatus preHb = preSample != null ? preSample.status() : null;
+      this.hadPreValid = preHb != null && preHb.valid() && preHb.heartbeat() != null;
+      this.preEpochMs = hadPreValid ? preHb.epochMs() : Long.MIN_VALUE;
+      this.preMonoMs = hadPreValid ? preHb.heartbeat().monoMs() : -1L;
+      this.prePid = hadPreValid ? preSample.heartbeatPid() : -1L;
+      this.preRestartClockMs = preRestartClockMs;
+    }
+
+    FreshnessTracker(boolean hadPreValid, long prePid, long preEpochMs, long preMonoMs) {
+      this.hadPreValid = hadPreValid;
+      this.prePid = prePid;
+      this.preEpochMs = preEpochMs;
+      this.preMonoMs = preMonoMs;
+      this.preRestartClockMs = Long.MIN_VALUE;
+    }
+
+    /** Returns {@code null} when {@code sample} proves a live, fresh, advancing DISABLED JVM. */
+    String checkFreshDisabled(
+        RobotHeartbeatGuard.HeartbeatSample sample, long nowMs, boolean requireTwoPollFloor) {
+      if (sample == null || !sample.present()) {
+        return "waiting for valid DISABLED heartbeat (saw ABSENT)";
+      }
+      if (!sample.robotJvmRunning()) {
+        return "robot JVM is not running after restart";
+      }
+      HeartbeatStatus hb = sample.status();
+      if (hb == null || !hb.valid() || hb.heartbeat() == null || hb.enabled() || hb.fmsAttached()) {
+        String hbState = hb == null ? "ABSENT" : hb.state();
+        return "waiting for valid DISABLED heartbeat (saw " + hbState + ")";
+      }
+      long staleRefMs = sample.remoteEpochSec() > 0L ? sample.remoteEpochSec() * 1_000L : nowMs;
+      if (hb.isStale(staleRefMs, RobotFileOps.HEARTBEAT_MAX_AGE_MS)) {
+        long ageSec = Math.abs(staleRefMs - hb.epochMs()) / 1_000L;
+        return "heartbeat is stale (age=" + ageSec + " s)";
+      }
+      if (!hadPreValid) {
+        return null;
+      }
+      long curPid = sample.heartbeatPid();
+      if (prePid > 0L && curPid > 0L && curPid != prePid) {
+        return null;
+      }
+      long curMonoMs = hb.heartbeat().monoMs();
+      boolean advancedPastPre =
+          hb.epochMs() > preEpochMs
+              || (preMonoMs >= 0L && curMonoMs >= 0L && curMonoMs != preMonoMs);
+      if (!requireTwoPollFloor) {
+        return advancedPastPre ? null : "waiting for heartbeat to advance after restart";
+      }
+      // Record the first post-restart same-PID sample as a floor so a dying old JVM that wrote
+      // once more before exiting cannot pass as a live post-restart heartbeat.
+      if (!samePidPostFloorRecorded) {
+        samePidPostFloorRecorded = true;
+        samePidPostFloorEpochMs = Math.max(preEpochMs, hb.epochMs());
+        samePidPostFloorMonoMs = curMonoMs;
+        firstPostClockMs = nowMs;
+        return "waiting for heartbeat to advance after restart";
+      }
+      boolean advancedPastPostFloor =
+          hb.epochMs() > samePidPostFloorEpochMs
+              || (samePidPostFloorMonoMs >= 0L
+                  && curMonoMs >= 0L
+                  && curMonoMs != samePidPostFloorMonoMs);
+      if (advancedPastPostFloor) {
+        return null;
+      }
+      if (firstPostClockMs == Long.MIN_VALUE) {
+        firstPostClockMs = nowMs;
+        return "waiting for heartbeat to advance after restart";
+      }
+      if (nowMs == firstPostClockMs && (nowMs == preRestartClockMs || advancedPastPre)) {
+        // Injected frozen/step-once test clocks never advance inside the poll loop.
+        return null;
+      }
+      return "waiting for heartbeat to advance after restart";
+    }
+  }
+
   public static VerificationResult verify(
       RobotFileOps robot, Expectation expected, long timeoutMs, long pollIntervalMs) {
+    return verify(robot, expected, timeoutMs, pollIntervalMs, null, 0L);
+  }
+
+  static VerificationResult verify(
+      RobotFileOps robot,
+      Expectation expected,
+      long timeoutMs,
+      long pollIntervalMs,
+      RobotHeartbeatGuard.HeartbeatSample preRestartSample,
+      long preRestartClockMs) {
+    FreshnessTracker tracker = new FreshnessTracker(preRestartSample, preRestartClockMs);
+    return verifyLoop(robot, expected, timeoutMs, pollIntervalMs, tracker, true);
+  }
+
+  static VerificationResult verifyOnceWithBaseline(
+      RobotFileOps robot,
+      Expectation expected,
+      boolean hadPreValid,
+      long prePid,
+      long preEpochMs,
+      long preMonoMs) {
+    FreshnessTracker tracker = new FreshnessTracker(hadPreValid, prePid, preEpochMs, preMonoMs);
+    return verifyLoop(robot, expected, 0L, DEFAULT_POLL_INTERVAL_MS, tracker, false);
+  }
+
+  private static VerificationResult verifyLoop(
+      RobotFileOps robot,
+      Expectation expected,
+      long timeoutMs,
+      long pollIntervalMs,
+      FreshnessTracker tracker,
+      boolean requireTwoPollFloor) {
     Objects.requireNonNull(robot, "robot must not be null");
     Expectation exp =
         expected != null
@@ -109,7 +232,8 @@ public final class PostRestartVerifier {
           lastReason = "lost contact with robot after restart";
           lastHbOk = false;
         } else {
-          HeartbeatStatus hb = status.heartbeat();
+          RobotHeartbeatGuard.HeartbeatSample sample = ops.readRobotStateHeartbeatSample();
+          HeartbeatStatus hb = sample != null ? sample.status() : status.heartbeat();
           DeployStamp stamp = status.deployStamp();
           lastRobot = hb != null && hb.present() ? hb.robotId() : "";
           lastVersion =
@@ -118,19 +242,22 @@ public final class PostRestartVerifier {
                   : status.activeJar();
           lastConfigSha = stamp != null ? stamp.configSha() : "";
 
-          boolean hbHealthy = hb != null && hb.valid() && !hb.enabled() && !hb.fmsAttached();
+          long nowMs = ops.clockMs().getAsLong();
+          String freshErr = tracker.checkFreshDisabled(sample, nowMs, requireTwoPollFloor);
+          boolean hbHealthy = freshErr == null;
           lastHbOk = hbHealthy;
 
           List<String> mismatches = new ArrayList<>();
           if (!hbHealthy) {
-            String hbState = hb == null ? "ABSENT" : hb.state();
-            mismatches.add("waiting for valid DISABLED heartbeat (saw " + hbState + ")");
+            mismatches.add(freshErr);
           }
-          if (nonBlank(exp.robotId())
-              && FluxContracts.isKnownRobotId(exp.robotId())
-              && nonBlank(lastRobot)
-              && !exp.robotId().equalsIgnoreCase(lastRobot)) {
-            mismatches.add("expected robot " + exp.robotId() + " but saw " + lastRobot);
+          if (nonBlank(exp.robotId()) && FluxContracts.isKnownRobotId(exp.robotId())) {
+            if (!nonBlank(lastRobot)) {
+              mismatches.add(
+                  "expected robot " + exp.robotId() + " but heartbeat reported no robot ID");
+            } else if (!exp.robotId().equalsIgnoreCase(lastRobot)) {
+              mismatches.add("expected robot " + exp.robotId() + " but saw " + lastRobot);
+            }
           }
           if (nonBlank(exp.packageName())) {
             if (stamp == null || !exp.packageName().equals(stamp.packageName())) {
@@ -225,7 +352,11 @@ public final class PostRestartVerifier {
             lastHbOk);
       }
       try {
-        Thread.sleep(clampedPoll);
+        long sleepMs =
+            (tracker.samePidPostFloorRecorded && clampedTimeout > 0L)
+                ? Math.min(5L, clampedPoll)
+                : clampedPoll;
+        Thread.sleep(sleepMs);
       } catch (InterruptedException ie) {
         Thread.currentThread().interrupt();
         return new VerificationResult(

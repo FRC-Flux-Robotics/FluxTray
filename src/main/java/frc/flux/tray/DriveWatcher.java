@@ -6,9 +6,11 @@ import frc.lib.fluxfig.FluxFig;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Consumer;
@@ -41,6 +43,8 @@ public final class DriveWatcher {
     /** Explicit opt-in for supervised practice only; empty/partial folders still never write. */
     SUPERVISED_AUTO
   }
+
+  public static final String UNKNOWN_TARGET_LABEL = "Connect robot to confirm target";
 
   public enum ChangeKind {
     PACKAGE,
@@ -77,6 +81,13 @@ public final class DriveWatcher {
       String rollbackEffect,
       String pauseResumeEffect,
       long stagedAtEpochMs) {
+
+    public boolean hasConfirmedTarget() {
+      return targetRobot != null
+          && !targetRobot.isBlank()
+          && !UNKNOWN_TARGET_LABEL.equals(targetRobot)
+          && !RobotFileOps.isUnknownRobotIdentity(targetRobot);
+    }
 
     public String formatPreview() {
       return DriveWatcherApplyStep.formatStagedPreview(this);
@@ -213,6 +224,22 @@ public final class DriveWatcher {
     return stagedChange;
   }
 
+  public synchronized boolean hasUnverifiedDeploy() {
+    return !store.unverifiedPackageByRobot.isEmpty();
+  }
+
+  public synchronized String unverifiedDeploySummary() {
+    if (store.unverifiedPackageByRobot.isEmpty()) {
+      return "";
+    }
+    List<String> parts = new ArrayList<>();
+    for (Map.Entry<String, String> e : store.unverifiedPackageByRobot.entrySet()) {
+      UnverifiedPackageRecord rec = UnverifiedPackageRecord.decode(e.getValue());
+      parts.add(rec != null ? e.getKey() + ": " + rec.packageName() : e.getKey());
+    }
+    return PostRestartVerifier.UNVERIFIED_PREFIX + " (" + String.join(", ", parts) + ")";
+  }
+
   public synchronized void setStagedChangeListener(Consumer<StagedChange> listener) {
     this.stagedChangeListener = listener != null ? listener : ignored -> {};
   }
@@ -234,6 +261,10 @@ public final class DriveWatcher {
   public synchronized void onRobotDisconnected() {
     applyStep.onRobotDisconnected();
     emptyCodeNotified = false;
+    if (stagedChange != null && stagedChange.hasConfirmedTarget()) {
+      stagedChange = withTargetRobot(stagedChange, UNKNOWN_TARGET_LABEL);
+      stagedChangeListener.accept(stagedChange);
+    }
   }
 
   public synchronized void resetUnreachableBackoff() {
@@ -257,6 +288,7 @@ public final class DriveWatcher {
    * Empty or partially synced folders never deploy or restore.
    */
   public synchronized PollOutcome pollOnce(long nowMs) throws IOException {
+    reconcileUnverifiedDeploys(nowMs);
     if (codeDir == null || !Files.isDirectory(codeDir)) {
       clearStagedChange();
       return new PollOutcome(ActionType.NONE, "codeDir absent", null);
@@ -349,6 +381,22 @@ public final class DriveWatcher {
       return new PollOutcome(
           ActionType.NONE, "Staged update is no longer ready (folder missing or syncing).", null);
     }
+    if (!current.hasConfirmedTarget()) {
+      String resolved = applyStep.tryResolveConnectedRobotIdQuietly(nowMs);
+      if (resolved == null) {
+        return new PollOutcome(
+            ActionType.NONE, "Connect and identify the target robot before applying.", null);
+      }
+      stagedChange = withTargetRobot(current, resolved);
+      stagedChangeListener.accept(stagedChange);
+      return new PollOutcome(
+          ActionType.NONE,
+          "Target robot identified as "
+              + resolved
+              + " — review the updated preview and confirm again.",
+          null);
+    }
+    String expectedTargetRobot = current.targetRobot();
     String platform = robot.controllerPlatform();
     PollOutcome result;
     if (current.kind() == ChangeKind.PACKAGE) {
@@ -367,7 +415,12 @@ public final class DriveWatcher {
               && hasAnyCsvFile(configsDir);
       result =
           executePackageApply(
-              current.sourcePath(), current.contentHash(), platform, hasConfigs, nowMs);
+              current.sourcePath(),
+              current.contentHash(),
+              platform,
+              hasConfigs,
+              expectedTargetRobot,
+              nowMs);
     } else {
       Path configsDir = current.sourcePath();
       if (!Files.isDirectory(configsDir)
@@ -378,7 +431,9 @@ public final class DriveWatcher {
         return new PollOutcome(
             ActionType.NONE, "Staged configs changed or were removed before apply.", null);
       }
-      result = executeConfigsApply(configsDir, current.contentHash(), platform, nowMs);
+      result =
+          executeConfigsApply(
+              configsDir, current.contentHash(), platform, expectedTargetRobot, nowMs);
     }
     if (result.action() == ActionType.DEPLOYED_PACKAGE
         || result.action() == ActionType.DEPLOYED_UNVERIFIED
@@ -494,14 +549,32 @@ public final class DriveWatcher {
       }
     }
 
+    if (connectedId == null) {
+      connectedId = applyStep.tryResolveConnectedRobotIdQuietly(nowMs);
+      if (store.isPackageAlreadyApplied(pkgHash, connectedId)) {
+        if (!Boolean.TRUE.equals(store.hadActivePackageByRobot.get(connectedId))) {
+          store.hadActivePackageByRobot.put(connectedId, Boolean.TRUE);
+          store.persist();
+        }
+        return null;
+      }
+      if (store.isPackageRejectedForScope(pkgHash, platform, connectedId)) {
+        pendingPackageHash = null;
+        stablePackagePolls = 0;
+        return null;
+      }
+    }
+
     if (applyMode == ApplyMode.STAGE_CONFIRM) {
       if (pkgHash.equals(dismissedStagedHash)) {
         return new PollOutcome(
             ActionType.NONE, "Staged package dismissed by user: " + latestPkg.getFileName(), null);
       }
+      String expectedTarget = connectedId != null ? connectedId : UNKNOWN_TARGET_LABEL;
       if (stagedChange == null
           || stagedChange.kind() != ChangeKind.PACKAGE
-          || !pkgHash.equals(stagedChange.contentHash())) {
+          || !pkgHash.equals(stagedChange.contentHash())
+          || !expectedTarget.equals(stagedChange.targetRobot())) {
         StagedChange preview =
             buildPackageStagedChange(latestPkg, pkgHash, platform, connectedId, nowMs);
         setStagedChange(preview);
@@ -512,14 +585,19 @@ public final class DriveWatcher {
           null);
     }
 
-    PollOutcome result = executePackageApply(latestPkg, pkgHash, platform, hasConfigs, nowMs);
+    PollOutcome result = executePackageApply(latestPkg, pkgHash, platform, hasConfigs, null, nowMs);
     return result.action() == ActionType.NONE && result.summary().startsWith("Already ")
         ? null
         : result;
   }
 
   private PollOutcome executePackageApply(
-      Path latestPkg, String pkgHash, String platform, boolean hasConfigs, long nowMs) {
+      Path latestPkg,
+      String pkgHash,
+      String platform,
+      boolean hasConfigs,
+      String expectedTargetRobot,
+      long nowMs) {
     String targetVer = latestPkg.getFileName().toString();
     return applyStep.runGuarded(
         nowMs,
@@ -529,6 +607,20 @@ public final class DriveWatcher {
         "FluxTray Deploy Failed",
         robotId -> "pkg:" + robotId + ":" + pkgHash,
         robotId -> {
+          if (expectedTargetRobot != null && !expectedTargetRobot.equalsIgnoreCase(robotId)) {
+            String nextTarget =
+                BOOTSTRAP_ROBOT_KEY.equals(robotId) ? UNKNOWN_TARGET_LABEL : robotId;
+            if (stagedChange != null && pkgHash.equals(stagedChange.contentHash())) {
+              stagedChange = withTargetRobot(stagedChange, nextTarget);
+              stagedChangeListener.accept(stagedChange);
+            }
+            return new PollOutcome(
+                ActionType.NONE,
+                "Connected robot changed to "
+                    + nextTarget
+                    + " — review updated preview before applying.",
+                null);
+          }
           if (pkgHash.equals(store.appliedPackageHashByRobot.get(robotId))) {
             pendingPackageHash = null;
             stablePackagePolls = 0;
@@ -583,16 +675,29 @@ public final class DriveWatcher {
           }
           pendingPackageHash = null;
           stablePackagePolls = 0;
+          String restartWarn = deployer.getLastDeployRestartWarning();
+          boolean needsStable =
+              deployer.didLastDeployRequireStablePromotion()
+                  && !deployer.didLastDeployPromoteStable();
+          if (restartWarn != null && !restartWarn.isBlank()) {
+            persistUnverifiedPackage(robotId, pkgHash, stamp, needsStable);
+            String unvMsg = PostRestartVerifier.UNVERIFIED_PREFIX + ": " + restartWarn;
+            notifications.notify("WARN", PostRestartVerifier.UNVERIFIED_PREFIX, unvMsg);
+            return new PollOutcome(ActionType.DEPLOYED_UNVERIFIED, unvMsg, preLogs);
+          }
           PostRestartVerifier.VerificationResult verify =
               PostRestartVerifier.verify(
                   robot,
                   PostRestartVerifier.Expectation.forPackage(stamp, robotId),
                   verifyTimeoutMs,
-                  verifyPollIntervalMs);
+                  verifyPollIntervalMs,
+                  deployer.getLastPreRestartSample(),
+                  deployer.getLastPreRestartClockMs());
           if (attempt != null) {
             attempt.setObservedVersion(verify.observedVersion());
           }
           if (!verify.isVerified()) {
+            persistUnverifiedPackage(robotId, pkgHash, stamp, needsStable);
             String unvMsg =
                 verify.summary()
                     + " ("
@@ -604,6 +709,9 @@ public final class DriveWatcher {
                     + ")";
             notifications.notify("WARN", PostRestartVerifier.UNVERIFIED_PREFIX, unvMsg);
             return new PollOutcome(ActionType.DEPLOYED_UNVERIFIED, unvMsg, preLogs);
+          }
+          if (store.unverifiedPackageByRobot.remove(robotId) != null) {
+            store.persist();
           }
           String msg =
               "Deployed "
@@ -756,9 +864,11 @@ public final class DriveWatcher {
       if (cfgHash.equals(dismissedStagedHash)) {
         return new PollOutcome(ActionType.NONE, "Staged configs dismissed by user.", null);
       }
+      String expectedTarget = connectedId != null ? connectedId : UNKNOWN_TARGET_LABEL;
       if (stagedChange == null
           || stagedChange.kind() != ChangeKind.CONFIGS
-          || !cfgHash.equals(stagedChange.contentHash())) {
+          || !cfgHash.equals(stagedChange.contentHash())
+          || !expectedTarget.equals(stagedChange.targetRobot())) {
         StagedChange preview =
             buildConfigsStagedChange(configsDir, cfgHash, platform, connectedId, nowMs);
         setStagedChange(preview);
@@ -769,14 +879,14 @@ public final class DriveWatcher {
           null);
     }
 
-    PollOutcome result = executeConfigsApply(configsDir, cfgHash, platform, nowMs);
+    PollOutcome result = executeConfigsApply(configsDir, cfgHash, platform, null, nowMs);
     return result.action() == ActionType.NONE && result.summary().startsWith("Already ")
         ? null
         : result;
   }
 
   private PollOutcome executeConfigsApply(
-      Path configsDir, String cfgHash, String platform, long nowMs) {
+      Path configsDir, String cfgHash, String platform, String expectedTargetRobot, long nowMs) {
     return applyStep.runGuarded(
         nowMs,
         AttemptJournal.AttemptKind.CONFIG_CHANGE,
@@ -785,6 +895,20 @@ public final class DriveWatcher {
         "FluxTray Config Push Failed",
         robotId -> "cfg:" + robotId + ":" + cfgHash,
         robotId -> {
+          if (expectedTargetRobot != null && !expectedTargetRobot.equalsIgnoreCase(robotId)) {
+            String nextTarget =
+                BOOTSTRAP_ROBOT_KEY.equals(robotId) ? UNKNOWN_TARGET_LABEL : robotId;
+            if (stagedChange != null && cfgHash.equals(stagedChange.contentHash())) {
+              stagedChange = withTargetRobot(stagedChange, nextTarget);
+              stagedChangeListener.accept(stagedChange);
+            }
+            return new PollOutcome(
+                ActionType.NONE,
+                "Connected robot changed to "
+                    + nextTarget
+                    + " — review updated preview before applying.",
+                null);
+          }
           if (cfgHash.equals(store.appliedConfigsHashByRobot.get(robotId))) {
             pendingConfigsHash = null;
             stableConfigsPolls = 0;
@@ -801,6 +925,12 @@ public final class DriveWatcher {
           return null;
         },
         (robotId, preLogs, attempt) -> {
+          RobotHeartbeatGuard.HeartbeatSample preSample = null;
+          long preClockMs = robot.clockMs().getAsLong();
+          try {
+            preSample = robot.readRobotStateHeartbeatSample();
+          } catch (IOException ignored) {
+          }
           String deployedSha =
               configSwitcher.pushFluxFigConfigs(configsDir, null, FluxFig.Mode.PRODUCTION, robot);
           store.appliedConfigsHashByRobot.put(robotId, cfgHash);
@@ -819,7 +949,9 @@ public final class DriveWatcher {
                   PostRestartVerifier.Expectation.forConfig(
                       robotId, deployedSha, "STABLE", "STABLE", FluxFig.Mode.PRODUCTION),
                   verifyTimeoutMs,
-                  verifyPollIntervalMs);
+                  verifyPollIntervalMs,
+                  preSample,
+                  preClockMs);
           if (attempt != null) {
             attempt.setObservedVersion(
                 verify.observedConfigSha().isBlank()
@@ -846,7 +978,7 @@ public final class DriveWatcher {
       Path latestPkg, String pkgHash, String platform, String connectedId, long nowMs) {
     PackageManifest m = lastValidatedPackageManifest;
     String channel = m != null && m.channel() != null ? m.channel() : "UNKNOWN";
-    String target = connectedId != null ? connectedId : "Connect robot to confirm target";
+    String target = connectedId != null ? connectedId : UNKNOWN_TARGET_LABEL;
     String changes =
         m != null
             ? "Replace robot JAR and deploy/configs with "
@@ -883,7 +1015,7 @@ public final class DriveWatcher {
         platform,
         changes,
         List.of(),
-        "Restarts robot code (~5 s). Confirm version after restart; press Y to reset heading.",
+        "Restarts robot code (~30-60 s). Confirm version after restart; press Y to reset heading.",
         "Pending robot logs are backed up before writing; if backup fails, deploy is held.",
         rollback,
         "Pausing stops checking code/ until resumed; resuming stages drops for confirmation.",
@@ -892,7 +1024,7 @@ public final class DriveWatcher {
 
   private StagedChange buildConfigsStagedChange(
       Path configsDir, String cfgHash, String platform, String connectedId, long nowMs) {
-    String target = connectedId != null ? connectedId : "Connect robot to confirm target";
+    String target = connectedId != null ? connectedId : UNKNOWN_TARGET_LABEL;
     List<String> diffs = List.of();
     try {
       if (robot.isReachable()) {
@@ -914,11 +1046,174 @@ public final class DriveWatcher {
         platform,
         changes,
         List.copyOf(diffs),
-        "Restarts robot code (~5 s) so boot-time settings reload.",
+        "Restarts robot code (~30-60 s) so boot-time settings reload.",
         "Pending robot logs are backed up before writing; if backup fails, push is held.",
         "Previous configs are saved to rollback slot 1 first; Restore STABLE base refreshes.",
         "Pausing stops checking code/ until resumed; resuming stages drops for confirmation.",
         nowMs);
+  }
+
+  private record UnverifiedPackageRecord(
+      String pkgHash,
+      String packageName,
+      String gitSha,
+      String configSha,
+      String channel,
+      boolean needsStablePromotion,
+      boolean hadPreValid,
+      long prePid,
+      long preEpochMs,
+      long preMonoMs) {
+    String encode() {
+      return String.join(
+          "|",
+          safeToken(pkgHash),
+          safeToken(packageName),
+          safeToken(gitSha),
+          safeToken(configSha),
+          safeToken(channel),
+          Boolean.toString(needsStablePromotion),
+          Boolean.toString(hadPreValid),
+          Long.toString(prePid),
+          Long.toString(preEpochMs),
+          Long.toString(preMonoMs));
+    }
+
+    static UnverifiedPackageRecord decode(String raw) {
+      if (raw == null || raw.isBlank()) {
+        return null;
+      }
+      String[] p = raw.split("\\|", -1);
+      if (p.length != 10) {
+        return null;
+      }
+      try {
+        return new UnverifiedPackageRecord(
+            p[0],
+            p[1],
+            p[2],
+            p[3],
+            p[4],
+            Boolean.parseBoolean(p[5]),
+            Boolean.parseBoolean(p[6]),
+            Long.parseLong(p[7]),
+            Long.parseLong(p[8]),
+            Long.parseLong(p[9]));
+      } catch (NumberFormatException nfe) {
+        return null;
+      }
+    }
+
+    private static String safeToken(String s) {
+      return s == null ? "" : s.replace('|', '_');
+    }
+  }
+
+  private void persistUnverifiedPackage(
+      String robotId, String pkgHash, PackageDeployer.DeployStamp stamp, boolean needsStable) {
+    if (robotId == null
+        || BOOTSTRAP_ROBOT_KEY.equals(robotId)
+        || RobotFileOps.isUnknownRobotIdentity(robotId)
+        || stamp == null) {
+      return;
+    }
+    RobotHeartbeatGuard.HeartbeatSample pre = deployer.getLastPreRestartSample();
+    RobotFileOps.HeartbeatStatus preHb = pre != null ? pre.status() : null;
+    boolean hadPreValid = preHb != null && preHb.valid() && preHb.heartbeat() != null;
+    UnverifiedPackageRecord rec =
+        new UnverifiedPackageRecord(
+            pkgHash,
+            stamp.packageName(),
+            stamp.gitSha(),
+            stamp.configSha(),
+            stamp.channel(),
+            needsStable,
+            hadPreValid,
+            hadPreValid ? pre.heartbeatPid() : -1L,
+            hadPreValid ? preHb.epochMs() : Long.MIN_VALUE,
+            hadPreValid ? preHb.heartbeat().monoMs() : -1L);
+    store.unverifiedPackageByRobot.put(robotId, rec.encode());
+    store.persist();
+  }
+
+  private void reconcileUnverifiedDeploys(long nowMs) {
+    if (store.unverifiedPackageByRobot.isEmpty() || applyStep.isLockedOut()) {
+      return;
+    }
+    String connectedId = applyStep.connectedRobotId();
+    if (connectedId == null) {
+      connectedId = applyStep.tryResolveConnectedRobotIdQuietly(nowMs);
+    }
+    if (connectedId == null) {
+      return;
+    }
+    String raw = store.unverifiedPackageByRobot.get(connectedId);
+    UnverifiedPackageRecord rec = UnverifiedPackageRecord.decode(raw);
+    if (rec == null) {
+      return;
+    }
+    PackageDeployer.DeployStamp expectedStamp =
+        new PackageDeployer.DeployStamp(
+            rec.packageName(), rec.channel(), rec.gitSha(), rec.configSha(), "", 0L);
+    PostRestartVerifier.VerificationResult v =
+        PostRestartVerifier.verifyOnceWithBaseline(
+            robot,
+            PostRestartVerifier.Expectation.forPackage(expectedStamp, connectedId),
+            rec.hadPreValid(),
+            rec.prePid(),
+            rec.preEpochMs(),
+            rec.preMonoMs());
+    if (!v.isVerified()) {
+      // If a fresh live JVM reports a different deployed package/gitSha (e.g. manual deploy or
+      // restore superseded the pending deploy), drop the stale unverified entry.
+      if (v.heartbeatConfirmed()
+          && connectedId.equalsIgnoreCase(v.observedRobot())
+          && v.observedVersion() != null
+          && v.observedVersion().contains(" git=")
+          && !(rec.packageName() + " git=" + rec.gitSha()).equals(v.observedVersion())) {
+        store.unverifiedPackageByRobot.remove(connectedId);
+        store.persist();
+      }
+      return;
+    }
+    if (rec.needsStablePromotion()) {
+      try {
+        if (!deployer.promoteCurrentAsStableIfMatching(
+            robot, rec.packageName(), rec.gitSha(), rec.configSha())) {
+          return;
+        }
+      } catch (IOException | IllegalStateException ignored) {
+        return;
+      }
+    }
+    store.unverifiedPackageByRobot.remove(connectedId);
+    store.persist();
+    notifications.notify(
+        "INFO",
+        "FluxTray Deploy Verified",
+        "Verified "
+            + rec.packageName()
+            + " on "
+            + connectedId
+            + " after restart (no redeploy needed).");
+  }
+
+  private static StagedChange withTargetRobot(StagedChange base, String targetRobot) {
+    return new StagedChange(
+        base.kind(),
+        base.sourcePath(),
+        base.sourceName(),
+        base.contentHash(),
+        base.channel(),
+        targetRobot,
+        base.targetPlatform(),
+        base.changesSummary(),
+        base.differingCsvs(),
+        base.restartEffect(),
+        base.pendingLogsEffect(),
+        base.rollbackEffect(),
+        base.pauseResumeEffect(),
+        base.stagedAtEpochMs());
   }
 
   private void setStagedChange(StagedChange change) {

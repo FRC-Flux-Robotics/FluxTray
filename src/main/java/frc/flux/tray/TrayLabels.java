@@ -39,7 +39,7 @@ public final class TrayLabels {
   public static final String ITEM_SUPERVISED_AUTO_APPLY = "Supervised Auto-Apply (Practice Only)";
 
   public static final String ITEM_RESET_SETTINGS_STABLE =
-      "Reset Settings to STABLE (keeps code, ~5 s)...";
+      "Reset Settings to STABLE (keeps code, ~30-60 s)...";
   public static final String MENU_OVERLAYS = "Overlays";
   public static final String ITEM_REFRESH_OVERLAYS = "Refresh Overlays";
   public static final String ITEM_PUSH_CONFIG_FOLDER = "Push Config Folder...";

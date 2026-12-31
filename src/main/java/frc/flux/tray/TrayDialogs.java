@@ -163,7 +163,7 @@ final class TrayDialogs {
           "Push ALL CSV files in:\n"
               + configDir.toAbsolutePath()
               + "\n\nThis replaces the entire remote deploy/configs/ folder and restarts robot"
-              + " code (~5 s).\nChoose mode:";
+              + " code (~30-60 s).\nChoose mode:";
       int choice =
           JOptionPane.showOptionDialog(
               anchor,

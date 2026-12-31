@@ -170,8 +170,21 @@ final class TraySetupAndLaptopTest {
     assertTrue(
         cmd.contains("-SyncStatusFile \"%SYNC_FILE%\"")
             && cmd.contains("Drive report sync: !LAST_SYNC!")
-            && cmd.contains("else if not \"%PS_RC%\"==\"0\""),
-        "check-laptop.cmd echoes Drive sync status and gates success banner on PS_RC == 0");
+            && cmd.contains("else if not \"%PS_RC%\"==\"0\"")
+            && cmd.contains("--skip-robot")
+            && cmd.contains("-InputFormat None")
+            && cmd.contains("<nul")
+            && cmd.contains("POST_TRIES")
+            && cmd.contains("bundle-manifest.sha256"),
+        "check-laptop.cmd wires Drive sync, PS_RC gate, detached stdin, EOF cap, and bundle check");
+    assertTrue(
+        ps1.contains("[string]$BundleDir")
+            && ps1.contains("[switch]$SkipRobotCheck")
+            && ps1.contains("function Test-VerifiedBundle(")
+            && ps1.contains("function Resolve-LatestBundle(")
+            && ps1.contains("function Remove-ObsoleteOwnedStagingFiles(")
+            && ps1.contains("Laptop ready - Robot not connected."),
+        "setup-ct-laptop.ps1 supports verified bundles, safe cleanup, and read-only robot check");
     java.util.regex.Matcher listDecl =
         java.util.regex.Pattern.compile(
                 "\\$([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*New-Object[^\\r\\n]*List\\[")
@@ -1080,8 +1093,10 @@ final class TraySetupAndLaptopTest {
         FluxTrayTest.readJarMarker(server.rootDir().resolve("jars/prev_stable.jar")),
         "UT-05: prev_stable.jar must stay on V1 when V2 fails to emit heartbeat");
     assertTrue(
-        deployer.getLastDeployConfigWarning().contains("prev_stable was left untouched"),
-        "UT-05: warning must note prev_stable was left untouched");
+        deployer.getLastDeployRestartWarning().contains("prev_stable was left untouched")
+            && deployer.getLastDeployConfigWarning().isBlank(),
+        "UT-05: restart warning must note prev_stable was left untouched without polluting config"
+            + " warning");
 
     // Deploy STABLE V3 where clock advances 500 ms and the old pre-restart heartbeat stays frozen
     // on disk (simulating a dead new JVM after SIGKILL left the prior heartbeat behind).

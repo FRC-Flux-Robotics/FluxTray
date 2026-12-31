@@ -104,7 +104,9 @@ public final class FluxTrayMain {
                   robot,
                   PostRestartVerifier.Expectation.forRestore(null, expectedStamp),
                   PostRestartVerifier.DEFAULT_TIMEOUT_MS,
-                  PostRestartVerifier.DEFAULT_POLL_INTERVAL_MS);
+                  PostRestartVerifier.DEFAULT_POLL_INTERVAL_MS,
+                  deployer.getLastPreRestartSample(),
+                  deployer.getLastPreRestartClockMs());
           attempt.setObservedRobot(v.observedRobot());
           attempt.setObservedVersion(v.observedVersion());
           if (!v.isVerified()) {
@@ -172,12 +174,21 @@ public final class FluxTrayMain {
                 pkg.getFileName().toString());
         try {
           PackageDeployer.DeployStamp stamp = deployer.deployPackage(pkg, robot, force);
+          String restartWarn = deployer.getLastDeployRestartWarning();
+          if (restartWarn != null && !restartWarn.isBlank()) {
+            String unv = PostRestartVerifier.UNVERIFIED_PREFIX + ": " + restartWarn;
+            System.err.println("WARNING: " + unv);
+            attempt.finish(AttemptJournal.AttemptResult.INSTALLED_NOT_VERIFIED, "3", unv);
+            return 3;
+          }
           PostRestartVerifier.VerificationResult v =
               PostRestartVerifier.verify(
                   robot,
                   PostRestartVerifier.Expectation.forPackage(stamp, null),
                   PostRestartVerifier.DEFAULT_TIMEOUT_MS,
-                  PostRestartVerifier.DEFAULT_POLL_INTERVAL_MS);
+                  PostRestartVerifier.DEFAULT_POLL_INTERVAL_MS,
+                  deployer.getLastPreRestartSample(),
+                  deployer.getLastPreRestartClockMs());
           attempt.setObservedRobot(v.observedRobot());
           attempt.setObservedVersion(v.observedVersion());
           if (!v.isVerified()) {
@@ -836,13 +847,21 @@ public final class FluxTrayMain {
     AttemptJournal.AttemptHandle attempt =
         startCliAttempt(cmd, clockMs, kind, "", robot, targetVersion);
     try {
+      RobotHeartbeatGuard.HeartbeatSample preSample = null;
+      long preClockMs = robot.clockMs().getAsLong();
+      try {
+        preSample = robot.readRobotStateHeartbeatSample();
+      } catch (IOException ignored) {
+      }
       CliMutationResult res = action.run();
       PostRestartVerifier.VerificationResult v =
           PostRestartVerifier.verify(
               robot,
               res.expectation(),
               PostRestartVerifier.DEFAULT_TIMEOUT_MS,
-              PostRestartVerifier.DEFAULT_POLL_INTERVAL_MS);
+              PostRestartVerifier.DEFAULT_POLL_INTERVAL_MS,
+              preSample,
+              preClockMs);
       attempt.setObservedRobot(v.observedRobot());
       attempt.setObservedVersion(v.observedVersion());
       if (!v.isVerified()) {
@@ -1061,6 +1080,67 @@ public final class FluxTrayMain {
     RobotFileOps robot = buildRobotFileOps(cmd, lockout, clockMs);
     PackageDeployer.RobotCodeStatus status = PackageDeployer.inspectRobotCode(robot);
     printStatusRecord(status);
+    if (status.generation() != PackageDeployer.CodeGeneration.UNREACHABLE) {
+      String identity = "";
+      String serial = "";
+      try {
+        identity = robot.detectRobotIdentity();
+      } catch (IOException ignored) {
+      }
+      try {
+        serial = robot.readHardwareSerial();
+      } catch (IOException ignored) {
+      }
+      System.out.println(
+          "Robot Identity    : "
+              + (identity != null && !identity.isBlank() ? identity : "UNKNOWN"));
+      System.out.println(
+          "Hardware Serial   : " + (serial != null && !serial.isBlank() ? serial : "UNKNOWN"));
+      try {
+        RobotHeartbeatGuard.HeartbeatSample sample = robot.readRobotStateHeartbeatSample();
+        RobotFileOps.HeartbeatStatus hb = sample != null ? sample.status() : null;
+        long staleRefMs =
+            (sample != null && sample.remoteEpochSec() > 0L)
+                ? sample.remoteEpochSec() * 1_000L
+                : clockMs.getAsLong();
+        String liveSummary;
+        if (sample == null || !sample.present()) {
+          liveSummary = "ABSENT (jvmRunning=" + (sample != null && sample.robotJvmRunning()) + ")";
+        } else if (hb == null || !hb.valid()) {
+          liveSummary = "CORRUPT (jvmRunning=" + sample.robotJvmRunning() + ")";
+        } else {
+          long ageSec = Math.abs(staleRefMs - hb.epochMs()) / 1_000L;
+          boolean fresh = !hb.isStale(staleRefMs, RobotFileOps.HEARTBEAT_MAX_AGE_MS);
+          String tag;
+          if (!fresh || !sample.robotJvmRunning()) {
+            tag = "STALE_OR_STOPPED";
+          } else if (hb.fmsAttached()) {
+            tag = "FRESH_FMS";
+          } else if (hb.enabled()) {
+            tag = "FRESH_ENABLED";
+          } else {
+            tag = "FRESH_DISABLED";
+          }
+          liveSummary =
+              tag
+                  + " (jvmRunning="
+                  + sample.robotJvmRunning()
+                  + ", age="
+                  + ageSec
+                  + "s, pid="
+                  + sample.heartbeatPid()
+                  + ")";
+        }
+        System.out.println("Heartbeat Live    : " + liveSummary);
+      } catch (IOException ignored) {
+        System.out.println("Heartbeat Live    : UNKNOWN");
+      }
+      List<String> errs = robot.readRecentRobotLogErrors(5);
+      System.out.println("Recent Log Errors : " + errs.size());
+      for (String err : errs) {
+        System.out.println("  ! " + err);
+      }
+    }
     return status.generation() == PackageDeployer.CodeGeneration.UNREACHABLE ? 2 : 0;
   }
 

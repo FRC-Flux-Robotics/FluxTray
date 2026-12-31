@@ -75,6 +75,10 @@ final class DriveWatcherApplyStep {
     return connectedRobotId;
   }
 
+  boolean isLockedOut() {
+    return lockout.isEnabled() || lockout.isFmsAttached();
+  }
+
   /**
    * Resolves the connected robot's identity if reachable (respecting reachability backoff) without
    * triggering error toasts for unidentified robots. Used before checking or latching per-robot

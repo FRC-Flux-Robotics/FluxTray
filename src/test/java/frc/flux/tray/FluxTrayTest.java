@@ -2103,6 +2103,29 @@ public final class FluxTrayTest {
         DsLogWindow.resolveRunTimeWindowMs(runDirNy, nearAudioEnd, nearAudioStart, nearAudioEnd);
     assertEquals(utcTargetMs, mergedWindow[0], "Merged window keeps robot-log start");
     assertEquals(nearAudioEnd, mergedWindow[1], "Merged window includes nearby audio end");
+
+    // Yesterday's .dslog with today's modification time (e.g. copied file) must be excluded,
+    // while an active DS log started 15 min before the window and written into it stays included.
+    Path dsDirCopy = temp.resolve("ds-copied-mtime");
+    Path runDirCopy = temp.resolve("run-copied-mtime");
+    Files.createDirectories(dsDirCopy);
+    Files.createDirectories(runDirCopy);
+    Files.writeString(
+        runDirCopy.resolve("akit_26-11-20_18-00-00.wpilog"), "WPILOG", StandardCharsets.UTF_8);
+    Path yesterdayCopied = dsDirCopy.resolve("2026_11_19_13_00_00.dslog");
+    Path activeSpan = dsDirCopy.resolve("2026_11_20_12_45_00.dslog");
+    Files.writeString(yesterdayCopied, "YESTERDAY_COPIED", StandardCharsets.UTF_8);
+    Files.writeString(activeSpan, "ACTIVE_SPAN", StandardCharsets.UTF_8);
+    Files.setLastModifiedTime(yesterdayCopied, FileTime.fromMillis(utcTargetMs));
+    Files.setLastModifiedTime(activeSpan, FileTime.fromMillis(utcTargetMs + 60_000L));
+    int copiedSpan = DsLogWindow.copyWindowedLocalDsLogs(dsDirCopy, runDirCopy, 0L, 0L, 0L, nyZone);
+    assertEquals(1, copiedSpan, "Active span copied; yesterday's touched/copied .dslog excluded");
+    assertTrue(
+        !Files.isRegularFile(runDirCopy.resolve("2026_11_19_13_00_00.dslog")),
+        "Yesterday's .dslog with today's mtime must be excluded");
+    assertTrue(
+        Files.isRegularFile(runDirCopy.resolve("2026_11_20_12_45_00.dslog")),
+        "Active .dslog started 15 min earlier and still written into window stays included");
   }
 
   private static void testTrayActionCoordinatorSerializesDrivePollsAndOnlySetsBusyOnTransfer()

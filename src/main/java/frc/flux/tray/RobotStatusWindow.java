@@ -707,22 +707,31 @@ final class RobotStatusWindow {
   /** Shows the 7-field staged-change preview and confirms or dismisses by exact content hash. */
   static void showStagedChangeDialog(
       StagedChange change, Consumer<String> onConfirmHash, Consumer<String> onDismissHash) {
-    Object[] options = {TrayLabels.BTN_APPLY_NOW, TrayLabels.BTN_DISMISS, TrayLabels.BTN_CANCEL};
-    JTextArea area = new JTextArea(change.formatPreview(), 12, 68);
+    boolean targetConfirmed = change.hasConfirmedTarget();
+    Object[] options =
+        targetConfirmed
+            ? new Object[] {TrayLabels.BTN_APPLY_NOW, TrayLabels.BTN_DISMISS, TrayLabels.BTN_CANCEL}
+            : new Object[] {TrayLabels.BTN_DISMISS, TrayLabels.BTN_CANCEL};
+    String body =
+        targetConfirmed
+            ? change.formatPreview()
+            : "Connect and identify the target robot before applying.\n\n" + change.formatPreview();
+    JTextArea area = new JTextArea(body, 12, 68);
     configureReadOnly(area);
     int choice =
         JOptionPane.showOptionDialog(
             null,
             new JScrollPane(area),
             "Confirm Staged Update — " + change.sourceName(),
-            JOptionPane.YES_NO_CANCEL_OPTION,
+            targetConfirmed ? JOptionPane.YES_NO_CANCEL_OPTION : JOptionPane.YES_NO_OPTION,
             JOptionPane.WARNING_MESSAGE,
             null,
             options,
-            options[2]);
-    if (choice == 0 && onConfirmHash != null) {
+            options[options.length - 1]);
+    if (targetConfirmed && choice == 0 && onConfirmHash != null) {
       onConfirmHash.accept(change.contentHash());
-    } else if (choice == 1 && onDismissHash != null) {
+    } else if (((targetConfirmed && choice == 1) || (!targetConfirmed && choice == 0))
+        && onDismissHash != null) {
       onDismissHash.accept(change.contentHash());
     }
   }

@@ -14,6 +14,7 @@ on:
       - 'libs/**'
       - '.github/workflows/windows-scripts-ci.yml'
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -130,13 +131,63 @@ jobs:
           if (-not (Test-Path -LiteralPath $syncedFile)) { throw "Missing synced report at $syncedFile" }
           Write-Host "Sync runtime check OK ($($syncRes.Detail))"
 
-          # End-to-end -CheckOnly -NoLaunch (Driver Station absent on runner -> exit 1).
+          # Exercise SemVer bundle selection, manifest verification, tamper/partial rejection, and safe cleanup.
+          $bHub = Join-Path $tmp 'bundle-hub'
+          $b1 = Join-Path $bHub 'bundles\v2027.1.3-aaa'
+          $b2 = Join-Path $bHub 'bundles\v2027.1.10-bbb'
+          New-Item -ItemType Directory -Force -Path $b1, $b2 | Out-Null
+          [System.IO.File]::WriteAllText((Join-Path $b1 'setup-ct-laptop.ps1'), "v3", $utf8NoBom)
+          $h1 = (Get-FileHash -LiteralPath (Join-Path $b1 'setup-ct-laptop.ps1') -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText((Join-Path $b1 'bundle-manifest.sha256'), "$h1  setup-ct-laptop.ps1`n", $utf8NoBom)
+          Copy-Item -LiteralPath $ps1Path -Destination (Join-Path $b2 'setup-ct-laptop.ps1') -Force
+          [System.IO.File]::WriteAllText((Join-Path $b2 'STABLE_v2027.1.0_roborio-2026_fluxpkg.zip'), "ZIP", $utf8NoBom)
+          $h2p = (Get-FileHash -LiteralPath (Join-Path $b2 'setup-ct-laptop.ps1') -Algorithm SHA256).Hash.ToLowerInvariant()
+          $h2z = (Get-FileHash -LiteralPath (Join-Path $b2 'STABLE_v2027.1.0_roborio-2026_fluxpkg.zip') -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText((Join-Path $b2 'bundle-manifest.sha256'), "$h2p  setup-ct-laptop.ps1`n$h2z  STABLE_v2027.1.0_roborio-2026_fluxpkg.zip`n", $utf8NoBom)
+          $resB = Resolve-LatestBundle '' $bHub
+          if (-not $resB.Valid -or $resB.Version -ne 'v2027.1.10-bbb') { throw "Expected valid v2027.1.10-bbb, got $($resB.Version) valid=$($resB.Valid) reason=$($resB.Reason)" }
+          [System.IO.File]::WriteAllText((Join-Path $b2 'sync.part'), "x", $utf8NoBom)
+          if ((Resolve-LatestBundle '' $bHub).Valid) { throw "Expected partial-sync bundle rejection" }
+          Remove-Item -LiteralPath (Join-Path $b2 'sync.part') -Force
+          [System.IO.File]::WriteAllText((Join-Path $b2 'STABLE_v2027.1.0_roborio-2026_fluxpkg.zip'), "TAMPERED", $utf8NoBom)
+          if ((Resolve-LatestBundle '' $bHub).Valid) { throw "Expected tampered bundle rejection" }
+          [System.IO.File]::WriteAllText((Join-Path $b2 'STABLE_v2027.1.0_roborio-2026_fluxpkg.zip'), "ZIP", $utf8NoBom)
+          $cDir = Join-Path $tmp 'cleanup-inst'
+          $cRepo = Join-Path $cDir 'Flux-RoboRIO-2027'
+          New-Item -ItemType Directory -Force -Path $cDir, $cRepo | Out-Null
+          foreach ($f in @('FluxTray.jar.old','FluxTray.jar.bak','r2-diag.cmd','foo.tmp','EXPERIMENTAL_x_fluxpkg.zip','STABLE_old_fluxpkg.zip','STABLE_keep_fluxpkg.zip','student-notes.txt','laptop-id.txt')) {
+            [System.IO.File]::WriteAllText((Join-Path $cDir $f), "x", $utf8NoBom)
+          }
+          [System.IO.File]::WriteAllText((Join-Path $cRepo 'MyAuto.java'), "x", $utf8NoBom)
+          $rem = @(Remove-ObsoleteOwnedStagingFiles $cDir 'STABLE_keep_fluxpkg.zip' $true)
+          if ($rem.Count -ne 6) { throw "Expected 6 obsolete files removed, got $($rem.Count): $($rem -join ',')" }
+          foreach ($keep in @('STABLE_keep_fluxpkg.zip','student-notes.txt','laptop-id.txt','Flux-RoboRIO-2027\MyAuto.java')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $cDir $keep))) { throw "Cleanup deleted protected file: $keep" }
+          }
+          Write-Host "Bundle verification and safe cleanup OK"
+
+          # Verify Parse-RobotStatusOutput flags ENABLED/FMS/missing prev_stable/fw mismatch and accepts FRESH_DISABLED.
+          $okRaw = "Robot Identity    : CHASSIS_3`nHardware Serial   : 025CDDCC`nHeartbeat Live    : FRESH_DISABLED (jvmRunning=true, age=0s, pid=123)`nDeploy Stamp      : STABLE_v2027.1.0_roborio-2026 [STABLE] git=6a318b5a`nprev_stable.jar   : PRESENT`nRecent Log Errors : 0"
+          $pOk = Parse-RobotStatusOutput $okRaw 'CHASSIS_3'
+          if (-not $pOk.Ok) { throw "Expected healthy status OK, got: $($pOk.Issues -join '; ')" }
+          $enRaw = $okRaw.Replace('FRESH_DISABLED', 'FRESH_ENABLED')
+          $pEn = Parse-RobotStatusOutput $enRaw 'CHASSIS_3'
+          if ($pEn.Ok -or -not (($pEn.Issues -join ' ') -match 'ENABLED')) { throw "Expected ENABLED to be flagged!" }
+          $fmsRaw = $okRaw.Replace('FRESH_DISABLED', 'FRESH_FMS')
+          $pFms = Parse-RobotStatusOutput $fmsRaw 'CHASSIS_3'
+          if ($pFms.Ok -or -not (($pFms.Issues -join ' ') -match 'FMS')) { throw "Expected FMS to be flagged!" }
+          $badRaw = $okRaw.Replace('PRESENT', 'ABSENT').Replace('Recent Log Errors : 0', "Recent Log Errors : 3`n  ! FirmwareVersNotCompatible")
+          $pBad = Parse-RobotStatusOutput $badRaw 'CHASSIS_3'
+          if ($pBad.Ok -or -not $pBad.HasFwMismatch -or -not (($pBad.Issues -join ' ') -match '3 recent log')) { throw "Expected fw mismatch + 3 errors + missing prev_stable: $($pBad.Issues -join '; ')" }
+          Write-Host "Robot status parser checks OK"
+
+          # End-to-end -CheckOnly -NoLaunch -SkipRobotCheck (Driver Station absent on runner -> exit 1).
           $failFile = Join-Path $tmp 'failed.txt'
           $ptrFile = Join-Path $tmp 'ptr.txt'
           $syncFile = Join-Path $tmp 'sync.txt'
           $prevEap = $ErrorActionPreference
           $ErrorActionPreference = 'Continue'
-          $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ps1Path -CheckOnly -NoLaunch -HubDir $hub -InstallDir $inst -StateDir $state -FailedChecksFile $failFile -ReportPointerFile $ptrFile -SyncStatusFile $syncFile 2>&1 | Out-String)
+          $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ps1Path -CheckOnly -NoLaunch -SkipRobotCheck -HubDir $hub -InstallDir $inst -StateDir $state -FailedChecksFile $failFile -ReportPointerFile $ptrFile -SyncStatusFile $syncFile 2>&1 | Out-String)
           $rc = $LASTEXITCODE
           $ErrorActionPreference = $prevEap
           Write-Host $out
@@ -194,6 +245,33 @@ jobs:
           if errorlevel 1 (
             type "%RUNNER_TEMP%\cmd-interactive.txt"
             echo Missing bottom Drive report sync line in interactive output!
+            exit /b 1
+          )
+          REM Verify Start-Practice bundle-manifest verification (valid bundle runs; tampered bundle fails closed before PS1).
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$h = Join-Path $env:RUNNER_TEMP 'cmd-bhub'; if (Test-Path $h) { Remove-Item -Recurse -Force $h }; $b = Join-Path $h 'bundles\v2027.1.3-ci'; New-Item -ItemType Directory -Force -Path $b | Out-Null; Copy-Item 'scripts\check-laptop.cmd' (Join-Path $h 'Start-Practice.cmd'); [IO.File]::WriteAllText((Join-Path $b 'setup-ct-laptop.ps1'), 'Write-Host BUNDLE_SCRIPT_RAN; exit 0', (New-Object Text.UTF8Encoding($false))); $sha = (Get-FileHash (Join-Path $b 'setup-ct-laptop.ps1') -Algorithm SHA256).Hash.ToLowerInvariant(); [IO.File]::WriteAllText((Join-Path $b 'bundle-manifest.sha256'), ($sha + '  setup-ct-laptop.ps1'), (New-Object Text.UTF8Encoding($false)))"
+          call "%RUNNER_TEMP%\cmd-bhub\Start-Practice.cmd" --check --no-launch --skip-robot > "%RUNNER_TEMP%\cmd-bok.txt" 2>&1
+          if not "%ERRORLEVEL%"=="0" (
+            type "%RUNNER_TEMP%\cmd-bok.txt"
+            echo Expected valid bundle launch exit 0
+            exit /b 1
+          )
+          findstr /C:"BUNDLE_SCRIPT_RAN" "%RUNNER_TEMP%\cmd-bok.txt" >nul
+          if errorlevel 1 (
+            type "%RUNNER_TEMP%\cmd-bok.txt"
+            echo Valid bundle did not execute verified setup-ct-laptop.ps1!
+            exit /b 1
+          )
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "[IO.File]::WriteAllText((Join-Path $env:RUNNER_TEMP 'cmd-bhub\bundles\v2027.1.3-ci\setup-ct-laptop.ps1'), 'Write-Host BUNDLE_SCRIPT_RAN; exit 0', (New-Object Text.UTF8Encoding($true)))"
+          call "%RUNNER_TEMP%\cmd-bhub\Start-Practice.cmd" --check --no-launch --skip-robot > "%RUNNER_TEMP%\cmd-bbad.txt" 2>&1
+          if not "%ERRORLEVEL%"=="1" (
+            type "%RUNNER_TEMP%\cmd-bbad.txt"
+            echo Expected tampered bundle launch exit 1
+            exit /b 1
+          )
+          findstr /C:"BUNDLE_SCRIPT_RAN" "%RUNNER_TEMP%\cmd-bbad.txt" >nul
+          if not errorlevel 1 (
+            type "%RUNNER_TEMP%\cmd-bbad.txt"
+            echo Tampered bundle executed setup-ct-laptop.ps1!
             exit /b 1
           )
           exit /b 0

@@ -22,6 +22,7 @@ public final class DsLogWindow {
 
   public static final long DSLOG_WINDOW_PAD_MS = 4L * 60L * 1_000L;
   public static final long AUDIO_CORRELATION_MAX_GAP_MS = 30L * 60L * 1_000L;
+  public static final long MAX_ACTIVE_DSLOG_SPAN_MS = 2L * 60L * 60L * 1_000L;
 
   // Match both underscore format (YYYY_MM_DD_HH_MM_SS) and NI FRC DS 2026 (YYYY_MM_DD HH_MM_SS
   // Wed).
@@ -69,14 +70,23 @@ public final class DsLogWindow {
         try {
           long mtimeMs = Files.getLastModifiedTime(f).toMillis();
           long nameTsMs = parseDsLogNameEpochMs(f.getFileName().toString(), localZone);
-          boolean mtimeMatches =
-              isYearAtLeast2025(mtimeMs) && mtimeMs >= winStart && mtimeMs <= winEnd;
-          boolean nameMatches =
-              nameTsMs > 0L
-                  && isYearAtLeast2025(nameTsMs)
-                  && nameTsMs >= winStart
-                  && nameTsMs <= winEnd;
-          if (mtimeMatches || nameMatches) {
+          boolean hasValidNameTs = nameTsMs > 0L && isYearAtLeast2025(nameTsMs);
+          boolean mtimeValid = isYearAtLeast2025(mtimeMs);
+          boolean matches;
+          if (hasValidNameTs) {
+            boolean nameInWindow = nameTsMs >= winStart && nameTsMs <= winEnd;
+            // Allow an active DS log that opened shortly before the run and was still written into
+            // the window, while rejecting older logs whose mtime was bumped later by copying.
+            boolean activeSessionSpan =
+                mtimeValid
+                    && nameTsMs < winStart
+                    && mtimeMs >= winStart
+                    && (mtimeMs - nameTsMs) <= MAX_ACTIVE_DSLOG_SPAN_MS;
+            matches = nameInWindow || activeSessionSpan;
+          } else {
+            matches = mtimeValid && mtimeMs >= winStart && mtimeMs <= winEnd;
+          }
+          if (matches) {
             Path dest = runDir.resolve(f.getFileName());
             try {
               Files.copy(f, dest, StandardCopyOption.REPLACE_EXISTING);

@@ -33,6 +33,7 @@ final class DriveWatcherStateStore {
   private static final String PLATFORM_REJ_PKG_PREFIX = "platformRejPkg.";
   private static final String ROBOT_REJ_PKG_PREFIX = "robotRejPkg.";
   private static final String ROBOT_REJ_CFG_PREFIX = "robotRejCfg.";
+  private static final String ROBOT_UNVERIFIED_PKG_PREFIX = "robotUnverifiedPkg.";
 
   private final Path stateFile;
   private final NotificationSink notifications;
@@ -45,6 +46,7 @@ final class DriveWatcherStateStore {
   final Map<String, String> appliedConfigsHashByRobot = new LinkedHashMap<>();
   final Map<String, Boolean> hadActiveConfigsByRobot = new LinkedHashMap<>();
   final Map<String, String> rejectedConfigsHashByRobot = new LinkedHashMap<>();
+  final Map<String, String> unverifiedPackageByRobot = new LinkedHashMap<>();
 
   private String lastStateIoErrorKey = null;
 
@@ -157,6 +159,13 @@ final class DriveWatcherStateStore {
           }
         } else if (key.startsWith(ROBOT_REJ_CFG_PREFIX)) {
           rejectedConfigsHashByRobot.put(key.substring(ROBOT_REJ_CFG_PREFIX.length()).trim(), val);
+        } else if (key.startsWith(ROBOT_UNVERIFIED_PKG_PREFIX)) {
+          String robotKey =
+              DriveWatcherApplyStep.normalizeRobotKey(
+                  key.substring(ROBOT_UNVERIFIED_PKG_PREFIX.length()));
+          if (robotKey != null && !DriveWatcherApplyStep.BOOTSTRAP_ROBOT_KEY.equals(robotKey)) {
+            unverifiedPackageByRobot.put(robotKey, val);
+          }
         }
       }
       for (String robotKey : appliedPackageHashByRobot.keySet()) {
@@ -188,6 +197,7 @@ final class DriveWatcherStateStore {
       allRobots.addAll(hadActivePackageByRobot.keySet());
       allRobots.addAll(hadActiveConfigsByRobot.keySet());
       allRobots.addAll(rejectedPackageHashByRobot.keySet());
+      allRobots.addAll(unverifiedPackageByRobot.keySet());
       for (String robotKey : allRobots) {
         if (DriveWatcherApplyStep.BOOTSTRAP_ROBOT_KEY.equals(robotKey)
             || RobotFileOps.isUnknownRobotIdentity(robotKey)) {
@@ -199,6 +209,8 @@ final class DriveWatcherStateStore {
             sb, ROBOT_CFG_KEY_PREFIX + robotKey, appliedConfigsHashByRobot.get(robotKey));
         appendJsonField(
             sb, ROBOT_REJ_PKG_PREFIX + robotKey, rejectedPackageHashByRobot.get(robotKey));
+        appendJsonField(
+            sb, ROBOT_UNVERIFIED_PKG_PREFIX + robotKey, unverifiedPackageByRobot.get(robotKey));
         if (Boolean.TRUE.equals(hadActivePackageByRobot.get(robotKey))) {
           sb.append(",\n  ")
               .append(FluxJson.quote(ROBOT_ACTIVE_PKG_PREFIX + robotKey))

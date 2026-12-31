@@ -128,7 +128,7 @@ final class TrayLabelsTest {
         "Required codeMenu labels scoped correctly (nested Rollback kept separate)");
     assertTrue(rollbackMenu.contains("\"Refresh Slots\""), "rollbackMenu holds Refresh Slots");
     assertTrue(
-        configMenu.contains("\"Reset Settings to STABLE (keeps code, ~5 s)...\"")
+        configMenu.contains("\"Reset Settings to STABLE (keeps code, ~30-60 s)...\"")
             && configMenu.contains("\"Overlays\"")
             && !configMenu.contains("\"Refresh Overlays\""),
         "Required configMenu labels scoped correctly (nested Overlays kept separate)");

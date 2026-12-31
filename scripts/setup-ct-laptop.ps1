@@ -26,7 +26,9 @@ param(
   [string]$FailedChecksFile = "",
   [string]$ReportPointerFile = "",
   [string]$SyncStatusFile = "",
-  [string]$ShareReportPath = ""
+  [string]$ShareReportPath = "",
+  [string]$BundleDir = "",
+  [switch]$SkipRobotCheck
 )
 
 $ErrorActionPreference = "Stop"
@@ -314,8 +316,9 @@ function Invoke-NativeCapture([string]$Exe, [string[]]$CommandArgs) {
     $ErrorActionPreference = $prevPref
   }
   return [pscustomobject]@{
-    ExitCode = $code
-    Output   = ($lines -join " ").Trim()
+    ExitCode  = $code
+    Output    = ($lines -join " ").Trim()
+    RawOutput = ($lines -join "`n").Trim()
   }
 }
 
@@ -697,6 +700,159 @@ function Sync-PendingLaptopChecks([string]$HubDirPath, [string]$ResolvedLaptopId
   }
 }
 
+function Test-VerifiedBundle([string]$DirPath) {
+  if ([string]::IsNullOrWhiteSpace($DirPath) -or (-not (Test-Path -LiteralPath $DirPath -PathType Container))) {
+    return [pscustomobject]@{ Valid = $false; Version = ""; Dir = $DirPath; Files = @{}; Reason = "Bundle directory missing." }
+  }
+  $version = [System.IO.Path]::GetFileName($DirPath.TrimEnd("\", "/"))
+  $markers = Get-ChildItem -LiteralPath $DirPath -File -ErrorAction SilentlyContinue | Where-Object {
+    $_.Name -match '\.(part|tmp|gdownload|partial|crdownload|download)$'
+  }
+  if ($markers) {
+    return [pscustomobject]@{ Valid = $false; Version = $version; Dir = $DirPath; Files = @{}; Reason = "Partial sync marker present (Drive still syncing)." }
+  }
+  $manifestPath = [System.IO.Path]::Combine($DirPath, "bundle-manifest.sha256")
+  if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+    return [pscustomobject]@{ Valid = $false; Version = $version; Dir = $DirPath; Files = @{}; Reason = "Missing bundle-manifest.sha256." }
+  }
+  $files = @{}
+  $missing = @()
+  $mismatched = @()
+  $rawLines = Get-Content -LiteralPath $manifestPath -Encoding UTF8 -ErrorAction Stop
+  foreach ($raw in $rawLines) {
+    $line = if ($null -eq $raw) { "" } else { $raw.Trim() }
+    if ([string]::IsNullOrEmpty($line) -or $line.StartsWith("#")) { continue }
+    if ($line -notmatch '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
+      return [pscustomobject]@{ Valid = $false; Version = $version; Dir = $DirPath; Files = @{}; Reason = "Malformed line in bundle-manifest.sha256." }
+    }
+    $expectedHash = $matches[1].ToUpperInvariant()
+    $relName = $matches[2].Trim()
+    if ($relName.Contains("..") -or $relName.Contains("\") -or $relName.Contains("/") -or $relName.Contains(":")) {
+      return [pscustomobject]@{ Valid = $false; Version = $version; Dir = $DirPath; Files = @{}; Reason = "Invalid file path in manifest: $relName." }
+    }
+    $fullPath = [System.IO.Path]::Combine($DirPath, $relName)
+    if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
+      $missing += $relName
+      continue
+    }
+    $actualHash = (Get-FileHash -LiteralPath $fullPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToUpperInvariant()
+    if ($actualHash -ne $expectedHash) {
+      $mismatched += $relName
+      continue
+    }
+    $files[$relName] = $fullPath
+  }
+  if ($files.Count -eq 0 -and $missing.Count -eq 0 -and $mismatched.Count -eq 0) {
+    return [pscustomobject]@{ Valid = $false; Version = $version; Dir = $DirPath; Files = @{}; Reason = "bundle-manifest.sha256 is empty." }
+  }
+  if ($missing.Count -gt 0 -or $mismatched.Count -gt 0) {
+    $parts = @()
+    if ($missing.Count -gt 0) { $parts += ("missing: " + ($missing -join ", ")) }
+    if ($mismatched.Count -gt 0) { $parts += ("checksum mismatch: " + ($mismatched -join ", ")) }
+    return [pscustomobject]@{ Valid = $false; Version = $version; Dir = $DirPath; Files = $files; Reason = ($parts -join "; ") }
+  }
+  return [pscustomobject]@{ Valid = $true; Version = $version; Dir = $DirPath; Files = $files; Reason = "OK" }
+}
+
+function Resolve-LatestBundle([string]$ExplicitBundleDir, [string]$HubPath) {
+  if (-not [string]::IsNullOrWhiteSpace($ExplicitBundleDir)) {
+    return Test-VerifiedBundle $ExplicitBundleDir
+  }
+  if ([string]::IsNullOrWhiteSpace($HubPath) -or (-not (Test-Path -LiteralPath $HubPath -PathType Container))) {
+    return $null
+  }
+  $bundlesRoot = [System.IO.Path]::Combine($HubPath, "bundles")
+  if (-not (Test-Path -LiteralPath $bundlesRoot -PathType Container)) {
+    return $null
+  }
+  $dirs = @(Get-ChildItem -LiteralPath $bundlesRoot -Directory -Filter "v*" -ErrorAction SilentlyContinue | Sort-Object -Descending -Property {
+    if ($_.Name -match '^v(\d+)\.(\d+)\.(\d+)(.*)$') {
+      $relTag = if ([string]::IsNullOrEmpty($matches[4])) { "1" } else { "0" }
+      ("{0:D6}.{1:D6}.{2:D6}.{3}:{4}" -f [int]$matches[1], [int]$matches[2], [int]$matches[3], $relTag, $_.Name)
+    } else {
+      ("000000.000000.000000.0:{0}" -f $_.Name)
+    }
+  })
+  if ($dirs.Count -eq 0) {
+    return $null
+  }
+  return Test-VerifiedBundle $dirs[0].FullName
+}
+
+function Remove-ObsoleteOwnedStagingFiles([string]$InstallDirPath, [string]$KeepStableName, [bool]$JarVerified) {
+  $removed = @()
+  if ([string]::IsNullOrWhiteSpace($InstallDirPath) -or (-not (Test-Path -LiteralPath $InstallDirPath -PathType Container))) {
+    return $removed
+  }
+  $items = @(Get-ChildItem -LiteralPath $InstallDirPath -File -ErrorAction SilentlyContinue)
+  foreach ($f in $items) {
+    $n = $f.Name
+    $isObsolete = $false
+    if ($n -match '\.(tmp|part|gdownload)$') {
+      $isObsolete = $true
+    } elseif ($JarVerified -and ($n -eq "FluxTray.jar.old" -or $n -eq "FluxTray.jar.bak" -or $n -eq "FluxTray.jar.prev")) {
+      $isObsolete = $true
+    } elseif ($n -match '^r2-.*\.(cmd|ps1)$') {
+      $isObsolete = $true
+    } elseif ($n -match '^EXPERIMENTAL_.*_fluxpkg\.zip$') {
+      $isObsolete = $true
+    } elseif ((-not [string]::IsNullOrWhiteSpace($KeepStableName)) -and ($n -match '^STABLE_.*_fluxpkg\.zip$') -and (-not [string]::Equals($n, $KeepStableName, [System.StringComparison]::OrdinalIgnoreCase))) {
+      $isObsolete = $true
+    }
+    if ($isObsolete) {
+      try {
+        Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop
+        $removed += $n
+      } catch { }
+    }
+  }
+  return $removed
+}
+
+function Parse-RobotStatusOutput([string]$RawText, [string]$ExpectedRobotId) {
+  $text = if ($null -eq $RawText) { "" } else { $RawText }
+  $obsId = if ($text -match '(?m)^Robot Identity\s*:\s*(\S+)') { $matches[1].Trim() } else { "UNKNOWN" }
+  $obsSerial = if ($text -match '(?m)^Hardware Serial\s*:\s*(\S+)') { $matches[1].Trim() } else { "UNKNOWN" }
+  $obsHbLive = if ($text -match '(?m)^Heartbeat Live\s*:\s*([^\r\n]+)') { $matches[1].Trim() } else { "UNKNOWN" }
+  $obsStamp = if ($text -match '(?m)^Deploy Stamp\s*:\s*([^\r\n]+)') { $matches[1].Trim() } else { "UNKNOWN" }
+  $obsPrev = if ($text -match '(?m)^prev_stable\.jar\s*:\s*(\S+)') { $matches[1].Trim() } else { "UNKNOWN" }
+  $obsErrCnt = if ($text -match '(?m)^Recent Log Errors\s*:\s*(\d+)') { [int]$matches[1] } else { -1 }
+  $hasFwMismatch = $text -match 'FirmwareVersNotCompatible'
+  $summaryLine = "id=$obsId, serial=$obsSerial, hb=$obsHbLive, stamp=$obsStamp, prev_stable=$obsPrev, logErrors=$obsErrCnt"
+  $issues = @()
+  if ($obsId -eq "UNKNOWN" -or (-not [string]::Equals($obsId, $ExpectedRobotId, [System.StringComparison]::OrdinalIgnoreCase))) {
+    $issues += "expected $ExpectedRobotId"
+  }
+  if ($obsHbLive.StartsWith("FRESH_ENABLED")) {
+    $issues += "robot is ENABLED"
+  } elseif ($obsHbLive.StartsWith("FRESH_FMS")) {
+    $issues += "robot is attached to FMS"
+  } elseif (-not $obsHbLive.StartsWith("FRESH_DISABLED")) {
+    $issues += "heartbeat not fresh DISABLED"
+  }
+  if ($obsStamp -eq "ABSENT" -or $obsStamp -eq "UNKNOWN") {
+    $issues += "deploy stamp missing"
+  }
+  if ($obsPrev -ne "PRESENT") {
+    $issues += "prev_stable.jar $obsPrev"
+  }
+  if ($hasFwMismatch) {
+    $issues += "CAN firmware mismatch (FirmwareVersNotCompatible)"
+  }
+  if ($obsErrCnt -lt 0) {
+    $issues += "recent log error count unreadable"
+  } elseif ($obsErrCnt -gt 0) {
+    $issues += "$obsErrCnt recent log error(s)"
+  }
+  return [pscustomobject]@{
+    RobotId       = $obsId
+    Summary       = $summaryLine
+    Issues        = $issues
+    HasFwMismatch = [bool]$hasFwMismatch
+    Ok            = ($issues.Count -eq 0)
+  }
+}
+
 $resolvedLaptopId = Resolve-LaptopId $InstallDir $LaptopId ([bool]$CheckOnly)
 $modeLabel = if ($CheckOnly) { "Check only (no changes)" } elseif ($IncludeSourceCheckout) { "Developer setup (includes source checkout)" } else { "Routine check & repair (no source checkout)" }
 Reconcile-InterruptedSetupAttempts
@@ -706,7 +862,7 @@ $savedSharePath = ""
 $exitCode = 1
 
 try {
-  Write-Host "FLUX 10413 Laptop Setup (rev 2026-12-31d)" -ForegroundColor Cyan
+  Write-Host "FLUX 10413 Start Practice / Laptop Setup (rev 2026-12-31e)" -ForegroundColor Cyan
   Write-Section "1. Required Tools (Java 17+, OpenSSH & Driver Station)"
 
   $wpilibJdkBin = "C:\Users\Public\wpilib\2026\jdk\bin"
@@ -776,6 +932,18 @@ try {
     } catch { }
   }
 
+  if ((-not [string]::IsNullOrWhiteSpace($BundleDir)) -and (-not (Test-Path -LiteralPath $HubDir))) {
+    try {
+      $bParent = [System.IO.Path]::GetDirectoryName($BundleDir.TrimEnd("\", "/"))
+      if ($bParent -and ([System.IO.Path]::GetFileName($bParent) -ieq "bundles")) {
+        $derivedHub = [System.IO.Path]::GetDirectoryName($bParent)
+        if ($derivedHub -and (Test-Path -LiteralPath $derivedHub -PathType Container)) {
+          $HubDir = $derivedHub
+        }
+      }
+    } catch { }
+  }
+
   $hubExists = Test-Path $HubDir
   if (Should-RunCheck "hub_folder") {
     if ($hubExists) {
@@ -785,19 +953,40 @@ try {
     }
   }
 
+  $activeBundle = Resolve-LatestBundle $BundleDir $HubDir
+  $bundleBlocked = $false
+  if ($activeBundle) {
+    if ($activeBundle.Valid) {
+      Add-CheckResult "bundle_verify" "REQUIRED" "PASS" "Practice Release Bundle" "Verified $($activeBundle.Version) ($($activeBundle.Files.Count) file(s), SHA-256 OK)." "" $false
+    } else {
+      $bundleBlocked = $true
+      Add-CheckResult "bundle_verify" "REQUIRED" "FAIL" "Practice Release Bundle" "Bundle $($activeBundle.Version) is incomplete or mismatched ($($activeBundle.Reason))." "Wait for Google Drive to finish syncing, then re-run Start Practice. No installed files were replaced." $false
+    }
+  }
+
   $dstTray = Join-Path $InstallDir "FluxTray.jar"
   $trayStaged = $false
   $trayStopBlocked = $false
   if (Should-RunCheck "fluxtray_jar") {
     $hubTray = [System.IO.Path]::Combine($HubDir, "FluxTray.jar")
     $localSiblingTray = Join-Path $scriptRootDir "FluxTray.jar"
-    $srcTray = Select-StagedSourceFile $hubTray $localSiblingTray $dstTray "FluxTray.jar"
+    $srcTray = $null
+    if ($bundleBlocked) {
+      $srcTray = if (Test-Path -LiteralPath $dstTray) { $dstTray } else { $null }
+    } elseif ($activeBundle -and $activeBundle.Valid -and $activeBundle.Files.ContainsKey("FluxTray.jar")) {
+      $srcTray = $activeBundle.Files["FluxTray.jar"]
+    } else {
+      $srcTray = Select-StagedSourceFile $hubTray $localSiblingTray $dstTray "FluxTray.jar"
+    }
 
     if (-not $srcTray) {
-      Add-CheckResult "fluxtray_jar" "REQUIRED" "FAIL" "FluxTray.jar" "Missing in $HubDir, $scriptRootDir, and $InstallDir." "Mount Google Drive FLUX-10413-Hub or copy FluxTray.jar from the mentor USB stick into $InstallDir, then retry." $false
+      $missDetail = if ($bundleBlocked) { "Skipped staging because bundle verification failed, and no local copy exists in $InstallDir." } else { "Missing in $HubDir, $scriptRootDir, and $InstallDir." }
+      Add-CheckResult "fluxtray_jar" "REQUIRED" "FAIL" "FluxTray.jar" $missDetail "Mount Google Drive FLUX-10413-Hub or copy FluxTray.jar from the mentor USB stick into $InstallDir, then retry." $false
     } else {
       $copyErr = ""
-      if (-not $CheckOnly -and -not (Test-SameFilePath $srcTray $dstTray)) {
+      $replacedTray = $false
+      $prevBackup = $dstTray + ".prev"
+      if (-not $CheckOnly -and (-not $bundleBlocked) -and -not (Test-SameFilePath $srcTray $dstTray) -and -not (Test-SameFileHash $srcTray $dstTray)) {
         $stopRes = Stop-FluxTrayIfRunning $StateDir $dstTray
         if ($stopRes.Blocked) {
           $trayStopBlocked = $true
@@ -809,9 +998,20 @@ try {
           }
           try {
             New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-            Copy-Item $srcTray $dstTray -Force
+            if (Test-Path -LiteralPath $dstTray) {
+              Copy-Item -LiteralPath $dstTray -Destination $prevBackup -Force
+            }
+            Copy-Item -LiteralPath $srcTray -Destination $dstTray -Force
+            $replacedTray = $true
           } catch {
             $copyErr = $_.Exception.Message
+            if (Test-Path -LiteralPath $prevBackup) {
+              try {
+                Copy-Item -LiteralPath $prevBackup -Destination $dstTray -Force
+                Remove-Item -LiteralPath $prevBackup -Force -ErrorAction SilentlyContinue
+                $copyErr = "$copyErr (reverted previous FluxTray.jar)"
+              } catch { }
+            }
           }
         }
       }
@@ -828,19 +1028,34 @@ try {
         $selfRes = Invoke-NativeCapture "java" @("-Djava.awt.headless=true", "-jar", $dstTray, "--self-test")
         if ($verRes.ExitCode -eq 0 -and $selfRes.ExitCode -eq 0) {
           $trayStaged = $true
+          if (Test-Path -LiteralPath $prevBackup) {
+            try { Remove-Item -LiteralPath $prevBackup -Force -ErrorAction SilentlyContinue } catch { }
+          }
           Add-CheckResult "fluxtray_jar" "REQUIRED" "PASS" "FluxTray.jar" "$($verRes.Output) — self-test PASS ($dstTray)." "" $false
         } else {
-          Add-CheckResult "fluxtray_jar" "REQUIRED" "FAIL" "FluxTray.jar" "Self-test failed (version rc=$($verRes.ExitCode), self-test rc=$($selfRes.ExitCode))." "Re-copy a fresh FluxTray.jar from Drive or USB (file may be corrupted) and retry." $false
+          $revertNote = ""
+          if ($replacedTray -and (Test-Path -LiteralPath $prevBackup)) {
+            try {
+              Copy-Item -LiteralPath $prevBackup -Destination $dstTray -Force
+              Remove-Item -LiteralPath $prevBackup -Force -ErrorAction SilentlyContinue
+              $revertNote = " Reverted to previous local FluxTray.jar."
+            } catch { }
+          }
+          Add-CheckResult "fluxtray_jar" "REQUIRED" "FAIL" "FluxTray.jar" "Self-test failed (version rc=$($verRes.ExitCode), self-test rc=$($selfRes.ExitCode)).$revertNote" "Re-copy a fresh FluxTray.jar from Drive or USB (file may be corrupted) and retry." $false
         }
       }
     }
 
-    if (-not $CheckOnly) {
+    if (-not $CheckOnly -and (-not $bundleBlocked)) {
       foreach ($helperName in @("setup-ct-laptop.ps1", "check-laptop.cmd")) {
         $hDst = Join-Path $InstallDir $helperName
-        $hSrc = Select-StagedSourceFile ([System.IO.Path]::Combine($HubDir, $helperName)) (Join-Path $scriptRootDir $helperName) $hDst $helperName
-        if ($hSrc -and -not (Test-SameFilePath $hSrc $hDst)) {
-          try { Copy-Item $hSrc $hDst -Force } catch { }
+        $hSrc = if ($activeBundle -and $activeBundle.Valid -and $activeBundle.Files.ContainsKey($helperName)) {
+          $activeBundle.Files[$helperName]
+        } else {
+          Select-StagedSourceFile ([System.IO.Path]::Combine($HubDir, $helperName)) (Join-Path $scriptRootDir $helperName) $hDst $helperName
+        }
+        if ($hSrc -and -not (Test-SameFilePath $hSrc $hDst) -and -not (Test-SameFileHash $hSrc $hDst)) {
+          try { Copy-Item -LiteralPath $hSrc -Destination $hDst -Force } catch { }
         }
       }
     }
@@ -978,26 +1193,38 @@ try {
   }
 
   $dstStable = Join-Path $InstallDir "STABLE_v2027.1.0_roborio-2026_fluxpkg.zip"
+  $stagedStableName = ""
   if (Should-RunCheck "stable_package") {
+    $bundleStableKey = $null
+    if ($activeBundle -and $activeBundle.Valid) {
+      $bundleStableKey = $activeBundle.Files.Keys | Where-Object { $_ -match '^STABLE_.*_fluxpkg\.zip$' } | Sort-Object -Descending | Select-Object -First 1
+    }
     $stableCandidate = $null
-    if ((-not $PreferHub) -and (-not (Test-SameFilePath $scriptRootDir $InstallDir))) {
+    if ($bundleStableKey) {
+      $stableCandidate = Get-Item -LiteralPath $activeBundle.Files[$bundleStableKey] -ErrorAction SilentlyContinue
+    } elseif ((-not $bundleBlocked) -and (-not $PreferHub) -and (-not (Test-SameFilePath $scriptRootDir $InstallDir))) {
       $stableCandidate = Get-ChildItem -Path $scriptRootDir -Filter "STABLE_*_fluxpkg.zip" -File -ErrorAction SilentlyContinue |
         Sort-Object LastWriteTimeUtc -Descending |
         Select-Object -First 1
     }
-    if (-not $stableCandidate -and $hubExists) {
+    if ((-not $bundleBlocked) -and (-not $stableCandidate) -and $hubExists) {
       $stableCandidate = Get-ChildItem -Path $HubDir -Filter "STABLE_*_fluxpkg.zip" -File -ErrorAction SilentlyContinue |
         Sort-Object LastWriteTimeUtc -Descending |
         Select-Object -First 1
     }
     if ($stableCandidate) {
       $dstStable = Join-Path $InstallDir $stableCandidate.Name
+      $stagedStableName = $stableCandidate.Name
       $stableHubPath = if ($hubExists) { [System.IO.Path]::Combine($HubDir, $stableCandidate.Name) } else { "" }
       $stableSiblingPath = Join-Path $scriptRootDir $stableCandidate.Name
-      $chosenStable = Select-StagedSourceFile $stableHubPath $stableSiblingPath $dstStable $stableCandidate.Name
-      if ($chosenStable -and (-not $CheckOnly) -and (-not (Test-SameFilePath $chosenStable $dstStable))) {
+      $chosenStable = if ($bundleStableKey) {
+        $activeBundle.Files[$bundleStableKey]
+      } else {
+        Select-StagedSourceFile $stableHubPath $stableSiblingPath $dstStable $stableCandidate.Name
+      }
+      if ($chosenStable -and (-not $CheckOnly) -and (-not $bundleBlocked) -and (-not (Test-SameFilePath $chosenStable $dstStable)) -and (-not (Test-SameFileHash $chosenStable $dstStable))) {
         try {
-          Copy-Item $chosenStable $dstStable -Force
+          Copy-Item -LiteralPath $chosenStable -Destination $dstStable -Force
           Add-CheckResult "stable_package" "OPTIONAL" "PASS" "STABLE Robot Package" "Staged $($stableCandidate.Name) into $InstallDir." "" $false
         } catch {
           Add-CheckResult "stable_package" "OPTIONAL" "WARN" "STABLE Robot Package" "Could not copy $($stableCandidate.Name): $($_.Exception.Message)" "Confirm write access to $InstallDir and retry." $false
@@ -1013,10 +1240,20 @@ try {
       } else { $null }
       if ($existingStable) {
         $dstStable = $existingStable.FullName
+        $stagedStableName = $existingStable.Name
         Add-CheckResult "stable_package" "OPTIONAL" "PASS" "STABLE Robot Package" "Using existing $($existingStable.Name) in $InstallDir." "" $false
       } else {
         Add-CheckResult "stable_package" "OPTIONAL" "WARN" "STABLE Robot Package" "No STABLE_*_fluxpkg.zip found in $HubDir or $InstallDir." "Copy the current STABLE_*_fluxpkg.zip from Drive or USB into $InstallDir before running Initialize Robot." $false
       }
+    }
+  }
+
+  if ((-not $CheckOnly) -and (-not $bundleBlocked) -and (Should-RunCheck "staging_cleanup")) {
+    $cleaned = @(Remove-ObsoleteOwnedStagingFiles $InstallDir $stagedStableName $trayStaged)
+    if ($cleaned.Count -gt 0) {
+      Add-CheckResult "staging_cleanup" "OPTIONAL" "PASS" "Staging Cleanup" "Removed $($cleaned.Count) obsolete staging file(s): $($cleaned -join ', ') (logs, settings, and repo untouched)." "" $false
+    } else {
+      Add-CheckResult "staging_cleanup" "OPTIONAL" "PASS" "Staging Cleanup" "No obsolete staging files in $InstallDir (logs, settings, and repo untouched)." "" $false
     }
   }
 
@@ -1099,6 +1336,31 @@ try {
     }
   }
 
+  $robotDiagStatus = "NOT_CONNECTED"
+  $robotDiagId = ""
+  if ((-not $SkipRobotCheck) -and $javaOk -and $trayStaged -and (Should-RunCheck "robot_diag")) {
+    Write-Section "5. Attached Robot Diagnostics (Read-Only, No Motion)"
+    $rRes = Invoke-NativeCapture "java" @("-Djava.awt.headless=true", "-jar", $dstTray, "--robot-status", "--host", $RobotHost, "--roborio")
+    if ($rRes.ExitCode -eq 2 -or ($rRes.Output -match 'Generation\s*:\s*UNREACHABLE')) {
+      $robotDiagStatus = "NOT_CONNECTED"
+      Add-CheckResult "robot_diag" "OPTIONAL" "SKIP" "Attached Robot (Read-Only)" "Laptop ready - Robot not connected ($RobotHost unreachable)." "Connect robot by USB (172.22.11.2) or robot Wi-Fi, Disabled and off-field, to inspect it." $false
+    } elseif ($rRes.ExitCode -eq 0) {
+      $parsed = Parse-RobotStatusOutput $rRes.RawOutput $RobotId
+      $robotDiagId = $parsed.RobotId
+      if ($parsed.Ok) {
+        $robotDiagStatus = "CONNECTED_OK"
+        Add-CheckResult "robot_diag" "OPTIONAL" "PASS" "Attached Robot (Read-Only)" $parsed.Summary "" $false
+      } else {
+        $robotDiagStatus = "NEEDS_ATTENTION"
+        $rFix = if ($parsed.HasFwMismatch) { "Update mismatched CAN device firmware in Phoenix Tuner X before enabling drive. Do NOT enable." } else { "Review robot status ($($parsed.Issues -join '; ')); keep robot Disabled and run guided Initialize Robot if needed." }
+        Add-CheckResult "robot_diag" "OPTIONAL" "WARN" "Attached Robot (Read-Only)" "$($parsed.Summary) [ATTENTION: $($parsed.Issues -join '; ')]" $rFix $false
+      }
+    } else {
+      $robotDiagStatus = "UNKNOWN"
+      Add-CheckResult "robot_diag" "OPTIONAL" "WARN" "Attached Robot (Read-Only)" "UNKNOWN (probe exited $($rRes.ExitCode))." "Confirm USB/Wi-Fi connection and retry." $false
+    }
+  }
+
   $preLaunchReqFail = 0
   foreach ($r in $checkResults) {
     if ($r.Status -eq "FAIL" -and $r.Tier -eq "REQUIRED") { $preLaunchReqFail++ }
@@ -1162,6 +1424,15 @@ try {
   }
 
   Write-Section "Summary & Shareable Report"
+  if ($reqFail -eq 0) {
+    if ($robotDiagStatus -eq "CONNECTED_OK") {
+      Write-Host "Laptop ready - Robot connected ($robotDiagId)." -ForegroundColor Green
+    } elseif ($robotDiagStatus -eq "NEEDS_ATTENTION" -or $robotDiagStatus -eq "UNKNOWN") {
+      Write-Host "Laptop ready - Robot needs attention (do NOT enable drive)." -ForegroundColor Yellow
+    } else {
+      Write-Host "Laptop ready - Robot not connected." -ForegroundColor Green
+    }
+  }
   if ($reqFail -eq 0 -and $optWarn -eq 0) {
     Write-Host "PREFLIGHT READY (0 required failures, 0 warnings)." -ForegroundColor Green
   } elseif ($reqFail -eq 0) {

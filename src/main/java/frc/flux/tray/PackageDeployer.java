@@ -259,9 +259,6 @@ public final class PackageDeployer {
     boolean preRestartCaptured;
     RobotHeartbeatGuard.HeartbeatSample preRestartSample;
     long preRestartClockMs;
-    boolean samePidPostFloorRecorded;
-    long samePidPostFloorEpochMs = Long.MIN_VALUE;
-    long samePidPostFloorMonoMs = -1L;
     String configWarning = "";
     List<String> differingCsvs = List.of();
     DeployStamp stamp;
@@ -280,9 +277,13 @@ public final class PackageDeployer {
   private final LongSupplier clockMs;
   private final Map<String, InProgressDeploy> inProgressByTarget = new LinkedHashMap<>();
   private volatile String lastDeployConfigWarning = "";
+  private volatile String lastDeployRestartWarning = "";
   private volatile List<String> lastDeployDifferingCsvs = List.of();
   private volatile boolean lastDeploySwapped = false;
   private volatile boolean lastStablePromoted = false;
+  private volatile boolean lastDeployCleanStable = false;
+  private volatile RobotHeartbeatGuard.HeartbeatSample lastPreRestartSample = null;
+  private volatile long lastPreRestartClockMs = 0L;
   private volatile long stablePromoteTimeoutMs = DEFAULT_STABLE_PROMOTE_TIMEOUT_MS;
   private volatile long stablePromotePollMs = PostRestartVerifier.DEFAULT_POLL_INTERVAL_MS;
 
@@ -323,6 +324,18 @@ public final class PackageDeployer {
     return lastDeployConfigWarning;
   }
 
+  public String getLastDeployRestartWarning() {
+    return lastDeployRestartWarning;
+  }
+
+  RobotHeartbeatGuard.HeartbeatSample getLastPreRestartSample() {
+    return lastPreRestartSample;
+  }
+
+  long getLastPreRestartClockMs() {
+    return lastPreRestartClockMs;
+  }
+
   public List<String> getLastDeployDifferingCsvs() {
     return lastDeployDifferingCsvs;
   }
@@ -340,6 +353,71 @@ public final class PackageDeployer {
     return lastStablePromoted;
   }
 
+  public boolean didLastDeployRequireStablePromotion() {
+    return lastDeployCleanStable;
+  }
+
+  /**
+   * Promotes the currently active {@code deploy/} and JAR into {@code jars/prev_stable.*} when the
+   * robot's {@code deploy-stamp.json} matches the expected clean {@code STABLE} deploy (used for
+   * status-only reconciliation after an {@code Installed, not verified} restart completes).
+   */
+  public synchronized boolean promoteCurrentAsStableIfMatching(
+      RobotFileOps robot,
+      String expectedPackageName,
+      String expectedGitSha,
+      String expectedConfigSha)
+      throws IOException {
+    Objects.requireNonNull(robot, "robot must not be null");
+    String label =
+        expectedPackageName != null && !expectedPackageName.isBlank()
+            ? expectedPackageName
+            : "STABLE";
+    RobotSafetyLockout.TransferLease lease =
+        lockout.beginTransferLeaseOrThrow("promoteStable:" + label);
+    try (lease) {
+      robot.assertRobotDisabledForTransfer("promoteStable");
+      DeployStamp stamp = DeployStamp.fromJson(robot.readRemoteText(REMOTE_DEPLOY_STAMP_PATH));
+      if (stamp == null || !"STABLE".equalsIgnoreCase(stamp.channel())) {
+        return false;
+      }
+      if (expectedPackageName != null
+          && !expectedPackageName.isBlank()
+          && !expectedPackageName.equals(stamp.packageName())) {
+        return false;
+      }
+      if (expectedGitSha != null
+          && !expectedGitSha.isBlank()
+          && !expectedGitSha.equalsIgnoreCase(stamp.gitSha())) {
+        return false;
+      }
+      String activeJarTarget = robot.resolveActiveJarRemotePath();
+      String activeJarSha = robot.remoteFileSha256(activeJarTarget);
+      if (activeJarSha == null || activeJarSha.isBlank()) {
+        return false;
+      }
+      if (!robot.copyRemoteDirectory("deploy", "jars/prev_stable_deploy")) {
+        throw new IOException("Failed to snapshot deploy/ into jars/prev_stable_deploy.");
+      }
+      String existingPrevStableSha = robot.remoteFileSha256("jars/prev_stable.jar");
+      if (existingPrevStableSha == null || !existingPrevStableSha.equalsIgnoreCase(activeJarSha)) {
+        if (!robot.copyRemoteFile(activeJarTarget, "jars/prev_stable.jar")) {
+          throw new IOException(
+              "Failed to snapshot " + activeJarTarget + " into jars/prev_stable.jar.");
+        }
+      }
+      String cfgSha =
+          (expectedConfigSha != null && !expectedConfigSha.isBlank())
+              ? expectedConfigSha
+              : stamp.configSha();
+      if (cfgSha != null && !cfgSha.isBlank()) {
+        robot.writeRemoteText(ConfigSwitcher.LAST_STABLE_CONFIG_SHA_FILE, cfgSha + "\n");
+      }
+      lastStablePromoted = true;
+      return true;
+    }
+  }
+
   void setStablePromoteVerifyTiming(long timeoutMs, long pollMs) {
     this.stablePromoteTimeoutMs = Math.max(0L, timeoutMs);
     this.stablePromotePollMs = Math.max(5L, pollMs);
@@ -355,9 +433,13 @@ public final class PackageDeployer {
   public synchronized DeployStamp deployPackage(
       Path fluxPkgZip, RobotFileOps robot, boolean forceOverwriteOtherLaptop) throws IOException {
     lastDeployConfigWarning = "";
+    lastDeployRestartWarning = "";
     lastDeployDifferingCsvs = List.of();
     lastDeploySwapped = false;
     lastStablePromoted = false;
+    lastDeployCleanStable = false;
+    lastPreRestartSample = null;
+    lastPreRestartClockMs = 0L;
     RobotSafetyLockout.TransferLease lease =
         lockout.beginTransferLeaseOrThrow("deployPackage:" + fluxPkgZip.getFileName());
     Path tempExtract = null;
@@ -503,14 +585,14 @@ public final class PackageDeployer {
       }
 
       boolean cleanStable = "STABLE".equalsIgnoreCase(manifest.channel()) && !manifest.gitDirty();
-      if (cleanStable
-          && !progress.stableSnapshotSaved
-          && !progress.restarted
-          && !progress.preRestartCaptured) {
+      lastDeployCleanStable = cleanStable;
+      if (!progress.restarted && !progress.preRestartCaptured) {
         progress.preRestartClockMs = clockMs.getAsLong();
         progress.preRestartSample = robot.readRobotStateHeartbeatSample();
         progress.preRestartCaptured = true;
       }
+      lastPreRestartSample = progress.preRestartSample;
+      lastPreRestartClockMs = progress.preRestartClockMs;
 
       if (!progress.restarted) {
         robot.restartRobotCode();
@@ -522,15 +604,12 @@ public final class PackageDeployer {
         boolean freshDisabled = waitForFreshDisabledHeartbeat(robot, progress);
         if (!freshDisabled) {
           String warn =
-              "WARNING: Deployed STABLE package '"
+              "Deployed STABLE package '"
                   + manifest.packageName()
                   + "' but did not observe a fresh DISABLED heartbeat after restart;"
                   + " jars/prev_stable was left untouched.";
-          lastDeployConfigWarning =
-              (lastDeployConfigWarning == null || lastDeployConfigWarning.isBlank())
-                  ? warn
-                  : lastDeployConfigWarning + "\n" + warn;
-          System.err.println(warn);
+          lastDeployRestartWarning = warn;
+          System.err.println("WARNING: " + warn);
         } else {
           if (!robot.copyRemoteDirectory("deploy", "jars/prev_stable_deploy")) {
             throw new IOException("Failed to snapshot deploy/ into jars/prev_stable_deploy.");
@@ -565,13 +644,9 @@ public final class PackageDeployer {
     long timeoutMs = stablePromoteTimeoutMs;
     long pollMs = stablePromotePollMs;
     long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
-    RobotHeartbeatGuard.HeartbeatSample preSample = progress.preRestartSample;
-    RobotFileOps.HeartbeatStatus preHb = preSample != null ? preSample.status() : null;
-    boolean hadPreValid = preHb != null && preHb.valid() && preHb.heartbeat() != null;
-    long preEpochMs = hadPreValid ? preHb.epochMs() : Long.MIN_VALUE;
-    long preMonoMs = hadPreValid ? preHb.heartbeat().monoMs() : -1L;
-    long prePid = hadPreValid ? preSample.heartbeatPid() : -1L;
-    long firstPostClockMs = Long.MIN_VALUE;
+    PostRestartVerifier.FreshnessTracker tracker =
+        new PostRestartVerifier.FreshnessTracker(
+            progress.preRestartSample, progress.preRestartClockMs);
     IOException lastIoEx = null;
 
     while (true) {
@@ -580,58 +655,10 @@ public final class PackageDeployer {
       try {
         RobotHeartbeatGuard.HeartbeatSample sample = robot.readRobotStateHeartbeatSample();
         lastIoEx = null;
-        RobotFileOps.HeartbeatStatus hb = sample != null ? sample.status() : null;
-        long staleRefMs =
-            (sample != null && sample.remoteEpochSec() > 0L)
-                ? sample.remoteEpochSec() * 1_000L
-                : nowMs;
-        if (sample != null
-            && sample.robotJvmRunning()
-            && hb != null
-            && hb.valid()
-            && hb.heartbeat() != null
-            && !hb.enabled()
-            && !hb.fmsAttached()
-            && !hb.isStale(staleRefMs, RobotFileOps.HEARTBEAT_MAX_AGE_MS)) {
-          if (!hadPreValid) {
-            return true;
-          }
-          long curPid = sample.heartbeatPid();
-          if (prePid > 0L && curPid > 0L && curPid != prePid) {
-            return true;
-          }
-          long curMonoMs = hb.heartbeat().monoMs();
-          // Record the first post-restart same-PID sample as a floor so a dying old JVM that wrote
-          // once more before frcKillRobot.sh exited cannot pass as a live post-restart heartbeat.
-          if (!progress.samePidPostFloorRecorded) {
-            progress.samePidPostFloorRecorded = true;
-            progress.samePidPostFloorEpochMs = Math.max(preEpochMs, hb.epochMs());
-            progress.samePidPostFloorMonoMs = curMonoMs;
-            firstPostClockMs = nowMs;
-            shortPollNext = true;
-          } else {
-            boolean advancedPastPostFloor =
-                hb.epochMs() > progress.samePidPostFloorEpochMs
-                    || (progress.samePidPostFloorMonoMs >= 0L
-                        && curMonoMs >= 0L
-                        && curMonoMs != progress.samePidPostFloorMonoMs);
-            if (advancedPastPostFloor) {
-              return true;
-            }
-            if (firstPostClockMs == Long.MIN_VALUE) {
-              firstPostClockMs = nowMs;
-              shortPollNext = true;
-            } else if (nowMs == firstPostClockMs) {
-              // Injected frozen/step-once test clocks never advance inside the poll loop.
-              boolean advancedPastPre =
-                  hb.epochMs() > preEpochMs
-                      || (preMonoMs >= 0L && curMonoMs >= 0L && curMonoMs != preMonoMs);
-              if (nowMs == progress.preRestartClockMs || advancedPastPre) {
-                return true;
-              }
-            }
-          }
+        if (tracker.checkFreshDisabled(sample, nowMs, true) == null) {
+          return true;
         }
+        shortPollNext = tracker.samePidPostFloorRecorded;
       } catch (IOException ioEx) {
         lastIoEx = ioEx;
       } catch (RuntimeException ignored) {
@@ -669,6 +696,12 @@ public final class PackageDeployer {
       ConfigSwitcher.refreshLastStableHashFromRemoteDir(recoveryOps, "deploy/configs");
       recoveryOps.deleteRemoteFile(FluxContracts.TUNED_SNAPSHOT_REMOTE_PATH);
       inProgressByTarget.clear();
+      try {
+        lastPreRestartClockMs = clockMs.getAsLong();
+        lastPreRestartSample = recoveryOps.readRobotStateHeartbeatSample();
+      } catch (IOException ignored) {
+        lastPreRestartSample = null;
+      }
       recoveryOps.restartRobotCode();
     }
   }
@@ -749,6 +782,12 @@ public final class PackageDeployer {
       }
       robot.deleteRemoteFile(FluxContracts.TUNED_SNAPSHOT_REMOTE_PATH);
       inProgressByTarget.clear();
+      try {
+        lastPreRestartClockMs = clockMs.getAsLong();
+        lastPreRestartSample = robot.readRobotStateHeartbeatSample();
+      } catch (IOException ignored) {
+        lastPreRestartSample = null;
+      }
       robot.restartRobotCode();
     }
   }

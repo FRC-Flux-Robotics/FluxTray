@@ -15,8 +15,13 @@ permissions:
   contents: write
 
 jobs:
+  verify-ci:
+    uses: ./.github/workflows/windows-scripts-ci.yml
+
   build-and-release:
+    needs: [verify-ci]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout FluxTray
         uses: actions/checkout@v4

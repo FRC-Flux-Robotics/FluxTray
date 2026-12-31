@@ -256,8 +256,25 @@ public final class RobotBootstrapper {
       emitStep.accept(
           RobotSetupStateStore.SetupStep.STABLE_SEEDED,
           "Seeded " + seededStamp.packageName() + " git=" + seededStamp.gitSha());
-      emit.accept("    Waiting for " + robotId + " DISABLED heartbeat after package restart...");
-      heartbeatConfirmed = waitForMatchingDisabledHeartbeat(recoveryOps, robotId, emit);
+      String restartWarn = deployer.getLastDeployRestartWarning();
+      if (restartWarn != null && !restartWarn.isBlank()) {
+        emit.accept("    WARNING: " + restartWarn);
+        heartbeatConfirmed = false;
+      } else {
+        emit.accept("    Waiting for " + robotId + " DISABLED heartbeat after package restart...");
+        boolean hbOk =
+            waitForMatchingDisabledHeartbeat(
+                recoveryOps,
+                robotId,
+                deployer.getLastPreRestartSample(),
+                deployer.getLastPreRestartClockMs(),
+                emit);
+        boolean needsStable = deployer.didLastDeployRequireStablePromotion();
+        heartbeatConfirmed = hbOk && (!needsStable || deployer.didLastDeployPromoteStable());
+        if (hbOk && needsStable && !deployer.didLastDeployPromoteStable()) {
+          emit.accept("    WARNING: Heartbeat returned, but jars/prev_stable was not promoted.");
+        }
+      }
     }
 
     if (heartbeatConfirmed) {
@@ -288,16 +305,26 @@ public final class RobotBootstrapper {
 
   private boolean waitForMatchingDisabledHeartbeat(
       RobotFileOps robot, String expectedRobotId, Consumer<String> emit) {
+    return waitForMatchingDisabledHeartbeat(robot, expectedRobotId, null, 0L, emit);
+  }
+
+  private boolean waitForMatchingDisabledHeartbeat(
+      RobotFileOps robot,
+      String expectedRobotId,
+      RobotHeartbeatGuard.HeartbeatSample preRestartSample,
+      long preRestartClockMs,
+      Consumer<String> emit) {
     long startNs = System.nanoTime();
     long deadlineNs = startNs + TimeUnit.MILLISECONDS.toNanos(heartbeatWaitMs);
     long nextReportMs = 2_000L;
+    PostRestartVerifier.FreshnessTracker tracker =
+        new PostRestartVerifier.FreshnessTracker(preRestartSample, preRestartClockMs);
     while (true) {
       try {
-        HeartbeatStatus hb = robot.readRobotStateHeartbeat();
-        if (hb != null
-            && hb.valid()
-            && !hb.enabled()
-            && !hb.fmsAttached()
+        RobotHeartbeatGuard.HeartbeatSample sample = robot.readRobotStateHeartbeatSample();
+        HeartbeatStatus hb = sample != null ? sample.status() : null;
+        if (tracker.checkFreshDisabled(sample, robot.clockMs().getAsLong(), true) == null
+            && hb != null
             && expectedRobotId.equalsIgnoreCase(hb.robotId())) {
           return true;
         }
