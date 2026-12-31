@@ -11,8 +11,11 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipException;
@@ -24,6 +27,10 @@ import java.util.zip.ZipOutputStream;
  * peeking, and fail-closed strict validation helper for {@link PackageDeployer}.
  */
 final class PackageArchiveValidator {
+
+  private static final int ELF_MACHINE_ARM = 40;
+  private static final int ELF_MACHINE_AARCH64 = 183;
+  private static final int JAVA_17_CLASS_MAJOR = 61;
 
   private PackageArchiveValidator() {}
 
@@ -136,7 +143,8 @@ final class PackageArchiveValidator {
       throw new PackageValidationException(
           "Missing " + RobotFileOps.DEFAULT_JAR_NAME + " inside " + sourceName);
     }
-    verifyJarArchiveNonEmpty(jarPath, sourceName);
+    verifyJarArchiveAndTargetPlatform(
+        jarPath, sourceName, manifest.targetPlatform(), expectedControllerPlatform);
 
     Path configDir = extractedRoot.resolve("deploy/configs");
     if (!Files.isDirectory(configDir)
@@ -236,9 +244,59 @@ final class PackageArchiveValidator {
     }
   }
 
-  private static void verifyJarArchiveNonEmpty(Path jarPath, String sourceName) {
+  private static void verifyJarArchiveAndTargetPlatform(
+      Path jarPath, String sourceName, String targetPlatform, String expectedControllerPlatform) {
+    String normalizedTarget =
+        targetPlatform != null ? targetPlatform.trim().toLowerCase(Locale.ROOT) : "";
+    String expectedLabel =
+        expectedControllerPlatform != null ? expectedControllerPlatform : targetPlatform;
+    boolean hasAnyEntry = false;
+    boolean hasWpi2026 = false;
+    boolean hasWpi2027 = false;
+    int maxRobotClassMajor = -1;
+    Set<Integer> elfMachines = new LinkedHashSet<>();
+
     try (ZipFile jarZip = new ZipFile(jarPath.toFile())) {
-      if (!jarZip.entries().hasMoreElements()) {
+      var entries = jarZip.entries();
+      byte[] header = new byte[20];
+      while (entries.hasMoreElements()) {
+        ZipEntry entry = entries.nextElement();
+        hasAnyEntry = true;
+        String name = entry.getName();
+        if (name.startsWith("edu/wpi/first/")) {
+          hasWpi2026 = true;
+        } else if (name.startsWith("org/wpilib/")) {
+          hasWpi2027 = true;
+        }
+        if (!entry.isDirectory() && name.startsWith("frc/") && name.endsWith(".class")) {
+          int read = readUpTo(jarZip, entry, header, 8);
+          if (read >= 8
+              && (header[0] & 0xFF) == 0xCA
+              && (header[1] & 0xFF) == 0xFE
+              && (header[2] & 0xFF) == 0xBA
+              && (header[3] & 0xFF) == 0xBE) {
+            int major = ((header[6] & 0xFF) << 8) | (header[7] & 0xFF);
+            if (major > maxRobotClassMajor) {
+              maxRobotClassMajor = major;
+            }
+          }
+        } else if (!entry.isDirectory() && isSharedObjectEntry(name)) {
+          int read = readUpTo(jarZip, entry, header, 20);
+          if (read >= 20
+              && header[0] == 0x7F
+              && header[1] == 'E'
+              && header[2] == 'L'
+              && header[3] == 'F') {
+            int eiData = header[5] & 0xFF;
+            if (eiData == 1) {
+              elfMachines.add((header[18] & 0xFF) | ((header[19] & 0xFF) << 8));
+            } else if (eiData == 2) {
+              elfMachines.add(((header[18] & 0xFF) << 8) | (header[19] & 0xFF));
+            }
+          }
+        }
+      }
+      if (!hasAnyEntry) {
         throw new PackageValidationException(
             "Empty " + RobotFileOps.DEFAULT_JAR_NAME + " archive inside " + sourceName);
       }
@@ -252,6 +310,135 @@ final class PackageArchiveValidator {
               + ex.getMessage(),
           ex);
     }
+
+    if ("systemcore-2027".equals(normalizedTarget)) {
+      if (hasWpi2026 && !hasWpi2027) {
+        throw new PlatformMismatchException(
+            "Platform mismatch: package '"
+                + sourceName
+                + "' claims 'systemcore-2027' but "
+                + RobotFileOps.DEFAULT_JAR_NAME
+                + " contains WPILib 2026 (edu/wpi/first/) classes without org/wpilib/.",
+            expectedLabel,
+            "roborio-2026");
+      }
+      if (elfMachines.contains(ELF_MACHINE_ARM) && !elfMachines.contains(ELF_MACHINE_AARCH64)) {
+        throw new PlatformMismatchException(
+            "Platform mismatch: package '"
+                + sourceName
+                + "' claims 'systemcore-2027' (aarch64) but "
+                + RobotFileOps.DEFAULT_JAR_NAME
+                + " embeds ARMv7 ELF natives without aarch64 "
+                + elfMachines,
+            expectedLabel,
+            describeElfPlatform(elfMachines));
+      }
+    } else if ("roborio-2026".equals(normalizedTarget)) {
+      if (hasWpi2027 && !hasWpi2026) {
+        throw new PlatformMismatchException(
+            "Platform mismatch: package '"
+                + sourceName
+                + "' claims 'roborio-2026' but "
+                + RobotFileOps.DEFAULT_JAR_NAME
+                + " contains WPILib 2027 (org/wpilib/) classes without edu/wpi/first/.",
+            expectedLabel,
+            "systemcore-2027");
+      }
+      if (maxRobotClassMajor > JAVA_17_CLASS_MAJOR) {
+        throw new PlatformMismatchException(
+            "Platform mismatch: package '"
+                + sourceName
+                + "' claims 'roborio-2026' (Java 17, classfile <= 61) but "
+                + RobotFileOps.DEFAULT_JAR_NAME
+                + " contains classfile major version "
+                + maxRobotClassMajor,
+            expectedLabel,
+            "systemcore-2027");
+      }
+      if (elfMachines.contains(ELF_MACHINE_AARCH64) && !elfMachines.contains(ELF_MACHINE_ARM)) {
+        throw new PlatformMismatchException(
+            "Platform mismatch: package '"
+                + sourceName
+                + "' claims 'roborio-2026' (ARMv7) but "
+                + RobotFileOps.DEFAULT_JAR_NAME
+                + " embeds aarch64 ELF natives without ARMv7 "
+                + elfMachines,
+            expectedLabel,
+            describeElfPlatform(elfMachines));
+      }
+    }
+  }
+
+  /**
+   * Cross-checks the package's manifest {@code targetPlatform} against the remote controller's
+   * {@code uname -m} architecture when reported (empty/unrecognized output is ignored for custom
+   * mock transports).
+   */
+  static void validateRemoteArchitecture(String targetPlatform, String remoteUnameMachine) {
+    if (targetPlatform == null || remoteUnameMachine == null) {
+      return;
+    }
+    String arch = remoteUnameMachine.trim().toLowerCase(Locale.ROOT);
+    if (arch.isEmpty()) {
+      return;
+    }
+    String normalizedTarget = targetPlatform.trim().toLowerCase(Locale.ROOT);
+    boolean isArm32 = arch.startsWith("arm") && !arch.startsWith("arm64");
+    boolean isArm64 = arch.equals("aarch64") || arch.equals("arm64");
+    boolean isOtherKnown =
+        arch.equals("x86_64")
+            || arch.equals("amd64")
+            || arch.equals("i686")
+            || arch.equals("i386")
+            || arch.equals("riscv64");
+    if ("roborio-2026".equals(normalizedTarget) && (isArm64 || isOtherKnown)) {
+      throw new PlatformMismatchException(
+          "Architecture mismatch: package targets 'roborio-2026' (ARMv7) but controller uname -m"
+              + " reports '"
+              + arch
+              + "'.",
+          isArm64 ? "systemcore-2027" : arch,
+          targetPlatform);
+    }
+    if ("systemcore-2027".equals(normalizedTarget) && (isArm32 || isOtherKnown)) {
+      throw new PlatformMismatchException(
+          "Architecture mismatch: package targets 'systemcore-2027' (aarch64) but controller"
+              + " uname -m reports '"
+              + arch
+              + "'.",
+          isArm32 ? "roborio-2026" : arch,
+          targetPlatform);
+    }
+  }
+
+  private static boolean isSharedObjectEntry(String name) {
+    String lower = name.toLowerCase(Locale.ROOT);
+    return lower.endsWith(".so") || lower.contains(".so.");
+  }
+
+  private static int readUpTo(ZipFile zip, ZipEntry entry, byte[] buf, int maxLen)
+      throws IOException {
+    int total = 0;
+    try (InputStream in = zip.getInputStream(entry)) {
+      while (total < maxLen) {
+        int n = in.read(buf, total, maxLen - total);
+        if (n < 0) {
+          break;
+        }
+        total += n;
+      }
+    }
+    return total;
+  }
+
+  private static String describeElfPlatform(Set<Integer> elfMachines) {
+    if (elfMachines.contains(ELF_MACHINE_ARM) && !elfMachines.contains(ELF_MACHINE_AARCH64)) {
+      return "roborio-2026";
+    }
+    if (elfMachines.contains(ELF_MACHINE_AARCH64) && !elfMachines.contains(ELF_MACHINE_ARM)) {
+      return "systemcore-2027";
+    }
+    return "elf-" + elfMachines;
   }
 
   private static void putTextEntry(ZipOutputStream zos, String name, String text)

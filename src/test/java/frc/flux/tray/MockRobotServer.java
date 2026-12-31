@@ -30,6 +30,7 @@ public final class MockRobotServer implements RobotTransport {
   private volatile String activeHost = "127.0.0.1";
   private volatile String bootEpochId = "boot-epoch-1";
   private volatile String hardwareSerial = "032A1B4C";
+  private volatile String archOverride = null;
   private volatile boolean reachable = true;
   private volatile boolean robotJvmRunning = true;
   private volatile boolean autoRefreshHeartbeat = true;
@@ -87,6 +88,10 @@ public final class MockRobotServer implements RobotTransport {
 
   public void setHardwareSerial(String serial) {
     this.hardwareSerial = serial != null ? serial : "";
+  }
+
+  public void setControllerArchitecture(String arch) {
+    this.archOverride = arch;
   }
 
   public String authorizedKeysText() throws IOException {
@@ -306,6 +311,13 @@ public final class MockRobotServer implements RobotTransport {
     }
     if (cmd.contains("/proc/sys/kernel/random/boot_id")) {
       return new ExecResult(0, bootEpochId + "\n", "");
+    }
+    if (cmd.contains("uname -m")) {
+      String arch =
+          archOverride != null
+              ? archOverride
+              : ("systemcore-2027".equalsIgnoreCase(controllerPlatform) ? "aarch64" : "armv7l");
+      return new ExecResult(0, arch.isEmpty() ? "" : arch + "\n", "");
     }
     if (cmd.contains("/sys/firmware/devicetree/base/serial-number")) {
       return new ExecResult(0, hardwareSerial + "\n", "");

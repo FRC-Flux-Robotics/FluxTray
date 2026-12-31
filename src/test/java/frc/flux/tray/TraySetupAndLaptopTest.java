@@ -865,6 +865,408 @@ final class TraySetupAndLaptopTest {
     }
   }
 
+  static void testUt05PlatformAndPostHeartbeatPrevStablePromotion() throws Exception {
+    Path temp = createTempDir("fluxtray-ut05-");
+    Path cfg = createSampleFluxFigConfigs(temp.resolve("cfg"), "Drivetrain", 60.0);
+    String cfgSha = configShaOf(cfg);
+
+    // 1) systemcore-2027 manifest wrapping a WPILib 2026 (edu/wpi/first/) JAR must be rejected.
+    Path rioJar =
+        writeSyntheticJar(
+            temp.resolve("rio.jar"),
+            "RIO_MARKER",
+            "edu/wpi/first/wpilibj/TimedRobot.class",
+            61,
+            null,
+            -1);
+    Path spoofedScPkg =
+        PackageDeployer.createFluxPkgZip(
+            temp.resolve("STABLE_spoof_sc.fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_spoof_sc", "systemcore-2027", "STABLE", "abc1111", false, cfgSha, "test"),
+            rioJar,
+            cfg);
+    assertThrowsPlatformMismatch(
+        () -> PackageDeployer.validatePackageArchiveLocally(spoofedScPkg, "systemcore-2027"),
+        "UT-05: systemcore-2027 manifest wrapping edu/wpi/first JAR must be rejected");
+
+    // 2) roborio-2026 manifest wrapping org/wpilib/, JDK-25 class (major 69), or aarch64 .so fails.
+    Path scJar =
+        writeSyntheticJar(
+            temp.resolve("sc.jar"),
+            "SC_MARKER",
+            "org/wpilib/framework/TimedRobot.class",
+            61,
+            null,
+            -1);
+    Path spoofedRioPkg =
+        PackageDeployer.createFluxPkgZip(
+            temp.resolve("STABLE_spoof_rio.fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_spoof_rio", "roborio-2026", "STABLE", "abc2222", false, cfgSha, "test"),
+            scJar,
+            cfg);
+    assertThrowsPlatformMismatch(
+        () -> PackageDeployer.validatePackageArchiveLocally(spoofedRioPkg, "roborio-2026"),
+        "UT-05: roborio-2026 manifest wrapping org/wpilib JAR must be rejected");
+
+    Path jdk25Jar =
+        writeSyntheticJar(temp.resolve("jdk25.jar"), "JDK25", "frc/robot/Main.class", 69, null, -1);
+    Path jdk25Pkg =
+        PackageDeployer.createFluxPkgZip(
+            temp.resolve("STABLE_jdk25_rio.fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_jdk25_rio", "roborio-2026", "STABLE", "abc3333", false, cfgSha, "test"),
+            jdk25Jar,
+            cfg);
+    assertThrowsPlatformMismatch(
+        () -> PackageDeployer.validatePackageArchiveLocally(jdk25Pkg, "roborio-2026"),
+        "UT-05: roborio-2026 manifest wrapping JDK-25 classfile (major 69) must be rejected");
+
+    Path arm64SoJar =
+        writeSyntheticJar(
+            temp.resolve("arm64.jar"),
+            "ARM64",
+            "edu/wpi/first/wpilibj/TimedRobot.class",
+            61,
+            "linuxarm64/libtest.so",
+            183);
+    Path arm64Pkg =
+        PackageDeployer.createFluxPkgZip(
+            temp.resolve("STABLE_arm64_rio.fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_arm64_rio", "roborio-2026", "STABLE", "abc4444", false, cfgSha, "test"),
+            arm64SoJar,
+            cfg);
+    assertThrowsPlatformMismatch(
+        () -> PackageDeployer.validatePackageArchiveLocally(arm64Pkg, "roborio-2026"),
+        "UT-05: roborio-2026 manifest wrapping aarch64 ELF .so must be rejected");
+
+    // 2b) Desktop x86_64 (62) transitive .so alone must NOT trigger a false rejection on roboRIO.
+    Path x64SoJar =
+        writeSyntheticJar(
+            temp.resolve("x64.jar"),
+            "X64_DEP",
+            "edu/wpi/first/wpilibj/TimedRobot.class",
+            61,
+            "linuxx86-64/libjna.so",
+            62);
+    Path x64Pkg =
+        PackageDeployer.createFluxPkgZip(
+            temp.resolve("STABLE_x64dep_rio.fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_x64dep_rio", "roborio-2026", "STABLE", "abc4445", false, cfgSha, "test"),
+            x64SoJar,
+            cfg);
+    PackageDeployer.validatePackageArchiveLocally(x64Pkg, "roborio-2026");
+
+    // 3) Matching roborio-2026 JAR (edu/wpi/first + JDK-17 + EM_ARM=40) passes.
+    Path validRioJar =
+        writeSyntheticJar(
+            temp.resolve("valid-rio.jar"),
+            "VALID_RIO_V1",
+            "edu/wpi/first/wpilibj/TimedRobot.class",
+            61,
+            "linuxathena/libtest.so",
+            40);
+    Path validRioPkgV1 =
+        PackageDeployer.createFluxPkgZip(
+            temp.resolve("STABLE_v1_rio.fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_v1_rio", "roborio-2026", "STABLE", "abc5555", false, cfgSha, "test"),
+            validRioJar,
+            cfg);
+    PackageDeployer.validatePackageArchiveLocally(validRioPkgV1, "roborio-2026");
+
+    // 4) Remote uname -m mismatch rejects roborio-2026 package against an aarch64 controller.
+    MockRobotServer wrongArchServer =
+        new MockRobotServer(temp.resolve("wrong-arch"), "roborio-2026");
+    wrongArchServer.setControllerArchitecture("aarch64");
+    RobotSafetyLockout archLockout = new RobotSafetyLockout();
+    RobotFileOps wrongArchOps = wrongArchServer.fileOps(archLockout, System::currentTimeMillis);
+    PackageDeployer archDeployer =
+        new PackageDeployer(archLockout, "test-laptop", System::currentTimeMillis);
+    assertThrowsPlatformMismatch(
+        () -> archDeployer.deployPackage(validRioPkgV1, wrongArchOps, true),
+        "UT-05: roborio-2026 package must be rejected when remote uname -m reports aarch64");
+    assertEquals(0, wrongArchServer.restartCount(), "Wrong-arch deploy must not restart robot");
+
+    // 5) prev_stable.jar is promoted ONLY after restart returns a fresh DISABLED heartbeat.
+    MockRobotServer server = new MockRobotServer(temp.resolve("rio-hb"), "roborio-2026");
+    AtomicLong clock = new AtomicLong(1_767_200_000_000L);
+    server.setClock(clock::get);
+    server.setRobotStateFile(false, false, "FUEL");
+    AtomicBoolean dropHeartbeatOnRestart = new AtomicBoolean(false);
+    AtomicBoolean advanceClockOnRestart = new AtomicBoolean(true);
+    RobotTransport transport =
+        new DelegatingRobotTransport(server) {
+          @Override
+          public ExecResult exec(String remoteCommand, byte[] stdin, Duration timeout)
+              throws IOException {
+            ExecResult res = super.exec(remoteCommand, stdin, timeout);
+            if (remoteCommand != null && remoteCommand.contains("frcKillRobot.sh")) {
+              if (advanceClockOnRestart.get()) {
+                clock.addAndGet(500L);
+              }
+              if (dropHeartbeatOnRestart.get()) {
+                server.clearRobotStateFile();
+              } else {
+                server.setRobotStateFile(false, false, "FUEL");
+              }
+            }
+            return res;
+          }
+        };
+    RobotSafetyLockout lockout = new RobotSafetyLockout();
+    RobotFileOps robot = new RobotFileOps(transport, lockout, clock::get, false);
+    PackageDeployer deployer = new PackageDeployer(lockout, "test-laptop", clock::get);
+    deployer.setStablePromoteVerifyTiming(120L, 15L);
+
+    deployer.deployPackage(validRioPkgV1, robot, true);
+    assertTrue(deployer.didLastDeployPromoteStable(), "Healthy STABLE V1 must promote prev_stable");
+    assertEquals(
+        "VALID_RIO_V1",
+        FluxTrayTest.readJarMarker(server.rootDir().resolve("jars/prev_stable.jar")),
+        "prev_stable.jar holds V1");
+
+    // Deploy STABLE V2 whose restart drops the heartbeat -> prev_stable.jar must remain V1.
+    Path validRioJarV2 =
+        writeSyntheticJar(
+            temp.resolve("valid-rio-v2.jar"),
+            "VALID_RIO_V2_CRASH",
+            "edu/wpi/first/wpilibj/TimedRobot.class",
+            61,
+            "linuxathena/libtest.so",
+            40);
+    Path validRioPkgV2 =
+        PackageDeployer.createFluxPkgZip(
+            temp.resolve("STABLE_v2_rio.fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_v2_rio", "roborio-2026", "STABLE", "abc6666", false, cfgSha, "test"),
+            validRioJarV2,
+            cfg);
+    dropHeartbeatOnRestart.set(true);
+    deployer.deployPackage(validRioPkgV2, robot, true);
+    assertTrue(
+        !deployer.didLastDeployPromoteStable(),
+        "UT-05: crashing STABLE V2 without post-restart heartbeat must NOT promote prev_stable");
+    assertEquals(
+        "VALID_RIO_V1",
+        FluxTrayTest.readJarMarker(server.rootDir().resolve("jars/prev_stable.jar")),
+        "UT-05: prev_stable.jar must stay on V1 when V2 fails to emit heartbeat");
+    assertTrue(
+        deployer.getLastDeployConfigWarning().contains("prev_stable was left untouched"),
+        "UT-05: warning must note prev_stable was left untouched");
+
+    // Deploy STABLE V3 where clock advances 500 ms and the old pre-restart heartbeat stays frozen
+    // on disk (simulating a dead new JVM after SIGKILL left the prior heartbeat behind).
+    server.setRobotStateFile(false, false, "FUEL", clock.get());
+    dropHeartbeatOnRestart.set(false);
+    AtomicBoolean keepOldHeartbeatFrozen = new AtomicBoolean(true);
+    RobotTransport frozenHbTransport =
+        new DelegatingRobotTransport(server) {
+          @Override
+          public ExecResult exec(String remoteCommand, byte[] stdin, Duration timeout)
+              throws IOException {
+            ExecResult res = super.exec(remoteCommand, stdin, timeout);
+            if (remoteCommand != null
+                && remoteCommand.contains("frcKillRobot.sh")
+                && keepOldHeartbeatFrozen.get()) {
+              clock.addAndGet(500L);
+            }
+            return res;
+          }
+        };
+    RobotFileOps frozenHbRobot = new RobotFileOps(frozenHbTransport, lockout, clock::get, false);
+    Path validRioJarV3 =
+        writeSyntheticJar(
+            temp.resolve("valid-rio-v3.jar"),
+            "VALID_RIO_V3_STALE",
+            "edu/wpi/first/wpilibj/TimedRobot.class",
+            61,
+            "linuxathena/libtest.so",
+            40);
+    Path validRioPkgV3 =
+        PackageDeployer.createFluxPkgZip(
+            temp.resolve("STABLE_v3_rio.fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_v3_rio", "roborio-2026", "STABLE", "abc7777", false, cfgSha, "test"),
+            validRioJarV3,
+            cfg);
+    deployer.deployPackage(validRioPkgV3, frozenHbRobot, true);
+    assertTrue(
+        !deployer.didLastDeployPromoteStable(),
+        "UT-05: unchanged pre-restart heartbeat must NOT promote prev_stable");
+    assertEquals(
+        "VALID_RIO_V1",
+        FluxTrayTest.readJarMarker(server.rootDir().resolve("jars/prev_stable.jar")),
+        "UT-05: prev_stable.jar must stay on V1 when heartbeat does not advance after restart");
+
+    // Deploy STABLE V4 where the dying old JVM writes one newer epochMs right before exit (same
+    // PID=1234) and then dies (robotJvmRunning=false) -> must NOT promote prev_stable.
+    server.setRobotJvmRunning(true);
+    server.setRobotStateFile(false, false, "FUEL", clock.get());
+    RobotTransport dyingOldJvmTransport =
+        new DelegatingRobotTransport(server) {
+          @Override
+          public ExecResult exec(String remoteCommand, byte[] stdin, Duration timeout)
+              throws IOException {
+            ExecResult res = super.exec(remoteCommand, stdin, timeout);
+            if (remoteCommand != null && remoteCommand.contains("frcKillRobot.sh")) {
+              clock.addAndGet(100L);
+              server.setRobotStateFile(false, false, "FUEL", clock.get());
+              server.setRobotJvmRunning(false);
+            } else if (remoteCommand != null && remoteCommand.contains("HEARTBEAT_PRESENT=")) {
+              clock.addAndGet(20L);
+            }
+            return res;
+          }
+        };
+    RobotFileOps dyingOldJvmOps =
+        new RobotFileOps(dyingOldJvmTransport, lockout, clock::get, false);
+    Path validRioJarV4 =
+        writeSyntheticJar(
+            temp.resolve("valid-rio-v4.jar"),
+            "VALID_RIO_V4_DEAD",
+            "edu/wpi/first/wpilibj/TimedRobot.class",
+            61,
+            "linuxathena/libtest.so",
+            40);
+    Path validRioPkgV4 =
+        PackageDeployer.createFluxPkgZip(
+            temp.resolve("STABLE_v4_rio.fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_v4_rio", "roborio-2026", "STABLE", "abc8888", false, cfgSha, "test"),
+            validRioJarV4,
+            cfg);
+    deployer.deployPackage(validRioPkgV4, dyingOldJvmOps, true);
+    assertTrue(
+        !deployer.didLastDeployPromoteStable(),
+        "UT-05: dying old JVM heartbeat with dead new JVM must NOT promote prev_stable");
+    assertEquals(
+        "VALID_RIO_V1",
+        FluxTrayTest.readJarMarker(server.rootDir().resolve("jars/prev_stable.jar")),
+        "UT-05: prev_stable.jar stays on V1 when new JVM dies");
+
+    // Deploy STABLE V5 where the dying old JVM wrote once before exit AND a new JVM starts with
+    // a new PID=2105 (even with a newer-only-before-restart clock) -> must promote prev_stable.
+    server.setRobotJvmRunning(true);
+    server.setRobotStateFile(false, false, "FUEL", clock.get());
+    AtomicInteger postProbes = new AtomicInteger(0);
+    AtomicBoolean restartedV5 = new AtomicBoolean(false);
+    RobotTransport newPidTransport =
+        new DelegatingRobotTransport(server) {
+          @Override
+          public ExecResult exec(String remoteCommand, byte[] stdin, Duration timeout)
+              throws IOException {
+            ExecResult res = super.exec(remoteCommand, stdin, timeout);
+            if (remoteCommand != null && remoteCommand.contains("frcKillRobot.sh")) {
+              restartedV5.set(true);
+              clock.addAndGet(100L);
+              server.setRobotStateFile(false, false, "FUEL", clock.get());
+            } else if (restartedV5.get()
+                && remoteCommand != null
+                && remoteCommand.contains("HEARTBEAT_PRESENT=")) {
+              clock.addAndGet(20L);
+              if (postProbes.incrementAndGet() >= 2) {
+                server.setRobotStateRaw(
+                    "STATE=DISABLED\nENABLED=false\nFMS=false\nEPOCH_MS="
+                        + clock.get()
+                        + "\nROBOT_ID=FUEL\nPID=2105\n");
+              }
+            }
+            return res;
+          }
+        };
+    RobotFileOps newPidOps = new RobotFileOps(newPidTransport, lockout, clock::get, false);
+    Path validRioJarV5 =
+        writeSyntheticJar(
+            temp.resolve("valid-rio-v5.jar"),
+            "VALID_RIO_V5_NEWPID",
+            "edu/wpi/first/wpilibj/TimedRobot.class",
+            61,
+            "linuxathena/libtest.so",
+            40);
+    Path validRioPkgV5 =
+        PackageDeployer.createFluxPkgZip(
+            temp.resolve("STABLE_v5_rio.fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_v5_rio", "roborio-2026", "STABLE", "abc9999", false, cfgSha, "test"),
+            validRioJarV5,
+            cfg);
+    deployer.deployPackage(validRioPkgV5, newPidOps, true);
+    assertTrue(
+        deployer.didLastDeployPromoteStable(),
+        "UT-05: fresh DISABLED heartbeat with new PID must promote prev_stable");
+    assertEquals(
+        "VALID_RIO_V5_NEWPID",
+        FluxTrayTest.readJarMarker(server.rootDir().resolve("jars/prev_stable.jar")),
+        "UT-05: prev_stable.jar promoted to V5 once new PID emits DISABLED heartbeat");
+  }
+
+  @FunctionalInterface
+  private interface ThrowingRunnable {
+    void run() throws Exception;
+  }
+
+  private static void assertThrowsPlatformMismatch(ThrowingRunnable r, String message) {
+    try {
+      r.run();
+    } catch (PackageDeployer.PlatformMismatchException expected) {
+      return;
+    } catch (Exception other) {
+      throw new AssertionError(message + " (threw " + other + ")", other);
+    }
+    throw new AssertionError(message + " (did not throw)");
+  }
+
+  private static Path writeSyntheticJar(
+      Path jarPath,
+      String marker,
+      String classEntryName,
+      int classMajor,
+      String soEntryName,
+      int elfMachineLe)
+      throws IOException {
+    Files.createDirectories(jarPath.getParent());
+    try (var zos = new java.util.zip.ZipOutputStream(Files.newOutputStream(jarPath))) {
+      zos.putNextEntry(new java.util.zip.ZipEntry("MARKER.txt"));
+      zos.write(marker.getBytes(StandardCharsets.UTF_8));
+      zos.closeEntry();
+      if (classEntryName != null) {
+        byte[] cls =
+            new byte[] {
+              (byte) 0xCA,
+              (byte) 0xFE,
+              (byte) 0xBA,
+              (byte) 0xBE,
+              0,
+              0,
+              (byte) ((classMajor >> 8) & 0xFF),
+              (byte) (classMajor & 0xFF)
+            };
+        zos.putNextEntry(new java.util.zip.ZipEntry(classEntryName));
+        zos.write(cls);
+        zos.closeEntry();
+      }
+      if (soEntryName != null) {
+        byte[] elf = new byte[24];
+        elf[0] = 0x7F;
+        elf[1] = 'E';
+        elf[2] = 'L';
+        elf[3] = 'F';
+        elf[4] = (byte) (elfMachineLe == 183 ? 2 : 1);
+        elf[5] = 1; // little-endian
+        elf[18] = (byte) (elfMachineLe & 0xFF);
+        elf[19] = (byte) ((elfMachineLe >> 8) & 0xFF);
+        zos.putNextEntry(new java.util.zip.ZipEntry(soEntryName));
+        zos.write(elf);
+        zos.closeEntry();
+      }
+    }
+    return jarPath;
+  }
+
   /** Rejects unescaped ')' inside cmd.exe parenthesized blocks (e.g. "item(s)"), which aborts. */
   private static void assertNoUnescapedCmdBlockCloseParen(String cmd) {
     int depth = 0;

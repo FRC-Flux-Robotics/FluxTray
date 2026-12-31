@@ -257,8 +257,18 @@ public final class RobotFileOps {
     }
   }
 
+  /** Reads {@code uname -m} from the connected controller, or {@code ""} if empty. */
+  public String readControllerArchitecture() throws IOException {
+    String out = runCheckedExec("uname -m 2>/dev/null || true", null, COMMAND_TIMEOUT);
+    return out != null ? out.trim() : "";
+  }
+
   public HeartbeatStatus readRobotStateHeartbeat() throws IOException {
     return heartbeatGuard.readStatus();
+  }
+
+  RobotHeartbeatGuard.HeartbeatSample readRobotStateHeartbeatSample() throws IOException {
+    return heartbeatGuard.readSample();
   }
 
   public void assertRobotDisabledForTransfer(String operationName) throws IOException {

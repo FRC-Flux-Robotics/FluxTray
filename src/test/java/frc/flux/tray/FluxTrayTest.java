@@ -193,7 +193,8 @@ public final class FluxTrayTest {
               TraySetupAndLaptopTest::testTrayUx07StandaloneLaptopLauncherAndPs51Contract,
               TraySetupAndLaptopTest::testTrayUx08GuidedSetupTargetGuardCancellationAndPersistence,
               TrayLaptopUpdateTest::testTrayUx06SeparatedLaptopUpdatesStageVerifyAndRecover,
-              TrayLabelsTest::testTrayUx11UiLabelsCatalogAndSingleSource);
+              TrayLabelsTest::testTrayUx11UiLabelsCatalogAndSingleSource,
+              TraySetupAndLaptopTest::testUt05PlatformAndPostHeartbeatPrevStablePromotion);
       int ran = 0;
       for (RunnableTest suite : suites) {
         suite.run();
