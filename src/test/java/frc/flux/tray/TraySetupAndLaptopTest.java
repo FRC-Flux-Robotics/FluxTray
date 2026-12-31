@@ -158,8 +158,16 @@ final class TraySetupAndLaptopTest {
         ps1.contains("(Should-RunCheck \"desktop_shortcut\") -and"),
         "PS 5.1 parenthesizes command call before -and");
     assertTrue(
-        ps1.contains("InvocationInfo.ScriptLineNumber"),
-        "Unexpected catch block records ScriptLineNumber for remote triage");
+        ps1.contains("InvocationInfo.ScriptLineNumber")
+            && ps1.contains("ScriptStackTrace")
+            && ps1.contains("[string]$SyncStatusFile")
+            && ps1.contains("Laptop Setup (rev "),
+        "Unexpected catch block records ScriptLineNumber/ScriptStackTrace and startup prints rev");
+    assertTrue(
+        cmd.contains("-SyncStatusFile \"%SYNC_FILE%\"")
+            && cmd.contains("Drive report sync: !LAST_SYNC!")
+            && cmd.contains("else if not \"%PS_RC%\"==\"0\""),
+        "check-laptop.cmd echoes Drive sync status and gates success banner on PS_RC == 0");
     java.util.regex.Matcher listDecl =
         java.util.regex.Pattern.compile(
                 "\\$([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*New-Object[^\\r\\n]*List\\[")
@@ -1306,7 +1314,8 @@ final class TraySetupAndLaptopTest {
         } else if (c == ')' && depth > 0) {
           String lower = s.toLowerCase(java.util.Locale.ROOT);
           assertTrue(
-              s.equals(")") || (j == 0 && lower.startsWith(") else (")),
+              s.equals(")")
+                  || (j == 0 && (lower.startsWith(") else (") || lower.startsWith(") else if "))),
               "Unescaped ')' inside cmd.exe block at line " + (i + 1) + ": " + lines[i]);
           depth--;
         }

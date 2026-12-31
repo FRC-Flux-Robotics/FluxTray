@@ -2075,6 +2075,34 @@ public final class FluxTrayTest {
             audioDisable);
     assertEquals(audioEnable, audioWindow[0], "Local audio enable timestamp preferred");
     assertEquals(audioDisable, audioWindow[1], "Local audio disable timestamp preferred");
+
+    // NI FRC Driver Station 2026 uses a space and weekday suffix (e.g. "2026_12_30 17_31_45 Wed").
+    long dec30Utc = Instant.parse("2026-12-30T22:31:45Z").toEpochMilli();
+    assertEquals(
+        dec30Utc,
+        DsLogWindow.parseDsLogNameEpochMs("2026_12_30 17_31_45 Wed.dslog", nyZone),
+        "NI DS space+weekday .dslog parses in local timezone");
+    assertEquals(
+        dec30Utc,
+        DsLogWindow.parseDsLogNameEpochMs("2026_12_30 17_31_45 Wed.dsevents", nyZone),
+        "NI DS space+weekday .dsevents parses in local timezone");
+
+    // Stale queued audio (>30 min away) must not override a valid 2026 robot-log timestamp.
+    long staleAudioStart = Instant.parse("2026-11-19T22:36:24Z").toEpochMilli();
+    long staleAudioEnd = Instant.parse("2026-11-19T22:38:54Z").toEpochMilli();
+    long[] dec31Window =
+        DsLogWindow.resolveRunTimeWindowMs(
+            runDirNy, utcTargetMs + 60_000L, staleAudioStart, staleAudioEnd);
+    assertEquals(utcTargetMs, dec31Window[0], "Stale audio ignored when robot log is valid");
+    assertEquals(utcTargetMs, dec31Window[1], "Stale audio end ignored when robot log is valid");
+
+    // Nearby audio (<=30 min away) expands the valid robot-log window to cover both boot and match.
+    long nearAudioStart = utcTargetMs + 10L * 60L * 1_000L;
+    long nearAudioEnd = nearAudioStart + 150_000L;
+    long[] mergedWindow =
+        DsLogWindow.resolveRunTimeWindowMs(runDirNy, nearAudioEnd, nearAudioStart, nearAudioEnd);
+    assertEquals(utcTargetMs, mergedWindow[0], "Merged window keeps robot-log start");
+    assertEquals(nearAudioEnd, mergedWindow[1], "Merged window includes nearby audio end");
   }
 
   private static void testTrayActionCoordinatorSerializesDrivePollsAndOnlySetsBusyOnTransfer()

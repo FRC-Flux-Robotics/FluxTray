@@ -272,7 +272,8 @@ public final class PackageDeployer {
     }
   }
 
-  private static final long DEFAULT_STABLE_PROMOTE_TIMEOUT_MS = 10_000L;
+  // Matches PostRestartVerifier; roboRIO 2.0 lvrt/JVM restart measured ~36 s on CHASSIS_3.
+  private static final long DEFAULT_STABLE_PROMOTE_TIMEOUT_MS = 60_000L;
 
   private final RobotSafetyLockout lockout;
   private final String laptopId;

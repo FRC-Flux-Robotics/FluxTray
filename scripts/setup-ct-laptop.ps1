@@ -25,6 +25,7 @@ param(
   [string]$OnlyChecks = "",
   [string]$FailedChecksFile = "",
   [string]$ReportPointerFile = "",
+  [string]$SyncStatusFile = "",
   [string]$ShareReportPath = ""
 )
 
@@ -705,7 +706,7 @@ $savedSharePath = ""
 $exitCode = 1
 
 try {
-  Write-Host "FLUX 10413 Laptop Setup (rev 2026-12-31b)" -ForegroundColor Cyan
+  Write-Host "FLUX 10413 Laptop Setup (rev 2026-12-31c)" -ForegroundColor Cyan
   Write-Section "1. Required Tools (Java 17+, OpenSSH & Driver Station)"
 
   $wpilibJdkBin = "C:\Users\Public\wpilib\2026\jdk\bin"
@@ -1199,8 +1200,12 @@ try {
     }
   } catch { }
   $syncRes = Sync-PendingLaptopChecks $HubDir $resolvedLaptopId $pendingChecksDir
-  Write-Host ("Drive report sync : [{0}] {1}" -f $syncRes.Status, (ConvertTo-ShareableLine $syncRes.Detail)) -ForegroundColor Cyan
-  Record-AttemptPhase "laptop-checks-sync" ("[{0}] {1}" -f $syncRes.Status, (ConvertTo-ShareableLine $syncRes.Detail))
+  $syncLine = "[{0}] {1}" -f $syncRes.Status, (ConvertTo-ShareableLine $syncRes.Detail)
+  Write-Host ("Drive report sync : {0}" -f $syncLine) -ForegroundColor Cyan
+  Record-AttemptPhase "laptop-checks-sync" $syncLine
+  if (-not [string]::IsNullOrWhiteSpace($SyncStatusFile)) {
+    try { Write-TextAtomic $SyncStatusFile ($syncLine + "`r`n") } catch { }
+  }
   if (-not [string]::IsNullOrWhiteSpace($FailedChecksFile) -and $failedIds.Count -gt 0) {
     try { Write-TextAtomic $FailedChecksFile (($failedIds -join ",") + "`r`n") } catch { }
   }
@@ -1222,6 +1227,14 @@ try {
   try {
     $errReport = Build-ShareableReportText $modeLabel 1 $warnings.Count
     $errReport += "`r`nUnexpected Error  : $(ConvertTo-ShareableLine $errDetail)`r`n"
+    if (-not [string]::IsNullOrWhiteSpace($_.ScriptStackTrace)) {
+      $errReport += "Stack Trace       :`r`n"
+      foreach ($stLine in ($_.ScriptStackTrace -split "`r?`n")) {
+        if (-not [string]::IsNullOrWhiteSpace($stLine)) {
+          $errReport += "  " + (ConvertTo-ShareableLine $stLine) + "`r`n"
+        }
+      }
+    }
     $savedSharePath = Write-ShareableReport $errReport
     if (-not [string]::IsNullOrWhiteSpace($ReportPointerFile) -and -not [string]::IsNullOrWhiteSpace($savedSharePath)) {
       Write-TextAtomic $ReportPointerFile ($savedSharePath + "`n")
@@ -1230,7 +1243,10 @@ try {
     $utcStamp = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
     $shortRunId = $attemptId.Substring([Math]::Max(0, $attemptId.Length - 8))
     Write-TextAtomic (Join-Path $pendingChecksDir ("{0}_FAIL_{1}.txt" -f $utcStamp, $shortRunId)) $errReport
-    Sync-PendingLaptopChecks $HubDir $resolvedLaptopId $pendingChecksDir | Out-Null
+    $errSyncRes = Sync-PendingLaptopChecks $HubDir $resolvedLaptopId $pendingChecksDir
+    if (-not [string]::IsNullOrWhiteSpace($SyncStatusFile)) {
+      try { Write-TextAtomic $SyncStatusFile ("[{0}] {1}`r`n" -f $errSyncRes.Status, (ConvertTo-ShareableLine $errSyncRes.Detail)) } catch { }
+    }
   } catch { }
   $script:attemptFinished = $true
   Record-AttemptPhase "failed" $script:attemptSummary

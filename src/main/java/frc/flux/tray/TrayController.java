@@ -3218,12 +3218,13 @@ public final class TrayController implements Closeable {
   private void emitStatus(long nowMs) {
     TrayStatus status = currentStatus(nowMs);
     lastEmittedStatus = status;
+    // Read lock-free before runtimeStatusLock so audio error callbacks can never AB-BA deadlock.
+    boolean rec = audio.isRecording();
     synchronized (runtimeStatusLock) {
       if (!runtimeStatusClosed) {
         boolean en = displayedEnabled.get() || lockout.isEnabled();
         boolean fms = displayedFms.get() || lockout.isFmsAttached();
         boolean busy = busySyncing.get();
-        boolean rec = audio.isRecording();
         TrayStatus lockedStatus = currentStatus(nowMs);
         String key = lockedStatus.name() + "|" + en + "|" + fms + "|" + busy + "|" + rec;
         if (!key.equals(lastWrittenRuntimeStatusKey)) {

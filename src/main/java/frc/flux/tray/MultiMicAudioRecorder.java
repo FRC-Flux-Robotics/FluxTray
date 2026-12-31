@@ -117,7 +117,7 @@ public final class MultiMicAudioRecorder implements Closeable {
   private volatile Path spoolRootDir = null;
   private volatile Consumer<String> errorListener = null;
   private volatile String lastCaptureError = null;
-  private boolean recording = false;
+  private volatile boolean recording = false;
   private boolean micAvailable = false;
   private AudioFormat activeFormat = CAPTURE_FORMAT;
   private long enableStartEpochMs = 0L;
@@ -630,7 +630,7 @@ public final class MultiMicAudioRecorder implements Closeable {
     return captureThread != null && captureThread.isAlive();
   }
 
-  public synchronized boolean isRecording() {
+  public boolean isRecording() {
     return recording;
   }
 

@@ -21,10 +21,14 @@ import java.util.stream.Stream;
 public final class DsLogWindow {
 
   public static final long DSLOG_WINDOW_PAD_MS = 4L * 60L * 1_000L;
+  public static final long AUDIO_CORRELATION_MAX_GAP_MS = 30L * 60L * 1_000L;
 
+  // Match both underscore format (YYYY_MM_DD_HH_MM_SS) and NI FRC DS 2026 (YYYY_MM_DD HH_MM_SS
+  // Wed).
   private static final Pattern DSLOG_TS_PATTERN =
       Pattern.compile(
-          "(?i)(\\d{4})_(\\d{2})_(\\d{2})_(\\d{2})_(\\d{2})_(\\d{2})\\.(dslog|dsevents)$");
+          "(?i)(\\d{4})_(\\d{2})_(\\d{2})[_"
+              + " ](\\d{2})_(\\d{2})_(\\d{2})(?:\\s+[a-z]{3,9})?\\.(dslog|dsevents)$");
   private static final Pattern AKIT_TS_PATTERN =
       Pattern.compile("(?i)akit_(\\d{2})-(\\d{2})-(\\d{2})_(\\d{2})-(\\d{2})-(\\d{2})");
   private static final Pattern ISO_LOG_TS_PATTERN =
@@ -113,9 +117,7 @@ public final class DsLogWindow {
       audioMin = Math.min(audioMin, audioDisableMs);
       audioMax = Math.max(audioMax, audioDisableMs);
     }
-    if (audioMin != Long.MAX_VALUE) {
-      return new long[] {audioMin, audioMax};
-    }
+    boolean hasAudio = audioMin != Long.MAX_VALUE;
 
     long minTs = Long.MAX_VALUE;
     long maxTs = Long.MIN_VALUE;
@@ -141,10 +143,20 @@ public final class DsLogWindow {
         }
       }
     }
-    if (minTs == Long.MAX_VALUE) {
-      return new long[] {fallbackNowMs, fallbackNowMs};
+    if (minTs != Long.MAX_VALUE) {
+      // Only include audio that overlaps/sits near the robot log so leftover spools from prior
+      // failed pulls never shift the DS log window to an earlier session.
+      if (hasAudio
+          && audioMax >= minTs - AUDIO_CORRELATION_MAX_GAP_MS
+          && audioMin <= maxTs + AUDIO_CORRELATION_MAX_GAP_MS) {
+        return new long[] {Math.min(minTs, audioMin), Math.max(maxTs, audioMax)};
+      }
+      return new long[] {minTs, maxTs};
     }
-    return new long[] {minTs, maxTs};
+    if (hasAudio) {
+      return new long[] {audioMin, audioMax};
+    }
+    return new long[] {fallbackNowMs, fallbackNowMs};
   }
 
   public static boolean isYearAtLeast2025(long epochMs) {

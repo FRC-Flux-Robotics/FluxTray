@@ -19,7 +19,8 @@ import java.util.concurrent.TimeUnit;
  */
 public final class PostRestartVerifier {
 
-  public static final long DEFAULT_TIMEOUT_MS = 4_000L;
+  // roboRIO 2.0 lvrt/JVM restart measured ~36 s to first heartbeat on CHASSIS_3 (2026-12-31).
+  public static final long DEFAULT_TIMEOUT_MS = 60_000L;
   public static final long DEFAULT_POLL_INTERVAL_MS = 250L;
   public static final String UNVERIFIED_PREFIX = "Installed, not verified";
 

@@ -1,0 +1,245 @@
+name: Windows Scripts & Build CI
+
+on:
+  push:
+    paths:
+      - 'scripts/**'
+      - 'src/**'
+      - 'libs/**'
+      - '.github/workflows/windows-scripts-ci.yml'
+  pull_request:
+    paths:
+      - 'scripts/**'
+      - 'src/**'
+      - 'libs/**'
+      - '.github/workflows/windows-scripts-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-ps51-and-cmd:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout FluxTray
+        uses: actions/checkout@v4
+
+      - name: Set up Temurin JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Verify CRLF/ASCII and parse PowerShell 5.1 AST
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($PSVersionTable.PSVersion.Major -ne 5) {
+            throw "Expected Windows PowerShell 5.1, got $($PSVersionTable.PSVersion)"
+          }
+          $ps1Path = (Resolve-Path 'scripts\setup-ct-laptop.ps1').Path
+          $cmdBytes = [System.IO.File]::ReadAllBytes((Resolve-Path 'scripts\check-laptop.cmd').Path)
+          $bareLf = 0
+          for ($i = 0; $i -lt $cmdBytes.Length; $i++) {
+            if ($cmdBytes[$i] -gt 127) { throw "Non-ASCII byte $($cmdBytes[$i]) found in scripts\check-laptop.cmd" }
+            if ($cmdBytes[$i] -eq 10 -and ($i -eq 0 -or $cmdBytes[$i - 1] -ne 13)) { $bareLf++ }
+          }
+          if ($bareLf -gt 0) { throw "Found $bareLf bare LF line ending(s) in scripts\check-laptop.cmd (CRLF required)" }
+          $tokens = $null
+          $errors = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile($ps1Path, [ref]$tokens, [ref]$errors)
+          if ($errors -and $errors.Count -gt 0) {
+            foreach ($e in $errors) { Write-Error "$($e.Extent.StartLineNumber): $($e.Message)" }
+            throw "PowerShell 5.1 AST parse failed with $($errors.Count) error(s)"
+          }
+          Write-Host "PS $($PSVersionTable.PSVersion) AST parse OK ($($tokens.Count) tokens)"
+
+      - name: Run PSScriptAnalyzer (Error severity)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+          if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer)) {
+            Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -Scope CurrentUser | Out-Null
+            Install-Module -Name PSScriptAnalyzer -Force -Scope CurrentUser -SkipPublisherCheck
+          }
+          $findings = @(Invoke-ScriptAnalyzer -Path 'scripts\setup-ct-laptop.ps1' -Severity Error)
+          if ($findings.Count -gt 0) {
+            $findings | Format-Table -AutoSize
+            throw "PSScriptAnalyzer reported $($findings.Count) error(s)"
+          }
+          Write-Host "PSScriptAnalyzer OK (0 errors)"
+
+      - name: Runtime smoke-test setup-ct-laptop.ps1 functions (PS 5.1)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ps1Path = (Resolve-Path 'scripts\setup-ct-laptop.ps1').Path
+          $tokens = $null
+          $errors = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile($ps1Path, [ref]$tokens, [ref]$errors)
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          $funcs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)
+          foreach ($fn in $funcs) {
+            Invoke-Expression $fn.Extent.Text
+          }
+
+          $tmp = Join-Path $env:RUNNER_TEMP ('ft-smoke-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+          $hub = Join-Path $tmp 'hub'
+          $inst = Join-Path $tmp 'install'
+          $state = Join-Path $tmp 'state'
+          $pending = Join-Path $state 'laptop-checks-pending'
+          New-Item -ItemType Directory -Force -Path $hub, $inst, $state, $pending | Out-Null
+
+          # Compile and spawn a tiny dummy java.exe whose command line matches FluxTray.jar so
+          # Get-RunningFluxTrayProcesses executes at runtime (catches PowerShell #27558).
+          $sleepSrc = Join-Path $tmp 'CiSleep.java'
+          [System.IO.File]::WriteAllText($sleepSrc, 'public class CiSleep { public static void main(String[] a) throws Exception { Thread.sleep(20000); } }', $utf8NoBom)
+          & javac $sleepSrc
+          if ($LASTEXITCODE -ne 0) { throw "javac CiSleep failed" }
+          $dummy = Start-Process -FilePath 'java.exe' -ArgumentList ('-Dtag=C:\dummy\FluxTray.jar -cp "' + $tmp + '" CiSleep') -PassThru -WindowStyle Hidden
+          try {
+            Start-Sleep -Milliseconds 500
+            $procs = @(Get-RunningFluxTrayProcesses)
+            if ($procs.Count -lt 1) {
+              throw "Expected dummy FluxTray.jar process to be detected, got $($procs.Count)"
+            }
+            $reason = Get-FluxTrayStopBlockReason $state $procs
+            if (-not [string]::IsNullOrEmpty($reason)) {
+              throw "Unexpected stop block reason: $reason"
+            }
+            Write-Host "Process detection runtime check OK (matched=$($procs.Count))"
+          } finally {
+            try { if ($dummy -and -not $dummy.HasExited) { Stop-Process -Id $dummy.Id -Force -ErrorAction SilentlyContinue } } catch { }
+          }
+
+          # Exercise 0-process call and pending report Drive sync.
+          $emptyProcs = @(Get-RunningFluxTrayProcesses)
+          if ($emptyProcs.Count -ne 0) {
+            throw "Expected 0 FluxTray.jar processes after stop, got $($emptyProcs.Count)"
+          }
+          $lid = Resolve-LaptopId $inst 'ci-test-01' $false
+          if ($lid -ne 'ci-test-01') { throw "Unexpected laptop ID: $lid" }
+          Write-TextAtomic (Join-Path $pending '20261231T000000Z_PASS_deadbeef.txt') "smoke report`r`n"
+          $syncRes = Sync-PendingLaptopChecks $hub $lid $pending
+          if ($syncRes.Status -ne 'SYNCED') { throw "Expected SYNCED, got $($syncRes.Status): $($syncRes.Detail)" }
+          $syncedFile = Join-Path $hub 'laptop-checks\ci-test-01\20261231T000000Z_PASS_deadbeef.txt'
+          if (-not (Test-Path -LiteralPath $syncedFile)) { throw "Missing synced report at $syncedFile" }
+          Write-Host "Sync runtime check OK ($($syncRes.Detail))"
+
+          # End-to-end -CheckOnly -NoLaunch (Driver Station absent on runner -> exit 1).
+          $failFile = Join-Path $tmp 'failed.txt'
+          $ptrFile = Join-Path $tmp 'ptr.txt'
+          $syncFile = Join-Path $tmp 'sync.txt'
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ps1Path -CheckOnly -NoLaunch -HubDir $hub -InstallDir $inst -StateDir $state -FailedChecksFile $failFile -ReportPointerFile $ptrFile -SyncStatusFile $syncFile 2>&1 | Out-String)
+          $rc = $LASTEXITCODE
+          $ErrorActionPreference = $prevEap
+          Write-Host $out
+          if ($out -match 'Argument types do not match') { throw "Hit PowerShell #27558 regression!" }
+          if ($rc -ne 1) { throw "Expected exit code 1 (missing Driver Station), got $rc" }
+          if (-not ((Get-Content -LiteralPath $failFile -Raw) -match 'driver_station')) { throw "Expected driver_station in failed file" }
+          $ptr = (Get-Content -LiteralPath $ptrFile -Raw).Trim()
+          if (-not (Test-Path -LiteralPath $ptr)) { throw "Report pointer target missing: $ptr" }
+          $syncTxt = (Get-Content -LiteralPath $syncFile -Raw).Trim()
+          if (-not $syncTxt.StartsWith('[SYNCED]')) { throw "Expected [SYNCED] in sync status file, got: $syncTxt" }
+          Write-Host "End-to-end -CheckOnly OK ($syncTxt)"
+
+      - name: Run check-laptop.cmd --check --no-launch
+        shell: cmd
+        run: |
+          call scripts\check-laptop.cmd --check --no-launch > "%RUNNER_TEMP%\cmd-out.txt" 2>&1
+          set "RC=%ERRORLEVEL%"
+          type "%RUNNER_TEMP%\cmd-out.txt"
+          echo check-laptop.cmd exited with %RC%
+          if not "%RC%"=="1" (
+            echo Expected exit code 1 when Driver Station is absent, got %RC%
+            exit /b 1
+          )
+          findstr /C:"All checked required items passed!" "%RUNNER_TEMP%\cmd-out.txt" >nul
+          if not errorlevel 1 (
+            echo Failure exit printed success banner!
+            exit /b 1
+          )
+          findstr /C:"Drive report sync" "%RUNNER_TEMP%\cmd-out.txt" >nul
+          if errorlevel 1 (
+            echo Missing Drive report sync line!
+            exit /b 1
+          )
+          REM Also verify PS 5.1 syntax of check-laptop.cmd interactive menu branch by invoking --help-less invalid flag (rc=2).
+          call scripts\check-laptop.cmd --bogus >nul 2>&1
+          if not "%ERRORLEVEL%"=="2" (
+            echo Expected exit code 2 for unknown flag
+            exit /b 1
+          )
+          REM Exercise interactive menu + full chained if/else-if/else block (would catch unescaped ')').
+          (echo 2& echo Q) | call scripts\check-laptop.cmd > "%RUNNER_TEMP%\cmd-interactive.txt" 2>&1
+          set "IRC=%ERRORLEVEL%"
+          if not "%IRC%"=="1" (
+            type "%RUNNER_TEMP%\cmd-interactive.txt"
+            echo Expected interactive check-only exit 1, got %IRC%
+            exit /b 1
+          )
+          findstr /C:"Drive report sync:" "%RUNNER_TEMP%\cmd-interactive.txt" >nul
+          if errorlevel 1 (
+            type "%RUNNER_TEMP%\cmd-interactive.txt"
+            echo Missing bottom Drive report sync line in interactive output!
+            exit /b 1
+          )
+
+      - name: Compile FluxTray with Windows javac @argfile (UT-09 compile check)
+        shell: cmd
+        run: |
+          setlocal EnableDelayedExpansion
+          mkdir build\classes\main build\classes\test build\libs dist 2>nul
+          if exist build\sources.txt del /f /q build\sources.txt
+          for /r src\main\java %%F in (*.java) do (
+            set "P=%%~fF"
+            set "P=!P:\=/!"
+            >> build\sources.txt echo "!P!"
+          )
+          javac --release 17 -encoding UTF-8 -Xlint:all,-serial -Werror -cp libs\fluxfig-1.0.0.jar -d build\classes\main @build\sources.txt
+          if errorlevel 1 exit /b 1
+          if exist build\test-sources.txt del /f /q build\test-sources.txt
+          for /r src\test\java %%F in (*.java) do (
+            set "P=%%~fF"
+            set "P=!P:\=/!"
+            >> build\test-sources.txt echo "!P!"
+          )
+          javac --release 17 -encoding UTF-8 -Xlint:all,-serial -Werror -cp build\classes\main;libs\fluxfig-1.0.0.jar -d build\classes\test @build\test-sources.txt
+          if errorlevel 1 exit /b 1
+          set "ROOT_DIR=%CD%"
+          pushd build\classes\main
+          jar xf "%ROOT_DIR%\libs\fluxfig-1.0.0.jar" frc
+          if errorlevel 1 exit /b 1
+          popd
+          (
+            echo Manifest-Version: 1.0
+            echo Main-Class: frc.flux.tray.FluxTrayMain
+            echo Implementation-Title: FluxTray
+            echo Implementation-Version: 0.0.0-ci
+          ) > build\MANIFEST.MF
+          jar --create --date=1980-01-01T00:00:02Z --file build\libs\FluxTray.jar --manifest build\MANIFEST.MF -C build\classes\main .
+          if errorlevel 1 exit /b 1
+          java -Djava.awt.headless=true -jar build\libs\FluxTray.jar --self-test
+          if errorlevel 1 exit /b 1
+
+  ubuntu-build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout FluxTray
+        uses: actions/checkout@v4
+
+      - name: Set up Temurin JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Build and run full FluxTray test suite
+        run: |
+          chmod +x scripts/build.sh
+          ./scripts/build.sh
+          java -Djava.awt.headless=true -jar dist/FluxTray.jar --self-test
