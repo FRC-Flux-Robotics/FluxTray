@@ -208,7 +208,7 @@ public final class ConfigSwitcher {
 
   /**
    * Scans {@code <codeDir>/configs/presets/*.csv} for behavioral delta presets shown in the {@code
-   * Switch Config} menu.
+   * Config} menu.
    */
   public static List<ConfigPresetInfo> discoverBehavioralPresets(Path codeDir) {
     if (codeDir == null) {
@@ -300,7 +300,7 @@ public final class ConfigSwitcher {
         }
       }
       SpeedCaps caps = new SpeedCaps(maxLin, maxAng, joySens);
-      String display = plain + " — " + caps.formatPlain() + " [Practice]";
+      String display = plain + " — " + caps.formatPlain() + " " + TrayLabels.PRESET_PRACTICE_SUFFIX;
       return new ConfigPresetInfo(stem, plain, display, filePath, caps, true, "");
     } catch (IOException | IllegalArgumentException ex) {
       String err = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();

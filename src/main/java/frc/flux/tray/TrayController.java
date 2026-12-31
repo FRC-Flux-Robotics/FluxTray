@@ -33,12 +33,12 @@ public final class TrayController implements Closeable {
 
   /** Color-coded tray status independent of AWT classes ({@code TRAY-UX-03}). */
   public enum TrayStatus {
-    READY(0x22C55E, "Connected · Disabled"),
-    ENABLED(0xEF4444, "Enabled (Locked)"),
-    FMS_CONNECTED(0xDC2626, "Field-Connected (FMS)"),
-    STALE(0xD97706, "Stale Contact"),
-    SYNCING(0xF59E0B, "Saving / Transferring"),
-    DISCONNECTED(0x6B7280, "Disconnected");
+    READY(0x22C55E, TrayLabels.STATUS_READY),
+    ENABLED(0xEF4444, TrayLabels.STATUS_ENABLED),
+    FMS_CONNECTED(0xDC2626, TrayLabels.STATUS_FMS),
+    STALE(0xD97706, TrayLabels.STATUS_STALE),
+    SYNCING(0xF59E0B, TrayLabels.STATUS_SYNCING),
+    DISCONNECTED(0x6B7280, TrayLabels.STATUS_DISCONNECTED);
 
     private final int rgb;
     private final String label;
@@ -580,19 +580,12 @@ public final class TrayController implements Closeable {
                 : status.label());
     String guidance =
         switch (status) {
-          case READY -> "Connected and Disabled. Driver Station and crew checks govern enabling.";
-          case ENABLED -> "Robot is Enabled. File transfers and updates are locked.";
-          case FMS_CONNECTED ->
-              "Attached to FMS. Robot transfers are locked; laptop logs capture locally for pit"
-                  + " sync.";
-          case STALE ->
-              "Robot telemetry is stale. Wait for fresh contact before relying on status or"
-                  + " transferring files.";
-          case SYNCING ->
-              savingDetail.isBlank()
-                  ? "Saving logs or updating robot. Wait until finished."
-                  : savingDetail;
-          case DISCONNECTED -> "Not connected to robot. Connect over radio or USB.";
+          case READY -> TrayLabels.GUIDANCE_READY;
+          case ENABLED -> TrayLabels.GUIDANCE_ENABLED;
+          case FMS_CONNECTED -> TrayLabels.GUIDANCE_FMS;
+          case STALE -> TrayLabels.GUIDANCE_STALE;
+          case SYNCING -> savingDetail.isBlank() ? TrayLabels.GUIDANCE_SYNCING : savingDetail;
+          case DISCONNECTED -> TrayLabels.GUIDANCE_DISCONNECTED;
         };
     boolean showMissingHb =
         missingHeartbeatDetected

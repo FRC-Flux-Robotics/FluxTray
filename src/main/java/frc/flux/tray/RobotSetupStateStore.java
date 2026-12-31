@@ -300,7 +300,11 @@ public final class RobotSetupStateStore {
     if (stillPausedNow && !pausedBefore) {
       return "Setup cancelled. Update checking (auto-deploy) was paused when you opened Initialize"
           + " Robot and is STILL PAUSED so nothing deploys unexpectedly. Your last verified step"
-          + " was saved. Uncheck 'Code -> Pause Update Checking' (or choose Resume) when ready.";
+          + " was saved. Uncheck '"
+          + TrayLabels.MENU_CODE
+          + " -> "
+          + TrayLabels.ITEM_PAUSE_UPDATES
+          + "' (or choose Resume) when ready.";
     }
     if (stillPausedNow) {
       return "Setup cancelled. Update checking (auto-deploy) was already paused before setup and"

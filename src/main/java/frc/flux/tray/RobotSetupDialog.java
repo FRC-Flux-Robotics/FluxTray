@@ -59,16 +59,16 @@ final class RobotSetupDialog {
   private final JTextField hostField = new JTextField(22);
   private final JTextField pkgField = new JTextField(34);
   private final JCheckBox skipSshCheck = new JCheckBox("Skip SSH key step (already configured)");
-  private final JButton checkTargetBtn = new JButton("Check Target");
+  private final JButton checkTargetBtn = new JButton(TrayLabels.BTN_CHECK_TARGET);
   private final JTextArea probeArea = new JTextArea(9, 68);
   private final JCheckBox confirmTargetCheck =
       new JCheckBox(
           "I confirmed the physical robot label matches and the robot is on blocks / Disabled.");
-  private final JButton runSetupBtn = new JButton("Run Guided Setup");
-  private final JButton consoleBtn = new JButton("Open SSH Password Console (Mentor)...");
-  private final JButton refreshSavedBtn = new JButton("Refresh Saved Progress");
-  private final JButton startFreshBtn = new JButton("Start Fresh");
-  private final JButton closeBtn = new JButton("Cancel / Close");
+  private final JButton runSetupBtn = new JButton(TrayLabels.BTN_RUN_GUIDED_SETUP);
+  private final JButton consoleBtn = new JButton(TrayLabels.BTN_OPEN_SSH_CONSOLE);
+  private final JButton refreshSavedBtn = new JButton(TrayLabels.BTN_REFRESH_SAVED);
+  private final JButton startFreshBtn = new JButton(TrayLabels.BTN_START_FRESH);
+  private final JButton closeBtn = new JButton(TrayLabels.BTN_CANCEL_CLOSE);
   private final JTextArea checklistArea = new JTextArea(6, 34);
   private final JTextArea progressArea = new JTextArea(8, 52);
 
@@ -100,7 +100,7 @@ final class RobotSetupDialog {
       robotBox.setSelectedItem("CHASSIS_3");
     }
 
-    dialog = new JDialog((java.awt.Frame) null, "FLUX 10413 — Initialize Robot", false);
+    dialog = new JDialog((java.awt.Frame) null, TrayLabels.DIALOG_SETUP_TITLE, false);
     dialog.setAutoRequestFocus(false);
     dialog.setDefaultCloseOperation(WindowConstants.DO_NOTHING_ON_CLOSE);
     dialog.addWindowListener(
@@ -522,7 +522,10 @@ final class RobotSetupDialog {
     resumeArea.setCaretPosition(0);
     checklistArea.setText(s.formatChecklist());
     checklistArea.setCaretPosition(0);
-    closeBtn.setText(s.status() == SessionStatus.COMPLETE ? "Done / Close" : "Cancel / Close");
+    closeBtn.setText(
+        s.status() == SessionStatus.COMPLETE
+            ? TrayLabels.BTN_DONE_CLOSE
+            : TrayLabels.BTN_CANCEL_CLOSE);
   }
 
   private void updateButtonStates() {

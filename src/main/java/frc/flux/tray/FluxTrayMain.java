@@ -53,6 +53,7 @@ public final class FluxTrayMain {
     if (cmd.verb() != FluxTrayCli.Verb.HELP
         && cmd.verb() != FluxTrayCli.Verb.VERSION
         && cmd.verb() != FluxTrayCli.Verb.PRINT_SSH_CAPTURE_CMD
+        && cmd.verb() != FluxTrayCli.Verb.PRINT_UI_LABELS
         && cmd.verb() != FluxTrayCli.Verb.SELF_TEST
         && cmd.verb() != FluxTrayCli.Verb.TRAY) {
       new AttemptJournal(
@@ -477,6 +478,10 @@ public final class FluxTrayMain {
         Path runningJar = ReleaseVersionHelper.resolveRunningJarPath().orElse(null);
         verifyPendingCliRelaunchIfPresent(resolveStateDir(cmd), ver, runningJar, clockMs);
         System.out.println("FluxTray " + ver);
+        return 0;
+      }
+      case PRINT_UI_LABELS -> {
+        System.out.print(TrayLabels.toCatalogJson());
         return 0;
       }
       case CHECK_UPDATE -> {

@@ -450,6 +450,7 @@ final class TrayMenuActionsTest {
             "AlertGrouper.java",
             "RobotSetupStateStore.java",
             "LaptopUpdateStateStore.java",
+            "TrayLabels.java",
             "GitHubReleaseUpdater.java",
             "ReleaseVersionHelper.java",
             "ProblemReportStore.java",

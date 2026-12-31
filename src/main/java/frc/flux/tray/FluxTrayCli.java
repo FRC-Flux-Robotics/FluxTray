@@ -40,7 +40,8 @@ public final class FluxTrayCli {
     VERSION("--version", ArgKind.NONE),
     CHECK_UPDATE("--check-update", ArgKind.NONE),
     SELF_UPDATE("--self-update", ArgKind.NONE),
-    PRINT_SSH_CAPTURE_CMD("--print-ssh-capture-cmd", ArgKind.NONE);
+    PRINT_SSH_CAPTURE_CMD("--print-ssh-capture-cmd", ArgKind.NONE),
+    PRINT_UI_LABELS("--print-ui-labels", ArgKind.NONE);
 
     private final String flag;
     private final ArgKind argKind;
@@ -261,6 +262,7 @@ public final class FluxTrayCli {
       java -jar dist/FluxTray.jar --bootstrap-roborio <ROBOT_ID> [--host <ip>] [--roborio|--systemcore] [--package <stable.fluxpkg.zip>] [--ssh-key <path>] [--skip-ssh-key] [--force]
       java -jar dist/FluxTray.jar --version
       java -jar dist/FluxTray.jar --print-ssh-capture-cmd
+      java -jar dist/FluxTray.jar --print-ui-labels
       java -jar dist/FluxTray.jar --self-test
     """;
   }

@@ -64,10 +64,10 @@ final class RobotStatusWindow {
   private final JLabel codeLabel = new JLabel("Running code: unknown");
   private final JLabel presetLabel = new JLabel("Driving settings: Unknown");
   private final JLabel micLabel = new JLabel("Microphone: unknown");
-  private final JButton checkMicBtn = new JButton("Check Mic Level");
+  private final JButton checkMicBtn = new JButton(TrayLabels.BTN_CHECK_MIC);
   private final JLabel phaseLabel = new JLabel("Capture: IDLE");
   private final JLabel nextActionLabel = new JLabel("Next action: connect robot");
-  private final JButton openSetupHeaderBtn = new JButton("Initialize Robot...");
+  private final JButton openSetupHeaderBtn = new JButton(TrayLabels.ITEM_INITIALIZE_ROBOT);
   private final JLabel journalWarnLabel = new JLabel("");
   private final JTextField runFilterField = new JTextField(32);
   private final DefaultListModel<String> runListModel = new DefaultListModel<>();
@@ -77,18 +77,18 @@ final class RobotStatusWindow {
   private final JTextArea laptopUpdateArea = new JTextArea(10, 68);
   private final JTextArea updatesArea = new JTextArea(10, 68);
   private final JTextArea attemptsArea = new JTextArea(12, 68);
-  private final JButton checkLaptopUpdateBtn = new JButton("Check Now");
-  private final JButton stageLaptopUpdateBtn = new JButton("Download & Stage");
-  private final JButton installLaptopUpdateBtn = new JButton("Install & Restart...");
-  private final JButton recoverLaptopBackupBtn = new JButton("Recover Previous Version...");
-  private final JButton applyStagedBtn = new JButton("Review & Apply Staged Update...");
-  private final JButton dismissStagedBtn = new JButton("Dismiss Staged");
-  private final JButton openArchiveBtn = new JButton("Open Archive");
-  private final JButton attachNoteBtn = new JButton("Attach Note...");
-  private final JButton linkVideoBtn = new JButton("Link Phone Video...");
-  private final JButton retryReceiptBtn = new JButton("Retry Missing Files");
-  private final JButton dismissReceiptBtn = new JButton("Dismiss Alert");
-  private final JButton dismissAlertsBtn = new JButton("Dismiss Alerts");
+  private final JButton checkLaptopUpdateBtn = new JButton(TrayLabels.BTN_CHECK_NOW);
+  private final JButton stageLaptopUpdateBtn = new JButton(TrayLabels.BTN_DOWNLOAD_STAGE);
+  private final JButton installLaptopUpdateBtn = new JButton(TrayLabels.BTN_INSTALL_RESTART);
+  private final JButton recoverLaptopBackupBtn = new JButton(TrayLabels.BTN_RECOVER_BACKUP);
+  private final JButton applyStagedBtn = new JButton(TrayLabels.ITEM_REVIEW_STAGED_UPDATE);
+  private final JButton dismissStagedBtn = new JButton(TrayLabels.BTN_DISMISS_STAGED);
+  private final JButton openArchiveBtn = new JButton(TrayLabels.BTN_OPEN_ARCHIVE);
+  private final JButton attachNoteBtn = new JButton(TrayLabels.BTN_ATTACH_NOTE);
+  private final JButton linkVideoBtn = new JButton(TrayLabels.BTN_LINK_VIDEO);
+  private final JButton retryReceiptBtn = new JButton(TrayLabels.BTN_RETRY_MISSING);
+  private final JButton dismissReceiptBtn = new JButton(TrayLabels.BTN_DISMISS_ALERT);
+  private final JButton dismissAlertsBtn = new JButton(TrayLabels.BTN_DISMISS_ALERTS);
   private volatile StagedChange currentStaged = null;
   private List<RunReceipt> displayedRuns = List.of();
   private String selectedReceiptId = null;
@@ -123,7 +123,7 @@ final class RobotStatusWindow {
     this.onOpenSetup = onOpenSetup;
     this.onCheckLaptop = onCheckLaptop;
 
-    frame = new JFrame("FLUX 10413 — Robot");
+    frame = new JFrame(TrayLabels.WINDOW_ROBOT_TITLE);
     frame.setDefaultCloseOperation(WindowConstants.HIDE_ON_CLOSE);
     frame.setAutoRequestFocus(false);
     frame.setLayout(new BorderLayout(8, 8));
@@ -249,12 +249,12 @@ final class RobotStatusWindow {
     receiptBtns.add(retryReceiptBtn);
     receiptBtns.add(dismissReceiptBtn);
     receiptsPanel.add(receiptBtns, BorderLayout.SOUTH);
-    tabs.addTab("Runs & Receipts", receiptsPanel);
+    tabs.addTab(TrayLabels.TAB_RUNS, receiptsPanel);
 
     JPanel settingsPanel = new JPanel(new BorderLayout(6, 6));
     settingsPanel.add(new JScrollPane(settingsArea), BorderLayout.CENTER);
     JPanel settingsBtns = new JPanel(new FlowLayout(FlowLayout.LEFT));
-    JButton resetSettingsBtn = new JButton("Reset Settings to STABLE (keeps code)...");
+    JButton resetSettingsBtn = new JButton(TrayLabels.BTN_RESET_SETTINGS_STABLE);
     resetSettingsBtn.addActionListener(e -> {
       if (this.onResetSettings != null) {
         this.onResetSettings.run();
@@ -262,10 +262,11 @@ final class RobotStatusWindow {
     });
     settingsBtns.add(resetSettingsBtn);
     settingsPanel.add(settingsBtns, BorderLayout.SOUTH);
-    tabs.addTab("Driving Settings", settingsPanel);
+    tabs.addTab(TrayLabels.TAB_DRIVING_SETTINGS, settingsPanel);
 
     JPanel laptopUpdatePanel = new JPanel(new BorderLayout(4, 4));
-    laptopUpdatePanel.setBorder(BorderFactory.createTitledBorder("This laptop — FluxTray app"));
+    laptopUpdatePanel.setBorder(
+        BorderFactory.createTitledBorder(TrayLabels.SECTION_UPDATES_LAPTOP));
     laptopUpdatePanel.add(new JScrollPane(laptopUpdateArea), BorderLayout.CENTER);
     JPanel laptopUpdateBtns = new JPanel(new FlowLayout(FlowLayout.LEFT));
     stageLaptopUpdateBtn.setEnabled(false);
@@ -282,7 +283,7 @@ final class RobotStatusWindow {
     laptopUpdatePanel.add(laptopUpdateBtns, BorderLayout.SOUTH);
 
     JPanel robotUpdatePanel = new JPanel(new BorderLayout(4, 4));
-    robotUpdatePanel.setBorder(BorderFactory.createTitledBorder("Robot code — Drive & packages"));
+    robotUpdatePanel.setBorder(BorderFactory.createTitledBorder(TrayLabels.SECTION_UPDATES_ROBOT));
     robotUpdatePanel.add(new JScrollPane(updatesArea), BorderLayout.CENTER);
     JPanel updateBtns = new JPanel(new FlowLayout(FlowLayout.LEFT));
     applyStagedBtn.setEnabled(false);
@@ -311,28 +312,28 @@ final class RobotStatusWindow {
     updatesSplit.setResizeWeight(0.54);
     JPanel updatesPanel = new JPanel(new BorderLayout(6, 6));
     updatesPanel.add(updatesSplit, BorderLayout.CENTER);
-    tabs.addTab("Updates", updatesPanel);
+    tabs.addTab(TrayLabels.TAB_UPDATES, updatesPanel);
 
     JPanel helpPanel = new JPanel(new BorderLayout(6, 6));
     helpPanel.add(new JScrollPane(attemptsArea), BorderLayout.CENTER);
     JPanel helpBtns = new JPanel(new FlowLayout(FlowLayout.LEFT));
-    JButton openAttemptsBtn = new JButton("Open Attempts Folder");
+    JButton openAttemptsBtn = new JButton(TrayLabels.BTN_OPEN_ATTEMPTS);
     openAttemptsBtn.addActionListener(e -> openFolder(controller.attemptJournal().attemptsRoot()));
-    JButton openLogBtn = new JButton("Open Log");
+    JButton openLogBtn = new JButton(TrayLabels.ITEM_OPEN_LOG);
     openLogBtn.addActionListener(e -> TrayDialogs.openLogFile(this.logFile));
     dismissAlertsBtn.setEnabled(false);
     dismissAlertsBtn.addActionListener(e -> {
       controller.dismissUnresolvedAlerts();
       refreshNow(System.currentTimeMillis());
     });
-    JButton openSetupBtn = new JButton("Initialize Robot...");
+    JButton openSetupBtn = new JButton(TrayLabels.ITEM_INITIALIZE_ROBOT);
     openSetupBtn.setEnabled(this.onOpenSetup != null);
     openSetupBtn.addActionListener(e -> {
       if (this.onOpenSetup != null) {
         this.onOpenSetup.run();
       }
     });
-    JButton checkLaptopBtn = new JButton("Check or Repair Laptop...");
+    JButton checkLaptopBtn = new JButton(TrayLabels.ITEM_CHECK_LAPTOP);
     checkLaptopBtn.setEnabled(this.onCheckLaptop != null);
     checkLaptopBtn.addActionListener(e -> {
       if (this.onCheckLaptop != null) {
@@ -345,16 +346,16 @@ final class RobotStatusWindow {
     helpBtns.add(openAttemptsBtn);
     helpBtns.add(openLogBtn);
     helpPanel.add(helpBtns, BorderLayout.SOUTH);
-    tabs.addTab("Help & Attempts", helpPanel);
+    tabs.addTab(TrayLabels.TAB_HELP, helpPanel);
 
     JPanel footer = new JPanel(new FlowLayout(FlowLayout.RIGHT));
-    JButton refreshBtn = new JButton("Refresh");
+    JButton refreshBtn = new JButton(TrayLabels.BTN_REFRESH);
     refreshBtn.addActionListener(e -> refreshNow(System.currentTimeMillis()));
-    JButton reportBtn = new JButton("Report a Problem...");
+    JButton reportBtn = new JButton(TrayLabels.ITEM_REPORT_PROBLEM);
     reportBtn.addActionListener(e -> this.onOpenProblemReport.run());
-    JButton pullBtn = new JButton("Pull Logs Now");
+    JButton pullBtn = new JButton(TrayLabels.ITEM_PULL_LOGS_NOW);
     pullBtn.addActionListener(e -> controller.submitManualPull());
-    JButton restoreBtn = new JButton("Restore stable code and settings");
+    JButton restoreBtn = new JButton(TrayLabels.BTN_RESTORE_FOOTER);
     restoreBtn.addActionListener(e -> this.onRestoreStable.run());
     footer.add(refreshBtn);
     footer.add(pullBtn);
@@ -596,7 +597,8 @@ final class RobotStatusWindow {
 
   /** Opens the 2-click sanitized problem-report preview dialog (click 2 queues or saves USB). */
   static void showProblemReportDialog(TrayController controller, Path defaultUsbDir) {
-    JDialog dialog = new JDialog((java.awt.Frame) null, "Report a Problem", false);
+    JDialog dialog =
+        new JDialog((java.awt.Frame) null, TrayLabels.DIALOG_REPORT_PROBLEM_TITLE, false);
     dialog.setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
     dialog.setAutoRequestFocus(false);
     dialog.setLayout(new BorderLayout(8, 8));
@@ -634,7 +636,7 @@ final class RobotStatusWindow {
     }
     updatePreview.run();
 
-    JButton queueBtn = new JButton("Queue for Mentor");
+    JButton queueBtn = new JButton(TrayLabels.BTN_QUEUE_FOR_MENTOR);
     queueBtn.addActionListener(e -> {
       try {
         ProblemReport saved =
@@ -659,7 +661,7 @@ final class RobotStatusWindow {
       }
     });
 
-    JButton usbBtn = new JButton("Save to USB ZIP...");
+    JButton usbBtn = new JButton(TrayLabels.BTN_SAVE_USB_ZIP);
     usbBtn.addActionListener(e ->
         TrayDialogs.chooseDirectory("Select USB or Export Folder", defaultUsbDir)
             .ifPresent(dir -> {
@@ -683,9 +685,9 @@ final class RobotStatusWindow {
               }
             }));
 
-    JButton refreshPreviewBtn = new JButton("Update Preview");
+    JButton refreshPreviewBtn = new JButton(TrayLabels.BTN_UPDATE_PREVIEW);
     refreshPreviewBtn.addActionListener(e -> updatePreview.run());
-    JButton cancelBtn = new JButton("Close");
+    JButton cancelBtn = new JButton(TrayLabels.BTN_CLOSE);
     cancelBtn.addActionListener(e -> dialog.dispose());
 
     JPanel buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT));
@@ -705,7 +707,7 @@ final class RobotStatusWindow {
   /** Shows the 7-field staged-change preview and confirms or dismisses by exact content hash. */
   static void showStagedChangeDialog(
       StagedChange change, Consumer<String> onConfirmHash, Consumer<String> onDismissHash) {
-    Object[] options = {"Apply Now", "Dismiss", "Cancel"};
+    Object[] options = {TrayLabels.BTN_APPLY_NOW, TrayLabels.BTN_DISMISS, TrayLabels.BTN_CANCEL};
     JTextArea area = new JTextArea(change.formatPreview(), 12, 68);
     configureReadOnly(area);
     int choice =

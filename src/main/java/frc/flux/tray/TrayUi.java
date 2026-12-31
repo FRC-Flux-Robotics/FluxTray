@@ -231,7 +231,7 @@ public final class TrayUi {
     Image iconFms = createStatusIcon(TrayStatus.FMS_CONNECTED);
     Image iconStale = createStatusIcon(TrayStatus.STALE);
     Image iconSyncing = createStatusIcon(TrayStatus.SYNCING);
-    PopupMenu menu = new PopupMenu("FLUX 10413 Tray");
+    PopupMenu menu = new PopupMenu(TrayLabels.MENU_ROOT_TITLE);
     TrayIcon icon =
         new TrayIcon(iconDisconnected, "FLUX 10413 — " + TrayStatus.DISCONNECTED.label(), menu);
     icon.setImageAutoSize(true);
@@ -255,9 +255,9 @@ public final class TrayUi {
     AtomicBoolean autoDeployPaused = new AtomicBoolean(false);
     AtomicReference<TrayController> controllerRef = new AtomicReference<>();
     AtomicReference<RobotStatusWindow> windowRef = new AtomicReference<>();
-    MenuItem applyStagedItem = new MenuItem("Review & Apply Staged Update...");
+    MenuItem applyStagedItem = new MenuItem(TrayLabels.ITEM_REVIEW_STAGED_UPDATE);
     applyStagedItem.setEnabled(false);
-    MenuItem syncPendingItem = new MenuItem("Sync Pending FMS Runs");
+    MenuItem syncPendingItem = new MenuItem(TrayLabels.ITEM_SYNC_PENDING_FMS);
     AtomicReference<String> lastSyncLabel = new AtomicReference<>(syncPendingItem.getLabel());
     AtomicReference<String> lastStagedLabel = new AtomicReference<>(applyStagedItem.getLabel());
     TrayController.StatusSink statusSink =
@@ -288,12 +288,12 @@ public final class TrayUi {
                   + stagedTag;
           String syncLabel =
               pendingFms > 0
-                  ? "Sync Pending FMS Runs (" + pendingFms + ")"
-                  : "Sync Pending FMS Runs";
+                  ? TrayLabels.ITEM_SYNC_PENDING_FMS + " (" + pendingFms + ")"
+                  : TrayLabels.ITEM_SYNC_PENDING_FMS;
           String stagedLabel =
               staged != null
                   ? "Review & Apply Staged (" + truncate(staged.sourceName()) + ")..."
-                  : "Review & Apply Staged Update...";
+                  : TrayLabels.ITEM_REVIEW_STAGED_UPDATE;
           boolean labelChanged = !syncLabel.equals(lastSyncLabel.getAndSet(syncLabel));
           boolean stagedLabelChanged = !stagedLabel.equals(lastStagedLabel.getAndSet(stagedLabel));
           boolean hasStaged = staged != null;
@@ -406,7 +406,7 @@ public final class TrayUi {
         () ->
             runOnEdt(() -> {
               if (TrayDialogs.confirmAction(
-                  "Full Restore — Code and Settings?",
+                  TrayLabels.DIALOG_RESTORE_FULL_TITLE,
                   "FULL RESTORE: Replace BOTH robot code (prev_stable.jar) AND driving settings"
                       + " (deploy/configs), then restart robot code (~5 s)?\n\n"
                       + "To reset driving settings only while keeping current robot code, cancel"
@@ -424,14 +424,14 @@ public final class TrayUi {
               ConfigSwitcher.DrivingSettingsSnapshot cur =
                   controller.liveStatusSnapshot(clockMs.getAsLong()).drivingSettings();
               if (TrayDialogs.confirmAction(
-                  "Reset Driving Settings Only?",
+                  TrayLabels.DIALOG_RESET_SETTINGS_TITLE,
                   ConfigSwitcher.previewSettingsReset(cur),
                   false)) {
                 controller.submitSwitchToStableConfig();
               }
             });
     Path runningJarPath = ReleaseVersionHelper.resolveRunningJarPath().orElse(null);
-    CheckboxMenuItem pauseItem = new CheckboxMenuItem("Pause Update Checking", false);
+    CheckboxMenuItem pauseItem = new CheckboxMenuItem(TrayLabels.ITEM_PAUSE_UPDATES, false);
     java.util.function.Consumer<Boolean> setAutoDeployPausedUi =
         paused -> {
           autoDeployPaused.set(paused);
@@ -589,10 +589,10 @@ public final class TrayUi {
           TimeUnit.SECONDS);
     }
 
-    MenuItem openRobotItem = new MenuItem("Open Robot Window");
-    MenuItem reportProblemItem = new MenuItem("Report a Problem...");
-    MenuItem checkCodeItem = new MenuItem("Check Robot Status");
-    MenuItem pullLogsItem = new MenuItem("Pull Logs Now");
+    MenuItem openRobotItem = new MenuItem(TrayLabels.ITEM_OPEN_ROBOT_WINDOW);
+    MenuItem reportProblemItem = new MenuItem(TrayLabels.ITEM_REPORT_PROBLEM);
+    MenuItem checkCodeItem = new MenuItem(TrayLabels.ITEM_CHECK_ROBOT_STATUS);
+    MenuItem pullLogsItem = new MenuItem(TrayLabels.ITEM_PULL_LOGS_NOW);
     Menu codeMenu =
         buildCodeMenu(
             codeDir,
@@ -606,7 +606,7 @@ public final class TrayUi {
             openSetupDialog,
             openCheckLaptop,
             notify);
-    Menu configMenu = new Menu("Config");
+    Menu configMenu = new Menu(TrayLabels.MENU_CONFIG);
     AtomicReference<List<String>> cachedOverlays = new AtomicReference<>(List.of());
     AtomicReference<String> cachedOverlaysEmpty = new AtomicReference<>("(Click Refresh Overlays)");
     populateSwitchConfigMenu(
@@ -617,9 +617,9 @@ public final class TrayUi {
         controller,
         confirmResetSettings,
         clockMs);
-    MenuItem restoreTopItem = new MenuItem("Restore Stable Code and Settings...");
-    MenuItem openLogItem = new MenuItem("Open Log");
-    MenuItem exitItem = new MenuItem("Exit FluxTray");
+    MenuItem restoreTopItem = new MenuItem(TrayLabels.ITEM_RESTORE_STABLE_FULL);
+    MenuItem openLogItem = new MenuItem(TrayLabels.ITEM_OPEN_LOG);
+    MenuItem exitItem = new MenuItem(TrayLabels.ITEM_EXIT);
 
     Runnable showRobotWindow =
         () ->
@@ -713,13 +713,13 @@ public final class TrayUi {
       Runnable openSetupDialog,
       Runnable openCheckLaptop,
       DriveWatcher.NotificationSink notify) {
-    Menu codeMenu = new Menu("Code (Advanced)");
+    Menu codeMenu = new Menu(TrayLabels.MENU_CODE);
     Path browseDir =
         (runningJarPath != null && runningJarPath.getParent() != null)
             ? runningJarPath.getParent()
             : codeDir;
 
-    MenuItem deployItem = new MenuItem("Deploy Package...");
+    MenuItem deployItem = new MenuItem(TrayLabels.ITEM_DEPLOY_PACKAGE);
     deployItem.addActionListener(e ->
         runOnEdt(() ->
             TrayDialogs.chooseFluxPkg("Deploy FLUX Package", browseDir)
@@ -737,10 +737,10 @@ public final class TrayUi {
                               }
                             })))));
 
-    Menu rollbackMenu = new Menu("Rollback");
+    Menu rollbackMenu = new Menu(TrayLabels.MENU_ROLLBACK);
     populateRollbackMenu(rollbackMenu, List.of(), "(Click Refresh Slots)", controller);
 
-    MenuItem restoreItem = new MenuItem("Restore STABLE...");
+    MenuItem restoreItem = new MenuItem(TrayLabels.ITEM_RESTORE_STABLE_SHORT);
     restoreItem.addActionListener(e -> confirmRestore.run());
 
     pauseItem.addItemListener(e -> {
@@ -750,7 +750,7 @@ public final class TrayUi {
     });
 
     CheckboxMenuItem autoApplyItem =
-        new CheckboxMenuItem("Supervised Auto-Apply (Practice Only)", initialSupervisedAuto);
+        new CheckboxMenuItem(TrayLabels.ITEM_SUPERVISED_AUTO_APPLY, initialSupervisedAuto);
     autoApplyItem.addItemListener(e -> {
       boolean wantAuto = e.getStateChange() == ItemEvent.SELECTED;
       if (wantAuto) {
@@ -772,13 +772,13 @@ public final class TrayUi {
       }
     });
 
-    MenuItem initItem = new MenuItem("Initialize Robot...");
+    MenuItem initItem = new MenuItem(TrayLabels.ITEM_INITIALIZE_ROBOT);
     initItem.addActionListener(e -> openSetupDialog.run());
 
-    MenuItem checkLaptopItem = new MenuItem("Check or Repair Laptop...");
+    MenuItem checkLaptopItem = new MenuItem(TrayLabels.ITEM_CHECK_LAPTOP);
     checkLaptopItem.addActionListener(e -> openCheckLaptop.run());
 
-    MenuItem checkAppUpdateItem = new MenuItem("Check for Laptop Update...");
+    MenuItem checkAppUpdateItem = new MenuItem(TrayLabels.ITEM_CHECK_APP_UPDATE);
     checkAppUpdateItem.addActionListener(e -> controller.submitCheckLaptopUpdate(true, st -> {}));
 
     codeMenu.add(deployItem);
@@ -823,7 +823,7 @@ public final class TrayUi {
       }
     }
     rollbackMenu.addSeparator();
-    MenuItem refresh = new MenuItem("Refresh Slots");
+    MenuItem refresh = new MenuItem(TrayLabels.ITEM_REFRESH_SLOTS);
     refresh.addActionListener(e ->
         controller.submitRefreshRollbackSlots(
             loaded ->
@@ -856,7 +856,7 @@ public final class TrayUi {
       }
     }
     overlaysMenu.addSeparator();
-    MenuItem refresh = new MenuItem("Refresh Overlays");
+    MenuItem refresh = new MenuItem(TrayLabels.ITEM_REFRESH_OVERLAYS);
     refresh.addActionListener(e ->
         controller.submitRefreshProfileOverlays(
             loaded ->
@@ -883,7 +883,7 @@ public final class TrayUi {
       Runnable confirmResetSettings,
       LongSupplier clockMs) {
     configMenu.removeAll();
-    MenuItem stableItem = new MenuItem("Reset Settings to STABLE (keeps code, ~5 s)...");
+    MenuItem stableItem = new MenuItem(TrayLabels.ITEM_RESET_SETTINGS_STABLE);
     stableItem.addActionListener(e -> confirmResetSettings.run());
     configMenu.add(stableItem);
     configMenu.addSeparator();
@@ -905,7 +905,7 @@ public final class TrayUi {
                 ConfigSwitcher.DrivingSettingsSnapshot cur =
                     controller.liveStatusSnapshot(clockMs.getAsLong()).drivingSettings();
                 if (TrayDialogs.confirmAction(
-                    "Switch Driving Preset?",
+                    TrayLabels.DIALOG_SWITCH_PRESET_TITLE,
                     ConfigSwitcher.previewPresetSwitch(preset, cur),
                     false)) {
                   controller.submitSwitchToPreset(preset.filePath(), FluxFig.Mode.PRODUCTION);
@@ -917,13 +917,13 @@ public final class TrayUi {
     }
 
     // Create a fresh submenu instead of re-adding a removed AWT Menu peer after removeAll().
-    Menu overlaysMenu = new Menu("Overlays");
+    Menu overlaysMenu = new Menu(TrayLabels.MENU_OVERLAYS);
     populateOverlaysMenu(overlaysMenu, cachedOverlays, cachedEmptyLabel, controller);
     configMenu.addSeparator();
     configMenu.add(overlaysMenu);
     configMenu.addSeparator();
 
-    MenuItem pushConfigsItem = new MenuItem("Push Config Folder...");
+    MenuItem pushConfigsItem = new MenuItem(TrayLabels.ITEM_PUSH_CONFIG_FOLDER);
     pushConfigsItem.addActionListener(e ->
         runOnEdt(() ->
             TrayDialogs.chooseDirectory("Select Full Config Folder", codeDir.resolve("configs"))
@@ -932,11 +932,11 @@ public final class TrayUi {
                         .ifPresent(mode -> controller.submitPushConfigs(dir, mode)))));
     configMenu.add(pushConfigsItem);
 
-    MenuItem liveTuningItem = new MenuItem("Live Tuning (EXPERIMENTAL)");
+    MenuItem liveTuningItem = new MenuItem(TrayLabels.ITEM_LIVE_TUNING);
     liveTuningItem.addActionListener(e -> controller.submitSwitchToLiveTuning());
     configMenu.add(liveTuningItem);
 
-    MenuItem saveTuningItem = new MenuItem("Save Live Tuning...");
+    MenuItem saveTuningItem = new MenuItem(TrayLabels.ITEM_SAVE_LIVE_TUNING);
     saveTuningItem.addActionListener(e ->
         runOnEdt(() ->
             TrayDialogs.promptPromoteTuning(codeDir.resolve("configs"))
@@ -945,7 +945,7 @@ public final class TrayUi {
                         in.targetConfigsDir(), in.author(), in.notes()))));
     configMenu.add(saveTuningItem);
 
-    MenuItem refreshItem = new MenuItem("Refresh Presets");
+    MenuItem refreshItem = new MenuItem(TrayLabels.ITEM_REFRESH_PRESETS);
     refreshItem.addActionListener(e ->
         runOnEdt(() ->
             populateSwitchConfigMenu(
