@@ -141,7 +141,7 @@ echo --------------------------------------------------------------------
 if defined LAST_REPORT echo Shareable report: "%LAST_REPORT%"
 if defined LAST_FAILED (
   echo Failed / blocked checks: %LAST_FAILED%
-  echo Fix the item(s) listed, then choose [R] to retry only failed checks.
+  echo Fix the items listed, then choose [R] to retry only failed checks.
   echo.
   echo  [R] Retry failed checks only
   echo  [O] Open shareable report in Notepad

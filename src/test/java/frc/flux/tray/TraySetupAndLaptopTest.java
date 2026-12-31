@@ -44,6 +44,10 @@ final class TraySetupAndLaptopTest {
     String cmd = Files.readString(cmdPath, StandardCharsets.UTF_8);
     assertTrue(cmd.chars().allMatch(c -> c < 128), "check-laptop.cmd must be pure ASCII");
     assertTrue(cmd.contains("\r\n"), "check-laptop.cmd must use CRLF line endings for cmd.exe");
+    assertTrue(
+        cmd.replace("\r\n", "").indexOf('\n') < 0,
+        "check-laptop.cmd must not contain bare LF line endings");
+    assertNoUnescapedCmdBlockCloseParen(cmd);
     assertTrue(cmd.contains("chcp 65001 >nul"), "check-laptop.cmd sets UTF-8 codepage");
     assertTrue(cmd.contains("setlocal DisableDelayedExpansion"), "Delayed expansion disabled");
     assertTrue(
@@ -733,5 +737,40 @@ final class TraySetupAndLaptopTest {
             "Bootstrapper emits structured step callbacks: " + emitted);
       }
     }
+  }
+
+  /** Rejects unescaped ')' inside cmd.exe parenthesized blocks (e.g. "item(s)"), which aborts. */
+  private static void assertNoUnescapedCmdBlockCloseParen(String cmd) {
+    int depth = 0;
+    String[] lines = cmd.split("\r\n", -1);
+    for (int i = 0; i < lines.length; i++) {
+      String s = lines[i].trim();
+      if (s.isEmpty()
+          || s.startsWith(":")
+          || s.toLowerCase(java.util.Locale.ROOT).startsWith("rem ")) {
+        continue;
+      }
+      boolean inQuotes = false;
+      for (int j = 0; j < s.length(); j++) {
+        char c = s.charAt(j);
+        if (c == '"') {
+          inQuotes = !inQuotes;
+          continue;
+        }
+        if (inQuotes || (j > 0 && s.charAt(j - 1) == '^')) {
+          continue;
+        }
+        if (c == '(' && j == s.length() - 1) {
+          depth++;
+        } else if (c == ')' && depth > 0) {
+          String lower = s.toLowerCase(java.util.Locale.ROOT);
+          assertTrue(
+              s.equals(")") || (j == 0 && lower.startsWith(") else (")),
+              "Unescaped ')' inside cmd.exe block at line " + (i + 1) + ": " + lines[i]);
+          depth--;
+        }
+      }
+    }
+    assertEquals(0, depth, "check-laptop.cmd parenthesized blocks must be balanced");
   }
 }
