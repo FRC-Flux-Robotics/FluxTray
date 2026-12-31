@@ -5,6 +5,7 @@ import frc.flux.tray.DriveWatcher.PollOutcome;
 import frc.flux.tray.RobotSafetyLockout.FmsRunWindow;
 import frc.flux.tray.RunPullPipeline.CompletedRunBundle;
 import frc.flux.tray.RunPullPipeline.PullOptions;
+import frc.lib.fluxfig.FluxContracts;
 import frc.lib.fluxfig.FluxFig;
 import java.io.Closeable;
 import java.nio.file.Files;
@@ -30,6 +31,9 @@ import java.util.function.LongSupplier;
  * restores, and update checks. Contains zero AWT imports so it runs and tests completely headless.
  */
 public final class TrayController implements Closeable {
+
+  /** Atomic runtime state file read by external repair scripts before stopping FluxTray. */
+  public static final String RUNTIME_STATUS_FILENAME = "tray-runtime-status.txt";
 
   /** Color-coded tray status independent of AWT classes ({@code TRAY-UX-03}). */
   public enum TrayStatus {
@@ -141,7 +145,10 @@ public final class TrayController implements Closeable {
   private final AtomicBoolean micCheckQueued = new AtomicBoolean(false);
   private volatile boolean missingHeartbeatDetected = false;
   private volatile DriveWatcher driveWatcher;
+  private final Object runtimeStatusLock = new Object();
   private volatile TrayStatus lastEmittedStatus = null;
+  private String lastWrittenRuntimeStatusKey = "";
+  private boolean runtimeStatusClosed = false;
   private volatile Path teamReportsDir;
   private volatile Path codeDirForReports;
   private volatile String lastDrivePollErrorMsg = null;
@@ -1458,12 +1465,18 @@ public final class TrayController implements Closeable {
     for (AlertGrouper.AlertGroup ag : snap.unresolvedAlerts()) {
       missing.add("Alert " + ag.formatLine(ZoneId.systemDefault()));
     }
+    String reportPreset = snap.drivingPreset();
+    if ((reportPreset == null || reportPreset.isBlank() || "unknown".equalsIgnoreCase(reportPreset))
+        && knownDrivingChannel != null
+        && !knownDrivingChannel.isBlank()) {
+      reportPreset = knownDrivingChannel + " (default; unverified)";
+    }
     return new ProblemReportStore.ReportContext(
         snap.robotName(),
         snap.statusHeadline(),
         snap.lastContactEpochMs(),
         snap.runningCode(),
-        snap.drivingPreset(),
+        reportPreset,
         attemptJournal.readLastVerifiedChange(),
         List.copyOf(missing),
         attemptJournal.listRecentAttempts(10));
@@ -1662,6 +1675,7 @@ public final class TrayController implements Closeable {
             attempt.finish(AttemptJournal.AttemptResult.SUCCESS, "0", "No new logs to pull.");
           }
         } catch (Exception ex) {
+          refreshMetadataAfterNonDrivingFailure(attempt, ex);
           attempt.finish(AttemptJournal.AttemptResult.FAILED, "ERROR", ex.getMessage());
           throw ex;
         } finally {
@@ -1910,6 +1924,7 @@ public final class TrayController implements Closeable {
           attempt.finish(AttemptJournal.AttemptResult.SUCCESS, "0", "No logs returned.");
         }
       } catch (Exception ex) {
+        refreshMetadataAfterNonDrivingFailure(attempt, ex);
         attempt.finish(AttemptJournal.AttemptResult.FAILED, "ERROR", ex.getMessage());
         notify.notify("ERROR", "Pull Logs Failed", ex.getMessage());
       } finally {
@@ -2894,6 +2909,13 @@ public final class TrayController implements Closeable {
     } catch (InterruptedException ie) {
       Thread.currentThread().interrupt();
     }
+    synchronized (runtimeStatusLock) {
+      runtimeStatusClosed = true;
+      try {
+        Files.deleteIfExists(pullPipeline.stateDir().resolve(RUNTIME_STATUS_FILENAME));
+      } catch (Exception ignored) {
+      }
+    }
   }
 
   private record MutationOutcome(
@@ -2978,6 +3000,30 @@ public final class TrayController implements Closeable {
     });
   }
 
+  private void refreshMetadataAfterNonDrivingFailure(
+      AttemptJournal.AttemptHandle attempt, Exception ex) {
+    String msg = (ex != null && ex.getMessage() != null) ? ex.getMessage() : "";
+    if (isDriving() || msg.contains("ENABLED") || msg.contains("FMS")) {
+      return;
+    }
+    boolean missingName = knownRobotName == null || "unknown".equalsIgnoreCase(knownRobotName);
+    boolean missingCode = knownRunningCode == null || "unknown".equalsIgnoreCase(knownRunningCode);
+    if (!missingName && !missingCode) {
+      return;
+    }
+    try {
+      PackageDeployer.RobotCodeStatus status = PackageDeployer.inspectRobotCode(robot);
+      updateKnownRobotMetadata(status);
+      if (knownRobotName != null && !"unknown".equalsIgnoreCase(knownRobotName)) {
+        attempt.setObservedRobot(knownRobotName);
+      }
+      if (knownRunningCode != null && !"unknown".equalsIgnoreCase(knownRunningCode)) {
+        attempt.setObservedVersion(knownRunningCode);
+      }
+    } catch (Exception ignored) {
+    }
+  }
+
   private void updateKnownRobotMetadata(PackageDeployer.RobotCodeStatus status) {
     if (status == null || status.generation() == PackageDeployer.CodeGeneration.UNREACHABLE) {
       return;
@@ -2987,6 +3033,20 @@ public final class TrayController implements Closeable {
         && status.heartbeat().present()
         && !status.heartbeat().robotId().isBlank()) {
       knownRobotName = status.heartbeat().robotId();
+    } else if ((knownRobotName == null
+            || knownRobotName.isBlank()
+            || "unknown".equalsIgnoreCase(knownRobotName))
+        && !isDriving()) {
+      try {
+        String rawId = robot.readRemoteText(FluxContracts.ROBOT_IDENTITY_FILENAME);
+        if (rawId != null && !rawId.isBlank()) {
+          String firstLine = rawId.split("\\R")[0].trim();
+          if (FluxContracts.isKnownRobotId(firstLine)) {
+            knownRobotName = FluxContracts.normalizeRobotId(firstLine);
+          }
+        }
+      } catch (Exception ignored) {
+      }
     }
     if (status.deployStamp() != null) {
       knownRunningCode =
@@ -2995,6 +3055,9 @@ public final class TrayController implements Closeable {
               + status.deployStamp().channel()
               + "] git="
               + status.deployStamp().gitSha();
+      if (knownDrivingChannel == null || knownDrivingChannel.isBlank()) {
+        knownDrivingChannel = status.deployStamp().channel();
+      }
     } else if (!status.activeJar().isBlank()) {
       knownRunningCode = status.activeJar();
     }
@@ -3155,6 +3218,40 @@ public final class TrayController implements Closeable {
   private void emitStatus(long nowMs) {
     TrayStatus status = currentStatus(nowMs);
     lastEmittedStatus = status;
+    synchronized (runtimeStatusLock) {
+      if (!runtimeStatusClosed) {
+        boolean en = displayedEnabled.get() || lockout.isEnabled();
+        boolean fms = displayedFms.get() || lockout.isFmsAttached();
+        boolean busy = busySyncing.get();
+        boolean rec = audio.isRecording();
+        TrayStatus lockedStatus = currentStatus(nowMs);
+        String key = lockedStatus.name() + "|" + en + "|" + fms + "|" + busy + "|" + rec;
+        if (!key.equals(lastWrittenRuntimeStatusKey)) {
+          String body =
+              "STATUS="
+                  + lockedStatus.name()
+                  + "\nENABLED="
+                  + en
+                  + "\nFMS="
+                  + fms
+                  + "\nBUSY="
+                  + busy
+                  + "\nRECORDING="
+                  + rec
+                  + "\nPID="
+                  + ProcessHandle.current().pid()
+                  + "\nUPDATED_EPOCH_MS="
+                  + nowMs
+                  + "\n";
+          try {
+            LocalFileSupport.DEFAULT_WRITER.writeStringAtomic(
+                pullPipeline.stateDir().resolve(RUNTIME_STATUS_FILENAME), body, true);
+            lastWrittenRuntimeStatusKey = key;
+          } catch (Exception ignored) {
+          }
+        }
+      }
+    }
     statusSink.onStatusChanged(status, robot.activeHost());
   }
 

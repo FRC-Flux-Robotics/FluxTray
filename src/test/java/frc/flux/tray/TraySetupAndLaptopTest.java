@@ -129,7 +129,42 @@ final class TraySetupAndLaptopTest {
         ps1.contains("Select-StagedSourceFile $hubTray $localSiblingTray $dstTray")
             && ps1.contains("Select-StagedSourceFile $stableHubPath $stableSiblingPath $dstStable"),
         "Both FluxTray.jar and STABLE package use Select-StagedSourceFile");
+    assertTrue(
+        cmd.contains("--no-launch")
+            && cmd.contains("--laptop-id")
+            && cmd.contains("-NoLaunch")
+            && cmd.contains("-LaptopId"),
+        "check-laptop.cmd wires --no-launch and --laptop-id");
+    assertTrue(!cmd.contains("LAPTOP_ARG="), "check-laptop.cmd avoids nested-quote set");
     assertTrue(!ps1.contains(" ?? ") && !ps1.contains("?."), "No PS 7 null-coalescing operators");
+    assertTrue(
+        ps1.contains("[switch]$NoLaunch")
+            && ps1.contains("[string]$LaptopId")
+            && ps1.contains("function Resolve-LaptopId(")
+            && ps1.contains("function Test-SafeLaptopId(")
+            && ps1.contains("laptop-id.txt")
+            && ps1.contains("laptop-checks-pending")
+            && ps1.contains("function Sync-PendingLaptopChecks(")
+            && ps1.contains("function Get-RunningFluxTrayProcesses")
+            && ps1.contains("function Get-FluxTrayStopBlockReason(")
+            && ps1.contains("function Stop-FluxTrayIfRunning(")
+            && ps1.contains("tray-runtime-status.txt")
+            && ps1.contains("GetFolderPath(\"Desktop\")")
+            && ps1.contains("fluxtray_launch")
+            && ps1.contains("function Resolve-JavawPath("),
+        "setup-ct-laptop.ps1 supports per-laptop Drive sync, safe stop/restart, and Desktop"
+            + " shortcut");
+    assertTrue(
+        ps1.contains("(Should-RunCheck \"desktop_shortcut\") -and"),
+        "PS 5.1 parenthesizes command call before -and");
+    assertTrue(
+        ps1.contains("Start-Process -FilePath $launchExe -ArgumentList $trayLaunchArgs"),
+        "Start-Process passes single pre-quoted string so spaces in My Drive survive PS 5.1");
+    assertTrue(
+        ps1.contains("bootstrap-roborio")
+            && ps1.contains("BUSY:FluxTray CLI operation")
+            && ps1.contains("Remove-Item -LiteralPath $tmpDest"),
+        "Guards concurrent FluxTray CLI operations and cleans orphaned Drive temp files");
 
     Path temp = createTempDir("fluxtray-ux07-");
     Files.createDirectories(temp.resolve("app"));
@@ -175,6 +210,97 @@ final class TraySetupAndLaptopTest {
             null,
             temp.resolve("state"));
     assertTrue(displayWithState.contains("--state-dir"), "Display command forwards --state-dir");
+    verifyRound1PidRuntimeStatusAndReportMetadata();
+  }
+
+  private static void verifyRound1PidRuntimeStatusAndReportMetadata() throws Exception {
+    String diagScript = RemoteDiagnosticsParser.buildDiagnosticsScript("/home/lvuser");
+    assertTrue(
+        diagScript.contains("/proc/[0-9]*/comm") && diagScript.contains("(^|\\/)java$"),
+        "Diagnostics script inspects /proc comm first and matches java executable only");
+    if (!TrayBootstrapConsole.isWindows()) {
+      String awkSnippet =
+          "printf '1919 lvuser 0:00 /bin/bash -l -c /usr/local/frc/JRE/bin/java -jar x.jar\\n"
+              + "1933 lvuser 18:02 /usr/local/frc/JRE/bin/java -jar x.jar\\n' | "
+              + "awk '$4 ~ /(^|\\/)java$/ {print $1; exit}'";
+      Process p = new ProcessBuilder("/bin/sh", "-c", awkSnippet).start();
+      String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
+      assertEquals(0, p.waitFor(), "POSIX awk snippet exits 0");
+      assertEquals("1933", out, "Fallback ps parser skips bash wrapper 1919 and returns java 1933");
+    }
+
+    Path temp = createTempDir("fluxtray-r1-meta-");
+    Path hub = Files.createDirectories(temp.resolve("hub"));
+    Path state = Files.createDirectories(temp.resolve("state"));
+    Path logs = Files.createDirectories(hub.resolve("logs"));
+    Path ds = Files.createDirectories(temp.resolve("ds"));
+    AtomicLong clock = new AtomicLong(Instant.parse("2026-12-31T16:25:00Z").toEpochMilli());
+    MockRobotServer server = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    server.setRobotIdentityFile("CHASSIS_3");
+    server.clearRobotStateFile();
+    Files.createDirectories(server.rootDir().resolve("deploy"));
+    Files.writeString(
+        server.rootDir().resolve("deploy/deploy-stamp.json"),
+        "{\"packageName\":\"STABLE_v2027.1.0_roborio-2026\",\"channel\":\"STABLE\","
+            + "\"gitSha\":\"ebb79950\",\"configSha\":\"87ad3d87\",\"deployedByLaptop\":\"x\","
+            + "\"timestampEpochMs\":1798670903197}\n",
+        StandardCharsets.UTF_8);
+
+    RobotSafetyLockout lockout = new RobotSafetyLockout();
+    RobotFileOps robot = server.fileOps(lockout, clock::get);
+    PackageDeployer deployer = new PackageDeployer(lockout, "ct-laptop", clock::get);
+    Path statusFile = state.resolve(TrayController.RUNTIME_STATUS_FILENAME);
+    try (MultiMicAudioRecorder audio = new MultiMicAudioRecorder(f -> null, clock::get)) {
+      RunPullPipeline pipe =
+          new RunPullPipeline(hub, state, lockout, audio, clock::get, ZoneOffset.UTC, null);
+      try (TrayController ctrl =
+          new TrayController(
+              robot,
+              deployer,
+              pipe,
+              audio,
+              lockout,
+              ds,
+              logs,
+              temp.resolve("tray.log"),
+              clock::get,
+              (lvl, t, m) -> {},
+              null)) {
+        ctrl.onNt4StateUpdate(true, false, "172.22.11.2", clock.get());
+        String enText = Files.readString(statusFile, StandardCharsets.UTF_8);
+        assertTrue(
+            enText.contains("ENABLED=true") && enText.contains("FMS=false"),
+            "Runtime status file marks ENABLED=true: " + enText);
+
+        // Failing manual pull while ENABLED must NOT probe deploy-stamp/robot-identity.
+        int opsWhileEnabled = server.operationLog().size();
+        ctrl.submitManualPull().get(5, TimeUnit.SECONDS);
+        List<String> enabledOps =
+            server.operationLog().subList(opsWhileEnabled, server.operationLog().size());
+        assertTrue(
+            enabledOps.stream().noneMatch(o -> o.contains("deploy-stamp.json")),
+            "ENABLED failure must not invoke follow-up SSH reads: " + enabledOps);
+
+        ctrl.onNt4StateUpdate(false, false, "172.22.11.2", clock.addAndGet(1000L));
+        String disText = Files.readString(statusFile, StandardCharsets.UTF_8);
+        assertTrue(disText.contains("ENABLED=false"), "Runtime status updates to ENABLED=false");
+
+        // Failing manual pull on absent heartbeat refreshes robot identity and running code.
+        ctrl.submitManualPull().get(5, TimeUnit.SECONDS);
+        var preview = ctrl.previewProblemReport(List.of("Other"), "pull failed");
+        assertTrue(
+            preview.summaryText().contains("Robot                : CHASSIS_3"),
+            "Summary resolves CHASSIS_3 from robot-identity.txt: " + preview.summaryText());
+        assertTrue(
+            preview.summaryText().contains("STABLE_v2027.1.0_roborio-2026 [STABLE] git=ebb79950"),
+            "Summary resolves running code from deploy-stamp.json: " + preview.summaryText());
+        assertTrue(
+            !preview.summaryText().contains("Driving Preset       : unknown"),
+            "Summary replaces unknown preset with deploy channel fallback: "
+                + preview.summaryText());
+      }
+      assertTrue(!Files.exists(statusFile), "close() removes runtime status file");
+    }
   }
 
   static void testTrayUx08GuidedSetupTargetGuardCancellationAndPersistence() throws Exception {

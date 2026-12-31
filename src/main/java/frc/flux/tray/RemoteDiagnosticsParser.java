@@ -146,7 +146,14 @@ final class RemoteDiagnosticsParser {
         + " /U/logs /media/sda1 -maxdepth 3 -type f -name '*.hoot' -exec ls -ln {} +"
         + " 2>/dev/null | awk '{c++; s+=$5} END{printf \"%d|%d\", c+0, s+0}'); "
         + "printf 'HOOT=%s\\n' \"${h:-0|0}\"; "
-        + "jpid=$(ps 2>/dev/null | awk '/[j]ava/{print $1; exit}'); "
+        + "jpid=''; "
+        + "for _c in /proc/[0-9]*/comm; do [ -r \"$_c\" ] || continue; "
+        + "  case \"$(cat \"$_c\" 2>/dev/null)\" in java*) _p=${_c#/proc/}; jpid=${_p%/comm};"
+        + " break;; esac; "
+        + "done; "
+        + "if [ -z \"$jpid\" ]; then "
+        + "  jpid=$(ps 2>/dev/null | awk '$4 ~ /(^|\\/)java$/ {print $1; exit}'); "
+        + "fi; "
         + "printf 'PID=%s\\n' \"${jpid:--1}\"; "
         + "printf 'UP=%s\\n' \"$(uptime 2>/dev/null || true)\"";
   }

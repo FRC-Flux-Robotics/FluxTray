@@ -17,6 +17,8 @@ set "LAST_REPORT="
 set "EXTRA_FLAGS="
 set "OPT_CHECK=0"
 set "OPT_DEV=0"
+set "OPT_NOLAUNCH=0"
+set "OPT_LAPTOP_ID="
 set "BATCH_MODE=0"
 
 if not exist "%PS1%" (
@@ -51,10 +53,32 @@ if /i "%~1"=="--developer" (
   shift
   goto :parse_args
 )
+if /i "%~1"=="--no-launch" (
+  set "OPT_NOLAUNCH=1"
+  set "BATCH_MODE=1"
+  shift
+  goto :parse_args
+)
+if /i "%~1"=="--laptop-id" goto :parse_laptop_id
 if /i "%~1"=="--retry" goto :parse_retry
 echo ERROR: Unknown option: "%~1"
-echo Usage: check-laptop.cmd [--check] [--repair] [--developer] [--retry id1,id2]
+echo Usage: check-laptop.cmd [--check] [--repair] [--developer] [--no-launch] [--laptop-id id] [--retry id1,id2]
 endlocal & exit /b 2
+
+:parse_laptop_id
+shift
+if "%~1"=="" (
+  echo ERROR: --laptop-id requires a short non-PII identifier such as ct-ds-01.
+  endlocal & exit /b 2
+)
+set "OPT_LAPTOP_ID=%~1"
+if "%OPT_LAPTOP_ID:~0,1%"=="-" (
+  echo ERROR: --laptop-id requires a short non-PII identifier such as ct-ds-01.
+  endlocal & exit /b 2
+)
+set "BATCH_MODE=1"
+shift
+goto :parse_args
 
 :parse_retry
 shift
@@ -80,6 +104,13 @@ if "%OPT_DEV%"=="1" (
     set "EXTRA_FLAGS=-IncludeSourceCheckout"
   )
 )
+if "%OPT_NOLAUNCH%"=="1" (
+  if defined EXTRA_FLAGS (
+    set "EXTRA_FLAGS=%EXTRA_FLAGS% -NoLaunch"
+  ) else (
+    set "EXTRA_FLAGS=-NoLaunch"
+  )
+)
 if "%BATCH_MODE%"=="1" goto :run_checks
 
 :menu
@@ -89,7 +120,7 @@ echo  FLUX 10413 - Check or Repair This Laptop
 echo  (No Java or robot source checkout required)
 echo ====================================================================
 echo.
-echo  [1] Check and repair this laptop (routine - recommended)
+echo  [1] Check and repair this laptop (stops/restarts FluxTray - recommended)
 echo  [2] Check only (make no changes)
 echo  [3] Developer setup (also clone/update robot source repo)
 echo  [Q] Quit
@@ -120,12 +151,22 @@ goto :menu
 if exist "%FAILED_FILE%" del /f /q "%FAILED_FILE%" >nul 2>&1
 if exist "%PTR_FILE%" del /f /q "%PTR_FILE%" >nul 2>&1
 
-if defined LAST_FAILED (
-  echo.
-  echo Retrying failed checks: %LAST_FAILED%
-  "%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -OnlyChecks "%LAST_FAILED%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%"
+if defined OPT_LAPTOP_ID (
+  if defined LAST_FAILED (
+    echo.
+    echo Retrying failed checks: %LAST_FAILED%
+    "%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -LaptopId "%OPT_LAPTOP_ID%" -OnlyChecks "%LAST_FAILED%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%"
+  ) else (
+    "%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -LaptopId "%OPT_LAPTOP_ID%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%"
+  )
 ) else (
-  "%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%"
+  if defined LAST_FAILED (
+    echo.
+    echo Retrying failed checks: %LAST_FAILED%
+    "%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -OnlyChecks "%LAST_FAILED%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%"
+  ) else (
+    "%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%"
+  )
 )
 set "PS_RC=%ERRORLEVEL%"
 

@@ -20,6 +20,8 @@ param(
   [switch]$IncludeSourceCheckout,
   [switch]$CheckOnly,
   [switch]$PreferHub,
+  [switch]$NoLaunch,
+  [string]$LaptopId = "",
   [string]$OnlyChecks = "",
   [string]$FailedChecksFile = "",
   [string]$ReportPointerFile = "",
@@ -337,6 +339,7 @@ function Build-ShareableReportText([string]$ModeLabel, [int]$ReqFail, [int]$OptW
   $lines.Add("==========================================") | Out-Null
   $lines.Add("(Private user paths, laptop name, and secrets are redacted; no Java required.)") | Out-Null
   $lines.Add("Attempt ID        : $attemptId") | Out-Null
+  $lines.Add("Laptop ID         : $resolvedLaptopId") | Out-Null
   $lines.Add("Mode              : $ModeLabel") | Out-Null
   $lines.Add("Timestamp (UTC)   : $finIso") | Out-Null
   $lines.Add("Intended Robot    : $RobotId") | Out-Null
@@ -404,9 +407,296 @@ function Write-ChecksJson([string]$DestPath) {
   Write-TextAtomic $DestPath $body
 }
 
+function Test-SafeLaptopId([string]$Candidate) {
+  if ([string]::IsNullOrWhiteSpace($Candidate)) { return $false }
+  $c = $Candidate.Trim().ToLowerInvariant()
+  if ($c.Length -lt 2 -or $c.Length -gt 32) { return $false }
+  if ($c -notmatch '^[a-z0-9][a-z0-9-]*[a-z0-9]$') { return $false }
+  if ($c -eq "unknown" -or $c -eq "laptop" -or $c -eq "localhost") { return $false }
+  if (-not [string]::IsNullOrWhiteSpace($env:COMPUTERNAME) -and [string]::Equals($c, $env:COMPUTERNAME.Trim(), [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+  if (-not [string]::IsNullOrWhiteSpace($env:USERNAME) -and [string]::Equals($c, $env:USERNAME.Trim(), [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+  return $true
+}
+
+function ConvertTo-SafeLaptopId([string]$Raw) {
+  if ([string]::IsNullOrWhiteSpace($Raw)) { return "" }
+  $norm = ($Raw.Trim().ToLowerInvariant() -replace '[^a-z0-9-]+', '-').Trim('-')
+  if ($norm.Length -gt 32) { $norm = $norm.Substring(0, 32).Trim('-') }
+  if (Test-SafeLaptopId $norm) { return $norm }
+  return ""
+}
+
+function Resolve-LaptopId([string]$InstallDirPath, [string]$Requested, [bool]$ReadOnly) {
+  $idFile = Join-Path $InstallDirPath "laptop-id.txt"
+  if (-not [string]::IsNullOrWhiteSpace($Requested)) {
+    $cleanReq = ConvertTo-SafeLaptopId $Requested
+    if (-not [string]::IsNullOrEmpty($cleanReq)) {
+      if (-not $ReadOnly) {
+        try { Write-TextAtomic $idFile ($cleanReq + "`n") } catch { }
+      }
+      return $cleanReq
+    }
+    Write-Warning "Ignoring unsafe or PII-matching -LaptopId value (use 2-32 lowercase letters, digits, or hyphens, not computer/user name)."
+  }
+  if (Test-Path -LiteralPath $idFile) {
+    try {
+      $first = (Get-Content -LiteralPath $idFile -Encoding UTF8 -ErrorAction Stop | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1)
+      $cleanSaved = ConvertTo-SafeLaptopId $first
+      if (-not [string]::IsNullOrEmpty($cleanSaved)) { return $cleanSaved }
+    } catch { }
+  }
+  if ($ReadOnly) { return "unassigned" }
+  $generated = "laptop-" + ([Guid]::NewGuid().ToString("N").Substring(0, 6).ToLowerInvariant())
+  try { Write-TextAtomic $idFile ($generated + "`n") } catch { }
+  return $generated
+}
+
+function Resolve-JavawPath([string]$FallbackJavaw) {
+  if (-not [string]::IsNullOrWhiteSpace($FallbackJavaw) -and (Test-Path -LiteralPath $FallbackJavaw)) {
+    return $FallbackJavaw
+  }
+  $javawCmd = Get-Command javaw -ErrorAction SilentlyContinue
+  if ($javawCmd -and -not [string]::IsNullOrWhiteSpace($javawCmd.Source) -and (Test-Path -LiteralPath $javawCmd.Source)) {
+    return $javawCmd.Source
+  }
+  $jCmd = Get-Command java -ErrorAction SilentlyContinue
+  if ($jCmd -and -not [string]::IsNullOrWhiteSpace($jCmd.Source)) {
+    $sibling = Join-Path (Split-Path -Path $jCmd.Source -Parent) "javaw.exe"
+    if (Test-Path -LiteralPath $sibling) { return $sibling }
+  }
+  return $FallbackJavaw
+}
+
+function Get-RunningFluxTrayProcesses {
+  $raw = @()
+  try {
+    $raw = @(Get-CimInstance Win32_Process -Filter "Name='java.exe' OR Name='javaw.exe'" -ErrorAction Stop)
+  } catch {
+    try {
+      $raw = @(Get-WmiObject Win32_Process -Filter "Name='java.exe' OR Name='javaw.exe'" -ErrorAction Stop)
+    } catch {
+      $raw = @()
+    }
+  }
+  $matched = New-Object System.Collections.Generic.List[object]
+  foreach ($p in $raw) {
+    if ($null -eq $p) { continue }
+    $cl = [string]$p.CommandLine
+    if ([string]::IsNullOrWhiteSpace($cl)) { continue }
+    if ($p.ProcessId -eq $PID) { continue }
+    if ($cl -notmatch '(?i)(?:^|[\s"\\/])FluxTray\.jar(?:$|[\s"])') { continue }
+    if ($cl -match '(?i)(?:^|\s)--(self-test|version|print-ui-labels|help)(?:$|\s)') { continue }
+    $matched.Add($p) | Out-Null
+  }
+  return @($matched)
+}
+
+function Get-FluxTrayStopBlockReason([string]$StateDirPath, [object[]]$Procs) {
+  $pidSet = New-Object "System.Collections.Generic.HashSet[int]"
+  foreach ($p in @($Procs)) {
+    if ($null -eq $p) { continue }
+    $pidSet.Add([int]$p.ProcessId) | Out-Null
+    $cl = [string]$p.CommandLine
+    if ($cl -match '(?i)(?:^|\s)--(deploy|pull-logs|pull|push-configs|switch-[a-z-]+|set-mode|promote-tuning|restore-stable|rollback|sync-pending|bootstrap-roborio|self-update)(?:$|\s)') {
+      return "BUSY:FluxTray CLI operation ($($Matches[1])) is in progress."
+    }
+  }
+  $statusFile = Join-Path $StateDirPath "tray-runtime-status.txt"
+  if (Test-Path -LiteralPath $statusFile) {
+    try {
+      $kv = @{}
+      foreach ($line in (Get-Content -LiteralPath $statusFile -Encoding UTF8 -ErrorAction Stop)) {
+        $eq = $line.IndexOf("=")
+        if ($eq -gt 0) {
+          $kv[$line.Substring(0, $eq).Trim().ToUpperInvariant()] = $line.Substring($eq + 1).Trim()
+        }
+      }
+      $trust = $true
+      if ($kv.ContainsKey("PID")) {
+        $stPid = 0
+        if ([int]::TryParse($kv["PID"], [ref]$stPid) -and $stPid -gt 0 -and $pidSet.Count -gt 0) {
+          $trust = $pidSet.Contains($stPid)
+        }
+      }
+      if ($trust) {
+        if ($kv["ENABLED"] -eq "true") {
+          return "Robot is ENABLED; disable the robot in Driver Station before repairing FluxTray."
+        }
+        if ($kv["FMS"] -eq "true") {
+          return "Robot is connected to FMS (field); disconnect from FMS before repairing FluxTray."
+        }
+        if ($kv["BUSY"] -eq "true") {
+          return "BUSY:FluxTray is actively saving or transferring files."
+        }
+        if ($kv["RECORDING"] -eq "true") {
+          return "BUSY:FluxTray is actively recording driver audio."
+        }
+      }
+    } catch { }
+  }
+  $attRoot = Join-Path $StateDirPath "attempts"
+  if (Test-Path -LiteralPath $attRoot) {
+    foreach ($dir in @(Get-ChildItem -LiteralPath $attRoot -Directory -ErrorAction SilentlyContinue)) {
+      $jp = Join-Path $dir.FullName "attempt.json"
+      if (-not (Test-Path -LiteralPath $jp)) { continue }
+      try {
+        $raw = Get-Content -LiteralPath $jp -Raw -Encoding UTF8
+        if ($raw -notmatch '"result"\s*:\s*"IN_PROGRESS"') { continue }
+        $kind = ""
+        if ($raw -match '"kind"\s*:\s*"([^"]+)"') { $kind = $Matches[1] }
+        if ($kind -eq "LAPTOP_SETUP") { continue }
+        $recPid = 0
+        if ($raw -match '"pid"\s*:\s*(\d+)') { $recPid = [int]$Matches[1] }
+        if ($recPid -le 0) { continue }
+        $live = Get-Process -Id $recPid -ErrorAction SilentlyContinue
+        if (-not $live) { continue }
+        $sameStart = $true
+        if ($raw -match '"processStartEpochMs"\s*:\s*(\d+)') {
+          $recStart = [long]$Matches[1]
+          if ($recStart -gt 0) {
+            try {
+              $liveStart = ([DateTimeOffset]$live.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds()
+              $sameStart = ([Math]::Abs($liveStart - $recStart) -le 2000)
+            } catch {
+              $sameStart = $false
+            }
+          }
+        }
+        if ($sameStart) {
+          return "BUSY:FluxTray has an active $kind operation in progress."
+        }
+      } catch { }
+    }
+  }
+  return ""
+}
+
+function Test-FileUnlocked([string]$FilePath) {
+  if ([string]::IsNullOrWhiteSpace($FilePath) -or (-not (Test-Path -LiteralPath $FilePath))) { return $true }
+  try {
+    $fs = [System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    $fs.Close()
+    return $true
+  } catch {
+    return $false
+  }
+}
+
+function Stop-FluxTrayIfRunning([string]$StateDirPath, [string]$JarPath) {
+  $procs = @(Get-RunningFluxTrayProcesses)
+  if ($procs.Count -eq 0) {
+    return [pscustomobject]@{ WasRunning = $false; Stopped = $false; Blocked = $false; Reason = "" }
+  }
+  $block = Get-FluxTrayStopBlockReason $StateDirPath $procs
+  $waited = 0
+  while ($block.StartsWith("BUSY:") -and $waited -lt 10) {
+    Write-Host ("  [WAIT] {0} Waiting ({1}/10 s)..." -f $block.Substring(5), ($waited + 1)) -ForegroundColor Yellow
+    Start-Sleep -Seconds 1
+    $waited++
+    $procs = @(Get-RunningFluxTrayProcesses)
+    if ($procs.Count -eq 0) {
+      return [pscustomobject]@{ WasRunning = $true; Stopped = $true; Blocked = $false; Reason = "FluxTray exited while waiting." }
+    }
+    $block = Get-FluxTrayStopBlockReason $StateDirPath $procs
+  }
+  if (-not [string]::IsNullOrEmpty($block)) {
+    $clean = if ($block.StartsWith("BUSY:")) { $block.Substring(5) } else { $block }
+    return [pscustomobject]@{ WasRunning = $true; Stopped = $false; Blocked = $true; Reason = $clean }
+  }
+
+  Write-Host ("  [INFO] Stopping {0} running FluxTray.jar process(es) before update..." -f $procs.Count) -ForegroundColor Cyan
+  foreach ($p in $procs) {
+    try {
+      $gp = Get-Process -Id ([int]$p.ProcessId) -ErrorAction SilentlyContinue
+      if ($gp) { $gp.CloseMainWindow() | Out-Null }
+    } catch { }
+  }
+  for ($i = 0; $i -lt 8; $i++) {
+    if (@(Get-RunningFluxTrayProcesses).Count -eq 0) { break }
+    Start-Sleep -Milliseconds 500
+  }
+  foreach ($p in @(Get-RunningFluxTrayProcesses)) {
+    try { Stop-Process -Id ([int]$p.ProcessId) -ErrorAction SilentlyContinue } catch { }
+  }
+  for ($i = 0; $i -lt 6; $i++) {
+    if (@(Get-RunningFluxTrayProcesses).Count -eq 0) { break }
+    Start-Sleep -Milliseconds 500
+  }
+  foreach ($p in @(Get-RunningFluxTrayProcesses)) {
+    try { Stop-Process -Id ([int]$p.ProcessId) -Force -ErrorAction SilentlyContinue } catch { }
+  }
+  $lockPath = Join-Path $StateDirPath "fluxtray.lock"
+  for ($i = 0; $i -lt 10; $i++) {
+    if ((@(Get-RunningFluxTrayProcesses).Count -eq 0) -and (Test-FileUnlocked $JarPath) -and (Test-FileUnlocked $lockPath)) {
+      break
+    }
+    Start-Sleep -Milliseconds 500
+  }
+  if ((@(Get-RunningFluxTrayProcesses).Count -gt 0) -or (-not (Test-FileUnlocked $JarPath))) {
+    return [pscustomobject]@{ WasRunning = $true; Stopped = $false; Blocked = $true; Reason = "FluxTray.jar is still running or locked after stop attempt." }
+  }
+  return [pscustomobject]@{ WasRunning = $true; Stopped = $true; Blocked = $false; Reason = "Stopped FluxTray.jar cleanly." }
+}
+
+function Sync-PendingLaptopChecks([string]$HubDirPath, [string]$ResolvedLaptopId, [string]$PendingDirPath) {
+  $safeId = if (Test-SafeLaptopId $ResolvedLaptopId) { $ResolvedLaptopId.Trim().ToLowerInvariant() } else { "unassigned" }
+  if (-not (Test-Path -LiteralPath $PendingDirPath)) {
+    return [pscustomobject]@{ Status = "NONE"; Detail = "No pending laptop-check reports." }
+  }
+  $pendingFiles = @(Get-ChildItem -LiteralPath $PendingDirPath -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -eq ".txt" -or $_.Extension -eq ".json" })
+  if ($pendingFiles.Count -eq 0) {
+    return [pscustomobject]@{ Status = "NONE"; Detail = "No pending laptop-check reports." }
+  }
+  if ([string]::IsNullOrWhiteSpace($HubDirPath) -or (-not (Test-Path -LiteralPath $HubDirPath))) {
+    return [pscustomobject]@{ Status = "QUEUED_OFFLINE"; Detail = "Drive Hub unavailable; $($pendingFiles.Count) file(s) queued in $PendingDirPath." }
+  }
+  try {
+    $hubFull = [System.IO.Path]::GetFullPath($HubDirPath).TrimEnd("\")
+    $codeFull = [System.IO.Path]::GetFullPath((Join-Path $hubFull "code")).TrimEnd("\") + "\"
+    $destDir = [System.IO.Path]::GetFullPath((Join-Path (Join-Path $hubFull "laptop-checks") $safeId))
+    if (($destDir + "\").StartsWith($codeFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+      return [pscustomobject]@{ Status = "WARN"; Detail = "Refused to write laptop-checks inside code/ inbox." }
+    }
+    New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+    $synced = 0
+    $failed = 0
+    foreach ($f in $pendingFiles) {
+      $destFile = Join-Path $destDir $f.Name
+      $tmpDest = $destFile + "." + $PID + ".tmp"
+      try {
+        $alreadyOk = (Test-Path -LiteralPath $destFile) -and ((Get-Item -LiteralPath $destFile -ErrorAction Stop).Length -eq $f.Length)
+        if (-not $alreadyOk) {
+          Copy-Item -LiteralPath $f.FullName -Destination $tmpDest -Force -ErrorAction Stop
+          Move-Item -LiteralPath $tmpDest -Destination $destFile -Force -ErrorAction Stop
+        }
+        if ((Test-Path -LiteralPath $destFile) -and ((Get-Item -LiteralPath $destFile -ErrorAction Stop).Length -eq $f.Length)) {
+          Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
+          $synced++
+        } else {
+          $failed++
+        }
+      } catch {
+        try {
+          if (Test-Path -LiteralPath $tmpDest) {
+            Remove-Item -LiteralPath $tmpDest -Force -ErrorAction SilentlyContinue
+          }
+        } catch { }
+        $failed++
+      }
+    }
+    if ($failed -eq 0) {
+      return [pscustomobject]@{ Status = "SYNCED"; Detail = "Synced $synced file(s) to laptop-checks\$safeId\." }
+    }
+    return [pscustomobject]@{ Status = "WARN"; Detail = "Synced $synced file(s) to laptop-checks\$safeId\; $failed file(s) remain queued." }
+  } catch {
+    return [pscustomobject]@{ Status = "WARN"; Detail = "Could not sync to Drive ($($_.Exception.Message)); $($pendingFiles.Count) file(s) remain queued." }
+  }
+}
+
+$resolvedLaptopId = Resolve-LaptopId $InstallDir $LaptopId ([bool]$CheckOnly)
 $modeLabel = if ($CheckOnly) { "Check only (no changes)" } elseif ($IncludeSourceCheckout) { "Developer setup (includes source checkout)" } else { "Routine check & repair (no source checkout)" }
 Reconcile-InterruptedSetupAttempts
-Record-AttemptPhase "start" "Laptop setup started for $RobotId ($modeLabel)"
+Record-AttemptPhase "start" "Laptop setup started for $RobotId ($modeLabel, laptop=$resolvedLaptopId)"
 
 $savedSharePath = ""
 $exitCode = 1
@@ -492,6 +782,7 @@ try {
 
   $dstTray = Join-Path $InstallDir "FluxTray.jar"
   $trayStaged = $false
+  $trayStopBlocked = $false
   if (Should-RunCheck "fluxtray_jar") {
     $hubTray = Join-Path $HubDir "FluxTray.jar"
     $localSiblingTray = Join-Path $scriptRootDir "FluxTray.jar"
@@ -502,15 +793,26 @@ try {
     } else {
       $copyErr = ""
       if (-not $CheckOnly -and -not (Test-SameFilePath $srcTray $dstTray)) {
-        try {
-          New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-          Copy-Item $srcTray $dstTray -Force
-        } catch {
-          $copyErr = $_.Exception.Message
+        $stopRes = Stop-FluxTrayIfRunning $StateDir $dstTray
+        if ($stopRes.Blocked) {
+          $trayStopBlocked = $true
+          $copyErr = $stopRes.Reason
+          Record-AttemptPhase "fluxtray-stop" "BLOCKED: $($stopRes.Reason)"
+        } else {
+          if ($stopRes.Stopped) {
+            Record-AttemptPhase "fluxtray-stop" $stopRes.Reason
+          }
+          try {
+            New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+            Copy-Item $srcTray $dstTray -Force
+          } catch {
+            $copyErr = $_.Exception.Message
+          }
         }
       }
       if (-not [string]::IsNullOrEmpty($copyErr)) {
-        Add-CheckResult "fluxtray_jar" "REQUIRED" "FAIL" "FluxTray.jar" "Could not copy to $dstTray ($copyErr)." "Close FluxTray (right-click F -> Exit FluxTray) and confirm write access to $InstallDir, then retry." $false
+        $jarFix = if ($trayStopBlocked) { "Disable the robot or wait for FluxTray to finish saving (or close it via right-click F -> Exit FluxTray), then retry." } else { "Close FluxTray (right-click F -> Exit FluxTray) and confirm write access to $InstallDir, then retry." }
+        Add-CheckResult "fluxtray_jar" "REQUIRED" "FAIL" "FluxTray.jar" "Could not copy to $dstTray ($copyErr)." $jarFix $false
       } elseif (-not (Test-Path $dstTray) -and $CheckOnly) {
         Add-CheckResult "fluxtray_jar" "REQUIRED" "WARN" "FluxTray.jar" "Available at $srcTray but not yet staged to $dstTray (check-only mode)." "Run Check & Repair (without -CheckOnly) to copy FluxTray.jar into $InstallDir." $false
       } elseif (-not $javaOk) {
@@ -541,8 +843,10 @@ try {
     $trayStaged = Test-Path $dstTray
   }
 
+  $javawExe = Resolve-JavawPath $javawExe
   $codeDir = Join-Path $HubDir "code"
   $logsDir = Join-Path $HubDir "logs"
+  $trayLaunchArgs = "-jar `"{0}`" --tray --code-dir `"{1}`" --logs-dir `"{2}`"" -f $dstTray, $codeDir, $logsDir
   $startupDir = [Environment]::GetFolderPath("Startup")
   $shortcutPath = Join-Path $startupDir "FluxTray 10413.lnk"
   if (Should-RunCheck "startup_shortcut") {
@@ -559,13 +863,40 @@ try {
         $wsh = New-Object -ComObject WScript.Shell
         $shortcut = $wsh.CreateShortcut($shortcutPath)
         $shortcut.TargetPath = $javawExe
-        $shortcut.Arguments = "-jar `"$dstTray`" --tray --code-dir `"$codeDir`" --logs-dir `"$logsDir`""
+        $shortcut.Arguments = $trayLaunchArgs
         $shortcut.WorkingDirectory = $InstallDir
         $shortcut.Description = "FLUX 10413 Driver Station Tray Agent"
         $shortcut.Save()
         Add-CheckResult "startup_shortcut" "REQUIRED" "PASS" "Startup Shortcut" "Ready ($shortcutPath -> $javawExe)." "" (-not $javaOk)
       } catch {
         Add-CheckResult "startup_shortcut" "REQUIRED" "FAIL" "Startup Shortcut" "Could not create shortcut ($($_.Exception.Message))." "Check write permissions to shell:startup and retry." $false
+      }
+    }
+  }
+
+  $desktopDir = [Environment]::GetFolderPath("Desktop")
+  $desktopShortcutPath = if (-not [string]::IsNullOrWhiteSpace($desktopDir)) { Join-Path $desktopDir "FluxTray 10413.lnk" } else { "" }
+  if ((Should-RunCheck "desktop_shortcut") -and (-not [string]::IsNullOrWhiteSpace($desktopShortcutPath))) {
+    if (-not (Test-Path $dstTray)) {
+      Add-CheckResult "desktop_shortcut" "OPTIONAL" "SKIP" "Desktop Shortcut" "Skipped because FluxTray.jar is not staged yet." "Fix FluxTray.jar first, then retry." $true
+    } elseif ($CheckOnly) {
+      if (Test-Path $desktopShortcutPath) {
+        Add-CheckResult "desktop_shortcut" "OPTIONAL" "PASS" "Desktop Shortcut" "FOUND ($desktopShortcutPath)" "" $false
+      } else {
+        Add-CheckResult "desktop_shortcut" "OPTIONAL" "WARN" "Desktop Shortcut" "Not created yet ($desktopShortcutPath)." "Run Check & Repair (option 1) to add a Desktop shortcut." $false
+      }
+    } else {
+      try {
+        $wshDesk = New-Object -ComObject WScript.Shell
+        $deskSc = $wshDesk.CreateShortcut($desktopShortcutPath)
+        $deskSc.TargetPath = $javawExe
+        $deskSc.Arguments = $trayLaunchArgs
+        $deskSc.WorkingDirectory = $InstallDir
+        $deskSc.Description = "FLUX 10413 Driver Station Tray Agent"
+        $deskSc.Save()
+        Add-CheckResult "desktop_shortcut" "OPTIONAL" "PASS" "Desktop Shortcut" "Ready ($desktopShortcutPath)." "" $false
+      } catch {
+        Add-CheckResult "desktop_shortcut" "OPTIONAL" "WARN" "Desktop Shortcut" "Could not create Desktop shortcut ($($_.Exception.Message))." "You can still launch FluxTray from the Startup folder." $false
       }
     }
   }
@@ -763,6 +1094,31 @@ try {
     }
   }
 
+  $preLaunchReqFail = 0
+  foreach ($r in $checkResults) {
+    if ($r.Status -eq "FAIL" -and $r.Tier -eq "REQUIRED") { $preLaunchReqFail++ }
+  }
+  if ((-not $CheckOnly) -and (-not $NoLaunch) -and (-not $trayStopBlocked) -and (Should-RunCheck "fluxtray_jar")) {
+    if ($preLaunchReqFail -gt 0 -or (-not $trayStaged) -or (-not $javaOk)) {
+      Add-CheckResult "fluxtray_launch" "OPTIONAL" "SKIP" "FluxTray Running" "Skipped auto-start because a required check failed or FluxTray.jar is not ready." "Fix the failed required item and re-run Check & Repair." $false
+    } elseif (@(Get-RunningFluxTrayProcesses).Count -gt 0) {
+      Add-CheckResult "fluxtray_launch" "OPTIONAL" "PASS" "FluxTray Running" "Already running (left untouched)." "" $false
+    } else {
+      try {
+        $launchExe = Resolve-JavawPath $javawExe
+        Start-Process -FilePath $launchExe -ArgumentList $trayLaunchArgs -WorkingDirectory $InstallDir -WindowStyle Hidden -ErrorAction Stop | Out-Null
+        Start-Sleep -Seconds 1
+        if (@(Get-RunningFluxTrayProcesses).Count -gt 0) {
+          Add-CheckResult "fluxtray_launch" "OPTIONAL" "PASS" "FluxTray Running" "Started FluxTray 10413 (check the F icon in the system tray / ^ overflow)." "" $false
+        } else {
+          Add-CheckResult "fluxtray_launch" "OPTIONAL" "WARN" "FluxTray Running" "Launched FluxTray 10413, but process not detected yet." "Double-click the FluxTray 10413 Desktop shortcut if the F icon does not appear." $false
+        }
+      } catch {
+        Add-CheckResult "fluxtray_launch" "OPTIONAL" "WARN" "FluxTray Running" "Could not start FluxTray ($($_.Exception.Message))." "Double-click the FluxTray 10413 Desktop shortcut." $false
+      }
+    }
+  }
+
   $reqFail = 0
   $optWarn = 0
   $failedIds = New-Object System.Collections.Generic.List[string]
@@ -811,10 +1167,36 @@ try {
 
   $shareText = Build-ShareableReportText $modeLabel $reqFail $optWarn
   $savedSharePath = Write-ShareableReport $shareText
+  $checksJsonPath = Join-Path $attemptDir "checks.json"
+  $laptopIdFile = Join-Path $InstallDir "laptop-id.txt"
+  $laptopIdNote = if (Test-Path -LiteralPath $laptopIdFile) { "stored in $laptopIdFile" } else { "check-only; not written yet" }
+  Write-Host "Laptop ID         : $resolvedLaptopId ($laptopIdNote)" -ForegroundColor Cyan
   if (-not [string]::IsNullOrWhiteSpace($savedSharePath)) {
     Write-Host "Shareable report  : $savedSharePath" -ForegroundColor Cyan
   }
-  try { Write-ChecksJson (Join-Path $attemptDir "checks.json") } catch { }
+  $checksJsonSaved = $false
+  try {
+    Write-ChecksJson $checksJsonPath
+    $checksJsonSaved = $true
+  } catch { }
+
+  $pendingChecksDir = Join-Path $StateDir "laptop-checks-pending"
+  $verdictTag = if ($reqFail -gt 0) { "FAIL" } elseif ($optWarn -gt 0) { "WARN" } else { "PASS" }
+  $utcStamp = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
+  $shortRunId = $attemptId.Substring([Math]::Max(0, $attemptId.Length - 8))
+  $baseName = "{0}_{1}_{2}" -f $utcStamp, $verdictTag, $shortRunId
+  try {
+    if (-not [string]::IsNullOrWhiteSpace($savedSharePath) -and (Test-Path -LiteralPath $savedSharePath)) {
+      Write-TextAtomic (Join-Path $pendingChecksDir ($baseName + ".txt")) $shareText
+    }
+    if ($checksJsonSaved -and (Test-Path -LiteralPath $checksJsonPath)) {
+      New-Item -ItemType Directory -Force -Path $pendingChecksDir | Out-Null
+      Copy-Item -LiteralPath $checksJsonPath -Destination (Join-Path $pendingChecksDir ($baseName + ".json")) -Force
+    }
+  } catch { }
+  $syncRes = Sync-PendingLaptopChecks $HubDir $resolvedLaptopId $pendingChecksDir
+  Write-Host ("Drive report sync : [{0}] {1}" -f $syncRes.Status, (ConvertTo-ShareableLine $syncRes.Detail)) -ForegroundColor Cyan
+  Record-AttemptPhase "laptop-checks-sync" ("[{0}] {1}" -f $syncRes.Status, (ConvertTo-ShareableLine $syncRes.Detail))
   if (-not [string]::IsNullOrWhiteSpace($FailedChecksFile) -and $failedIds.Count -gt 0) {
     try { Write-TextAtomic $FailedChecksFile (($failedIds -join ",") + "`r`n") } catch { }
   }
