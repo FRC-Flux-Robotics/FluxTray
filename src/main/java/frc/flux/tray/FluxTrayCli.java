@@ -75,7 +75,8 @@ public final class FluxTrayCli {
           "--force",
           "--skip-ssh-key",
           "--auto-update",
-          "--no-auto-update");
+          "--no-auto-update",
+          "--supervised-auto-apply");
 
   private static final Set<String> VALUE_FLAGS =
       Set.of(
@@ -233,13 +234,15 @@ public final class FluxTrayCli {
     return """
     FluxTray.jar — FRC Team 10413 (FLUX Robotics) Driver Station Tray Agent & Remote Ops Daemon
     Default Launch (no arguments):
-      Starts --tray (color-coded system tray agent: Green=Ready, Red=Enabled, Yellow=Syncing,
-      Gray=Disconnected) watching Google Drive code/ + logs/ with live NT4 lockout, automatic
-      post-disable log pulls, PCM mentor-audio.wav recording, and atomic roboRIO deploy + restart.
+      Starts --tray (color-coded system tray agent: Green=Connected · Disabled, Red=Enabled /
+      Field-Connected, Amber=Saving / Stale Contact, Gray=Disconnected) watching Google Drive
+      code/ + logs/ with live NT4 lockout, staged confirmation by default (pass
+      --supervised-auto-apply only for supervised practice), automatic post-disable log pulls,
+      PCM mentor-audio.wav recording, and atomic roboRIO deploy + restart.
       On headless environments without a desktop tray, specify an explicit CLI verb below.
 
     Usage (verbs and flags may appear in any order; specify exactly one verb):
-      java -jar dist/FluxTray.jar --tray [--code-dir <drive/code>] [--logs-dir <drive/logs>] [--ds-logs <dir>] [--state-dir <dir>] [--host <ip>] [--roborio|--systemcore] [--allow-missing-heartbeat] [--auto-update|--no-auto-update] [--update-repo <owner/repo>] [--log-file <fluxtray.log>]
+      java -jar dist/FluxTray.jar --tray [--code-dir <drive/code>] [--logs-dir <drive/logs>] [--ds-logs <dir>] [--state-dir <dir>] [--host <ip>] [--roborio|--systemcore] [--allow-missing-heartbeat] [--supervised-auto-apply] [--auto-update|--no-auto-update] [--update-repo <owner/repo>] [--log-file <fluxtray.log>]
       java -jar dist/FluxTray.jar --pull-logs [<dir>] [--dir <output-dir>] [--file <filename.zip>] [--out <dir-or-zip-path>] [--run-id <id>] [--robot <name>] [--ds-logs <dir>] [--host <ip>] [--roborio|--systemcore] [--allow-missing-heartbeat]
       java -jar dist/FluxTray.jar --inspect-snapshot <system-snapshot.txt>
       java -jar dist/FluxTray.jar --deploy <package.fluxpkg.zip> [--host <ip>] [--roborio|--systemcore] [--allow-missing-heartbeat] [--force]
@@ -251,7 +254,7 @@ public final class FluxTrayCli {
       java -jar dist/FluxTray.jar --promote-tuning <config-dir> [--author <name>] [--notes <text>] [--host <ip>] [--roborio|--systemcore] [--allow-missing-heartbeat]
       java -jar dist/FluxTray.jar --restore-stable [--host <ip>] [--roborio|--systemcore] [--allow-missing-heartbeat]
       java -jar dist/FluxTray.jar --rollback <1..5> [--host <ip>] [--roborio|--systemcore] [--allow-missing-heartbeat]
-      java -jar dist/FluxTray.jar --sync-pending [<FLUX-10413-Hub-dir>] [--host <ip>] [--roborio|--systemcore] [--allow-missing-heartbeat]
+      java -jar dist/FluxTray.jar --sync-pending [<FLUX-10413-Hub-dir>] [--hub <dir>] [--logs-dir <dir>] [--state-dir <dir>] [--host <ip>] [--roborio|--systemcore] [--allow-missing-heartbeat]
       java -jar dist/FluxTray.jar --check-update [--update-repo <owner/repo>]
       java -jar dist/FluxTray.jar --self-update [--update-repo <owner/repo>]
       java -jar dist/FluxTray.jar --robot-status [--host <ip>] [--roborio|--systemcore]

@@ -22,6 +22,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
 
 /**
@@ -68,9 +69,11 @@ public final class Nt4RobotStateClient implements Closeable {
   private final AtomicReference<WebSocket> activeSocket = new AtomicReference<>(null);
   private final AtomicInteger fmsControlTopicId = new AtomicInteger(-1);
   private final AtomicLong lastActivityNano = new AtomicLong(0L);
+  private final AtomicLong lastActivityEpochMs = new AtomicLong(0L);
   private final Map<Integer, String> announcedTopics = new ConcurrentHashMap<>();
   private volatile Thread workerThread;
   private volatile Runnable onConnectionChange;
+  private volatile LongConsumer onActivity;
 
   public Nt4RobotStateClient(
       List<String> candidateHosts,
@@ -140,6 +143,14 @@ public final class Nt4RobotStateClient implements Closeable {
     this.onConnectionChange = onConnectionChange;
   }
 
+  public void setActivityListener(LongConsumer onActivity) {
+    this.onActivity = onActivity;
+  }
+
+  public long lastActivityEpochMs() {
+    return lastActivityEpochMs.get();
+  }
+
   public void start() {
     if (!running.compareAndSet(false, true)) {
       return;
@@ -187,13 +198,14 @@ public final class Nt4RobotStateClient implements Closeable {
       String host = candidateHosts.get(hostIndex % candidateHosts.size());
       hostIndex++;
       CountDownLatch closedLatch = new CountDownLatch(1);
+      WsListener wsListener = null;
       try {
         fmsControlTopicId.set(-1);
         announcedTopics.clear();
         URI uri =
             URI.create(
                 "ws://" + host + ":" + port + "/nt/FluxTray-" + ProcessHandle.current().pid());
-        WsListener wsListener = new WsListener(host, closedLatch);
+        wsListener = new WsListener(host, closedLatch);
         WebSocket ws =
             httpClient
                 .newWebSocketBuilder()
@@ -205,6 +217,7 @@ public final class Nt4RobotStateClient implements Closeable {
         connected.set(true);
         connectedHost.set(host);
         notifyConnectionChanged();
+        markActivity();
 
         String subscribeJson =
             "[{\"method\":\"subscribe\",\"params\":{\"topics\":["
@@ -244,6 +257,9 @@ public final class Nt4RobotStateClient implements Closeable {
         if (old != null) {
           old.abort();
         }
+        if (wsListener != null) {
+          wsListener.markClosed();
+        }
         boolean wasConnected = connected.getAndSet(false);
         connectedHost.set(null);
         lastControlWord.set(-1);
@@ -266,6 +282,19 @@ public final class Nt4RobotStateClient implements Closeable {
     }
   }
 
+  private void markActivity() {
+    lastActivityNano.set(System.nanoTime());
+    long now = clockMs.getAsLong();
+    lastActivityEpochMs.set(now);
+    LongConsumer cb = onActivity;
+    if (cb != null) {
+      try {
+        cb.accept(now);
+      } catch (Exception ignored) {
+      }
+    }
+  }
+
   private void notifyConnectionChanged() {
     Runnable cb = onConnectionChange;
     if (cb != null) {
@@ -281,21 +310,29 @@ public final class Nt4RobotStateClient implements Closeable {
     private final CountDownLatch closedLatch;
     private final StringBuilder textBuffer = new StringBuilder();
     private final ByteArrayOutputStream binaryBuffer = new ByteArrayOutputStream();
+    private final Object dispatchLock = new Object();
+    private boolean closed = false;
 
     private WsListener(String host, CountDownLatch closedLatch) {
       this.host = host;
       this.closedLatch = closedLatch;
     }
 
+    void markClosed() {
+      synchronized (dispatchLock) {
+        closed = true;
+      }
+    }
+
     @Override
     public void onOpen(WebSocket webSocket) {
-      lastActivityNano.set(System.nanoTime());
+      markActivity();
       webSocket.request(1);
     }
 
     @Override
     public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
-      lastActivityNano.set(System.nanoTime());
+      markActivity();
       textBuffer.append(data);
       if (last) {
         String msg = textBuffer.toString();
@@ -308,14 +345,18 @@ public final class Nt4RobotStateClient implements Closeable {
 
     @Override
     public CompletionStage<?> onBinary(WebSocket webSocket, ByteBuffer data, boolean last) {
-      lastActivityNano.set(System.nanoTime());
+      markActivity();
       byte[] chunk = new byte[data.remaining()];
       data.get(chunk);
       binaryBuffer.write(chunk, 0, chunk.length);
       if (last) {
         byte[] payload = binaryBuffer.toByteArray();
         binaryBuffer.reset();
-        handleBinaryMessage(payload, host);
+        synchronized (dispatchLock) {
+          if (!closed && running.get()) {
+            handleBinaryMessage(payload, host);
+          }
+        }
       }
       webSocket.request(1);
       return CompletableFuture.completedFuture(null);
@@ -323,24 +364,26 @@ public final class Nt4RobotStateClient implements Closeable {
 
     @Override
     public CompletionStage<?> onPing(WebSocket webSocket, ByteBuffer message) {
-      lastActivityNano.set(System.nanoTime());
+      markActivity();
       return WebSocket.Listener.super.onPing(webSocket, message);
     }
 
     @Override
     public CompletionStage<?> onPong(WebSocket webSocket, ByteBuffer message) {
-      lastActivityNano.set(System.nanoTime());
+      markActivity();
       return WebSocket.Listener.super.onPong(webSocket, message);
     }
 
     @Override
     public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
+      markClosed();
       closedLatch.countDown();
       return CompletableFuture.completedFuture(null);
     }
 
     @Override
     public void onError(WebSocket webSocket, Throwable error) {
+      markClosed();
       closedLatch.countDown();
     }
   }

@@ -3,6 +3,7 @@ package frc.flux.tray;
 import frc.flux.tray.FluxTrayCli.CliUsageException;
 import frc.flux.tray.FluxTrayCli.ParsedCommand;
 import frc.flux.tray.RunPullPipeline.CompletedRunBundle;
+import frc.flux.tray.RunPullPipeline.FmsSyncResult;
 import frc.flux.tray.RunPullPipeline.PullOptions;
 import frc.lib.fluxfig.FluxContracts;
 import frc.lib.fluxfig.FluxFig;
@@ -49,6 +50,16 @@ public final class FluxTrayMain {
       return FluxTrayCli.USAGE_EXIT_CODE;
     }
 
+    if (cmd.verb() != FluxTrayCli.Verb.HELP
+        && cmd.verb() != FluxTrayCli.Verb.VERSION
+        && cmd.verb() != FluxTrayCli.Verb.PRINT_SSH_CAPTURE_CMD
+        && cmd.verb() != FluxTrayCli.Verb.SELF_TEST
+        && cmd.verb() != FluxTrayCli.Verb.TRAY) {
+      new AttemptJournal(
+              resolveStateDir(cmd), clockMs, null, ReleaseVersionHelper.detectCurrentVersion())
+          .reconcileInterruptedOnStartup();
+    }
+
     switch (cmd.verb()) {
       case HELP -> {
         System.out.print(FluxTrayCli.usageText());
@@ -73,11 +84,43 @@ public final class FluxTrayMain {
         RobotSafetyLockout lockout = new RobotSafetyLockout();
         RobotFileOps robot = buildRobotFileOps(cmd, lockout, clockMs);
         PackageDeployer deployer = new PackageDeployer(lockout, resolveLaptopId(), clockMs);
-        deployer.restoreStable(robot);
-        System.out.println(
-            "Restored jars/prev_stable.jar + deploy/ and restarted robot on "
-                + robot.controllerPlatform());
-        return 0;
+        AttemptJournal.AttemptHandle attempt =
+            startCliAttempt(cmd, clockMs, AttemptJournal.AttemptKind.RESTORE_STABLE, "", robot, "");
+        try {
+          PackageDeployer.DeployStamp expectedStamp = null;
+          try {
+            expectedStamp =
+                PackageDeployer.DeployStamp.fromJson(
+                    robot
+                        .forRecoveryRestore()
+                        .readRemoteText(
+                            "jars/prev_stable_deploy/" + FluxContracts.DEPLOY_STAMP_FILENAME));
+          } catch (Exception ignored) {
+          }
+          deployer.restoreStable(robot);
+          PostRestartVerifier.VerificationResult v =
+              PostRestartVerifier.verify(
+                  robot,
+                  PostRestartVerifier.Expectation.forRestore(null, expectedStamp),
+                  PostRestartVerifier.DEFAULT_TIMEOUT_MS,
+                  PostRestartVerifier.DEFAULT_POLL_INTERVAL_MS);
+          attempt.setObservedRobot(v.observedRobot());
+          attempt.setObservedVersion(v.observedVersion());
+          if (!v.isVerified()) {
+            System.err.println("WARNING: " + v.summary());
+            attempt.finish(AttemptJournal.AttemptResult.INSTALLED_NOT_VERIFIED, "3", v.summary());
+            return 3;
+          }
+          String msg =
+              "Restored jars/prev_stable.jar + deploy/ and restarted robot on "
+                  + robot.controllerPlatform();
+          attempt.finish(AttemptJournal.AttemptResult.SUCCESS, "0", msg);
+          System.out.println(msg);
+          return 0;
+        } catch (Exception ex) {
+          attempt.finish(AttemptJournal.AttemptResult.FAILED, "1", ex.getMessage());
+          throw ex;
+        }
       }
       case ROLLBACK -> {
         int slot;
@@ -92,13 +135,25 @@ public final class FluxTrayMain {
         RobotSafetyLockout lockout = new RobotSafetyLockout();
         RobotFileOps robot = buildRobotFileOps(cmd, lockout, clockMs);
         PackageDeployer deployer = new PackageDeployer(lockout, resolveLaptopId(), clockMs);
-        deployer.rollbackToSlot(slot, robot);
-        System.out.println(
-            "Rolled back to jars/prev_"
-                + slot
-                + ".jar + deploy/ and restarted robot on "
-                + robot.controllerPlatform());
-        return 0;
+        return runCliMutation(
+            cmd,
+            clockMs,
+            AttemptJournal.AttemptKind.ROLLBACK,
+            robot,
+            "slot-" + slot,
+            () -> {
+              PackageDeployer.DeployStamp expectedStamp =
+                  PackageDeployer.DeployStamp.fromJson(
+                      robot.readRemoteText(
+                          "jars/prev_" + slot + "_deploy/" + FluxContracts.DEPLOY_STAMP_FILENAME));
+              deployer.rollbackToSlot(slot, robot);
+              return new CliMutationResult(
+                  "Rolled back to jars/prev_"
+                      + slot
+                      + ".jar + deploy/ and restarted robot on "
+                      + robot.controllerPlatform(),
+                  PostRestartVerifier.Expectation.forPackage(expectedStamp, null));
+            });
       }
       case DEPLOY -> {
         Path pkg = Path.of(cmd.verbArg());
@@ -106,18 +161,49 @@ public final class FluxTrayMain {
         RobotSafetyLockout lockout = new RobotSafetyLockout();
         RobotFileOps robot = buildRobotFileOps(cmd, lockout, clockMs);
         PackageDeployer deployer = new PackageDeployer(lockout, resolveLaptopId(), clockMs);
-        PackageDeployer.DeployStamp stamp = deployer.deployPackage(pkg, robot, force);
-        System.out.println(
-            "Deployed "
-                + stamp.packageName()
-                + " ["
-                + stamp.channel()
-                + "] (git="
-                + stamp.gitSha()
-                + ", config="
-                + stamp.configSha()
-                + ") and restarted robot");
-        return 0;
+        AttemptJournal.AttemptHandle attempt =
+            startCliAttempt(
+                cmd,
+                clockMs,
+                AttemptJournal.AttemptKind.ROBOT_DEPLOY,
+                "",
+                robot,
+                pkg.getFileName().toString());
+        try {
+          PackageDeployer.DeployStamp stamp = deployer.deployPackage(pkg, robot, force);
+          PostRestartVerifier.VerificationResult v =
+              PostRestartVerifier.verify(
+                  robot,
+                  PostRestartVerifier.Expectation.forPackage(stamp, null),
+                  PostRestartVerifier.DEFAULT_TIMEOUT_MS,
+                  PostRestartVerifier.DEFAULT_POLL_INTERVAL_MS);
+          attempt.setObservedRobot(v.observedRobot());
+          attempt.setObservedVersion(v.observedVersion());
+          if (!v.isVerified()) {
+            System.err.println("WARNING: " + v.summary());
+            attempt.finish(AttemptJournal.AttemptResult.INSTALLED_NOT_VERIFIED, "3", v.summary());
+            return 3;
+          }
+          String msg =
+              "Deployed "
+                  + stamp.packageName()
+                  + " ["
+                  + stamp.channel()
+                  + "] (git="
+                  + stamp.gitSha()
+                  + ", config="
+                  + stamp.configSha()
+                  + ") and restarted robot";
+          attempt.finish(AttemptJournal.AttemptResult.SUCCESS, "0", msg);
+          System.out.println(msg);
+          return 0;
+        } catch (PackageDeployer.BackupFailedException bfe) {
+          attempt.finish(AttemptJournal.AttemptResult.HELD, "1", bfe.getMessage());
+          throw bfe;
+        } catch (Exception ex) {
+          attempt.finish(AttemptJournal.AttemptResult.FAILED, "1", ex.getMessage());
+          throw ex;
+        }
       }
       case SET_MODE -> {
         FluxFig.Mode mode;
@@ -134,16 +220,29 @@ public final class FluxTrayMain {
         RobotSafetyLockout lockout = new RobotSafetyLockout();
         RobotFileOps robot = buildRobotFileOps(cmd, lockout, clockMs);
         ConfigSwitcher switcher = new ConfigSwitcher(lockout);
-        FluxFig.ActiveProfileDirective directive =
-            switcher.switchActiveMode(profile, mode, configSha, robot);
-        System.out.println(
-            "Switched robot to mode="
-                + directive.mode()
-                + ", profile="
-                + directive.profile()
-                + ", config="
-                + directive.expectedConfigSha256());
-        return 0;
+        return runCliMutation(
+            cmd,
+            clockMs,
+            AttemptJournal.AttemptKind.CONFIG_CHANGE,
+            robot,
+            mode.name(),
+            () -> {
+              FluxFig.ActiveProfileDirective directive =
+                  switcher.switchActiveMode(profile, mode, configSha, robot);
+              return new CliMutationResult(
+                  "Switched robot to mode="
+                      + directive.mode()
+                      + ", profile="
+                      + directive.profile()
+                      + ", config="
+                      + directive.expectedConfigSha256(),
+                  PostRestartVerifier.Expectation.forConfig(
+                      null,
+                      directive.expectedConfigSha256(),
+                      directive.channel(),
+                      directive.preset(),
+                      directive.mode()));
+            });
       }
       case PUSH_CONFIGS -> {
         Path configDir = Path.of(cmd.verbArg());
@@ -152,30 +251,53 @@ public final class FluxTrayMain {
         RobotSafetyLockout lockout = new RobotSafetyLockout();
         RobotFileOps robot = buildRobotFileOps(cmd, lockout, clockMs);
         ConfigSwitcher switcher = new ConfigSwitcher(lockout);
-        String sha = switcher.pushFluxFigConfigs(configDir, profile, mode, robot);
-        System.out.println(
-            "Pushed FluxFig configs ("
-                + sha
-                + ") with mode="
-                + mode
-                + " and restarted robot on "
-                + robot.controllerPlatform());
-        return 0;
+        return runCliMutation(
+            cmd,
+            clockMs,
+            AttemptJournal.AttemptKind.CONFIG_CHANGE,
+            robot,
+            "configs:" + mode,
+            () -> {
+              String sha = switcher.pushFluxFigConfigs(configDir, profile, mode, robot);
+              String ch = mode == FluxFig.Mode.TUNING ? "EXPERIMENTAL" : "STABLE";
+              String pr = mode == FluxFig.Mode.TUNING ? "live-tuning" : "STABLE";
+              return new CliMutationResult(
+                  "Pushed FluxFig configs ("
+                      + sha
+                      + ") with mode="
+                      + mode
+                      + " and restarted robot on "
+                      + robot.controllerPlatform(),
+                  PostRestartVerifier.Expectation.forConfig(null, sha, ch, pr, mode));
+            });
       }
       case SWITCH_STABLE_CONFIG -> {
         RobotSafetyLockout lockout = new RobotSafetyLockout();
         RobotFileOps robot = buildRobotFileOps(cmd, lockout, clockMs);
         ConfigSwitcher switcher = new ConfigSwitcher(lockout);
-        ConfigSwitcher.ConfigSwitchResult res = switcher.switchToStableConfig(robot);
-        System.out.println(
-            "Switched "
-                + res.robotId()
-                + " to STABLE locked base (sha="
-                + res.configSha256()
-                + ", mode="
-                + res.mode()
-                + ") and restarted robot");
-        return 0;
+        return runCliMutation(
+            cmd,
+            clockMs,
+            AttemptJournal.AttemptKind.CONFIG_CHANGE,
+            robot,
+            "STABLE",
+            () -> {
+              ConfigSwitcher.ConfigSwitchResult res = switcher.switchToStableConfig(robot);
+              return new CliMutationResult(
+                  "Switched "
+                      + res.robotId()
+                      + " to STABLE locked base (sha="
+                      + res.configSha256()
+                      + ", mode="
+                      + res.mode()
+                      + ") and restarted robot",
+                  PostRestartVerifier.Expectation.forConfig(
+                      res.robotId(),
+                      res.configSha256(),
+                      "STABLE",
+                      "STABLE",
+                      FluxFig.Mode.PRODUCTION));
+            });
       }
       case SWITCH_PRESET -> {
         Path presetCsv = Path.of(cmd.verbArg());
@@ -183,38 +305,56 @@ public final class FluxTrayMain {
         RobotSafetyLockout lockout = new RobotSafetyLockout();
         RobotFileOps robot = buildRobotFileOps(cmd, lockout, clockMs);
         ConfigSwitcher switcher = new ConfigSwitcher(lockout);
-        ConfigSwitcher.ConfigSwitchResult res =
-            switcher.switchToBehavioralPreset(presetCsv, mode, robot);
-        System.out.println(
-            "Switched "
-                + res.robotId()
-                + " to preset '"
-                + res.preset()
-                + "' ["
-                + res.channel()
-                + "] (sha="
-                + res.configSha256()
-                + ", mode="
-                + res.mode()
-                + ") and restarted robot");
-        return 0;
+        return runCliMutation(
+            cmd,
+            clockMs,
+            AttemptJournal.AttemptKind.CONFIG_CHANGE,
+            robot,
+            presetCsv.getFileName().toString(),
+            () -> {
+              ConfigSwitcher.ConfigSwitchResult res =
+                  switcher.switchToBehavioralPreset(presetCsv, mode, robot);
+              return new CliMutationResult(
+                  "Switched "
+                      + res.robotId()
+                      + " to preset '"
+                      + res.preset()
+                      + "' ["
+                      + res.channel()
+                      + "] (sha="
+                      + res.configSha256()
+                      + ", mode="
+                      + res.mode()
+                      + ") and restarted robot",
+                  PostRestartVerifier.Expectation.forConfig(
+                      res.robotId(), res.configSha256(), res.channel(), res.preset(), res.mode()));
+            });
       }
       case SWITCH_LIVE_TUNING -> {
         RobotSafetyLockout lockout = new RobotSafetyLockout();
         RobotFileOps robot = buildRobotFileOps(cmd, lockout, clockMs);
         ConfigSwitcher switcher = new ConfigSwitcher(lockout);
-        ConfigSwitcher.ConfigSwitchResult res = switcher.switchToLiveTuning(robot);
-        System.out.println(
-            "Switched "
-                + res.robotId()
-                + " to Live Tuning ("
-                + res.preset()
-                + ") ["
-                + res.channel()
-                + "] (sha="
-                + res.configSha256()
-                + ") and restarted robot");
-        return 0;
+        return runCliMutation(
+            cmd,
+            clockMs,
+            AttemptJournal.AttemptKind.CONFIG_CHANGE,
+            robot,
+            "live-tuning",
+            () -> {
+              ConfigSwitcher.ConfigSwitchResult res = switcher.switchToLiveTuning(robot);
+              return new CliMutationResult(
+                  "Switched "
+                      + res.robotId()
+                      + " to Live Tuning ("
+                      + res.preset()
+                      + ") ["
+                      + res.channel()
+                      + "] (sha="
+                      + res.configSha256()
+                      + ") and restarted robot",
+                  PostRestartVerifier.Expectation.forConfig(
+                      res.robotId(), res.configSha256(), res.channel(), res.preset(), res.mode()));
+            });
       }
       case PROMOTE_TUNING -> {
         Path configDir = Path.of(cmd.verbArg());
@@ -223,32 +363,64 @@ public final class FluxTrayMain {
         RobotSafetyLockout lockout = new RobotSafetyLockout();
         RobotFileOps robot = buildRobotFileOps(cmd, lockout, clockMs);
         ConfigSwitcher switcher = new ConfigSwitcher(lockout);
-        FluxFig.ReleaseEntry release =
-            switcher.promoteRemoteTuningSnapshot(configDir, author, notes, robot);
-        System.out.println(
-            "Promoted remote tuning snapshot -> "
-                + release.version()
-                + " (config="
-                + release.configSha256()
-                + ", author="
-                + release.author()
-                + ", notes="
-                + release.notes()
-                + ")");
-        return 0;
+        return runCliMutation(
+            cmd,
+            clockMs,
+            AttemptJournal.AttemptKind.CONFIG_CHANGE,
+            robot,
+            "promote-tuning",
+            () -> {
+              FluxFig.ReleaseEntry release =
+                  switcher.promoteRemoteTuningSnapshot(configDir, author, notes, robot);
+              return new CliMutationResult(
+                  "Promoted remote tuning snapshot -> "
+                      + release.version()
+                      + " (config="
+                      + release.configSha256()
+                      + ", author="
+                      + release.author()
+                      + ", notes="
+                      + release.notes()
+                      + ")",
+                  PostRestartVerifier.Expectation.forConfig(
+                      null, release.configSha256(), "STABLE", "STABLE", FluxFig.Mode.PRODUCTION));
+            });
       }
       case PULL_LOGS -> {
-        executePullAndPackageLogs(cmd, clockMs);
-        return 0;
+        Path stateDir = resolveStateDir(cmd);
+        AttemptJournal journal =
+            new AttemptJournal(
+                stateDir, clockMs, null, ReleaseVersionHelper.detectCurrentVersion());
+        AttemptJournal.AttemptHandle attempt =
+            journal.startAttempt(
+                AttemptJournal.AttemptKind.LOG_PULL,
+                cmd.optionOrDefault("--robot", ""),
+                cmd.hasFlag("--systemcore") ? "systemcore-2027" : "roborio-2026",
+                "",
+                "CLI --pull-logs");
+        try {
+          executePullAndPackageLogs(cmd, clockMs, attempt.attemptId());
+          attempt.finish(AttemptJournal.AttemptResult.SUCCESS, "0", "CLI log pull complete.");
+          return 0;
+        } catch (Exception ex) {
+          attempt.finish(AttemptJournal.AttemptResult.FAILED, "1", ex.getMessage());
+          throw ex;
+        }
       }
       case SYNC_PENDING -> {
+        Path logsDir = resolveSyncPendingLogsDir(cmd);
         Path hubDir =
             cmd.verbArg() != null
                 ? Path.of(cmd.verbArg())
-                : Path.of(cmd.optionOrDefault("--hub", RunPullPipeline.DEFAULT_HUB_DIR_NAME));
+                : Path.of(
+                    cmd.optionOrDefault(
+                        "--hub",
+                        System.getProperty("flux.hub.dir", RunPullPipeline.DEFAULT_HUB_DIR_NAME)));
         RobotSafetyLockout lockout = new RobotSafetyLockout();
         RobotFileOps robot = buildRobotFileOps(cmd, lockout, clockMs);
         MultiMicAudioRecorder audio = new MultiMicAudioRecorder(clockMs);
+        DriveWatcher.NotificationSink cliNotify =
+            (lvl, title, msg) -> System.err.println(lvl + ": " + title + ": " + msg);
         RunPullPipeline pipeline =
             new RunPullPipeline(
                 hubDir,
@@ -257,13 +429,36 @@ public final class FluxTrayMain {
                 audio,
                 clockMs,
                 ZoneId.systemDefault(),
-                null);
-        List<CompletedRunBundle> synced = pipeline.syncPendingFmsRuns(robot);
-        System.out.println("Synced " + synced.size() + " pending FMS run bundle(s).");
-        for (CompletedRunBundle b : synced) {
+                cliNotify);
+        FmsSyncResult res;
+        AttemptJournal.AttemptHandle attempt =
+            startCliAttempt(cmd, clockMs, AttemptJournal.AttemptKind.FMS_PIT_SYNC, "", robot, "");
+        try {
+          pipeline.setReceiptStore(new RunReceiptStore(resolveStateDir(cmd), clockMs));
+          res = pipeline.syncPendingFmsRunsDetailed(robot, logsDir);
+          attempt.finish(
+              AttemptJournal.AttemptResult.SUCCESS,
+              "0",
+              "Synced "
+                  + res.synced().size()
+                  + " pending FMS run(s); "
+                  + res.remainingPending()
+                  + " remaining.");
+        } catch (Exception ex) {
+          attempt.finish(AttemptJournal.AttemptResult.FAILED, "1", ex.getMessage());
+          throw ex;
+        }
+        System.out.println("Synced " + res.synced().size() + " pending FMS run bundle(s).");
+        for (CompletedRunBundle b : res.synced()) {
           System.out.println("Synced logs    -> " + b.runDir().toAbsolutePath());
           System.out.println("Packaged ZIP   -> " + b.zipArchive().toAbsolutePath());
           printSnapshotAudit(b.runId(), b.systemSnapshot());
+        }
+        if (res.remainingPending() > 0) {
+          System.err.println("Remaining pending FMS run(s): " + res.remainingPending());
+          for (String reason : res.skippedReasons()) {
+            System.err.println("  - " + reason);
+          }
         }
         return 0;
       }
@@ -286,24 +481,54 @@ public final class FluxTrayMain {
             cmd.optionOrDefault("--update-repo", GitHubReleaseUpdater.resolveDefaultRepo());
         GitHubReleaseUpdater updater =
             new GitHubReleaseUpdater(repo, ReleaseVersionHelper.detectCurrentVersion());
-        var outcome = updater.checkForUpdate();
-        System.out.println(outcome.message());
-        return 0;
+        AttemptJournal journal =
+            new AttemptJournal(
+                resolveStateDir(cmd), clockMs, null, ReleaseVersionHelper.detectCurrentVersion());
+        AttemptJournal.AttemptHandle attempt =
+            journal.startAttempt(
+                AttemptJournal.AttemptKind.APP_UPDATE, "laptop", repo, "", "CLI --check-update");
+        try {
+          var outcome = updater.checkForUpdate();
+          attempt.setTargetVersion(outcome.latestVersion());
+          attempt.finish(AttemptJournal.AttemptResult.SUCCESS, "0", outcome.message(), false);
+          System.out.println(outcome.message());
+          return 0;
+        } catch (Exception ex) {
+          attempt.finish(AttemptJournal.AttemptResult.FAILED, "1", ex.getMessage(), false);
+          throw ex;
+        }
       }
       case SELF_UPDATE -> {
         String repo =
             cmd.optionOrDefault("--update-repo", GitHubReleaseUpdater.resolveDefaultRepo());
         GitHubReleaseUpdater updater =
             new GitHubReleaseUpdater(repo, ReleaseVersionHelper.detectCurrentVersion());
-        Path runningJar =
-            ReleaseVersionHelper.resolveRunningJarPath()
-                .orElseThrow(() ->
-                    new IllegalStateException(
-                        "Cannot --self-update when not running from a packaged FluxTray.jar"));
-        var outcome =
-            updater.checkAndStageUpdate(runningJar, List.of("--version"), false, () -> true);
-        System.out.println(outcome.message());
-        return 0;
+        AttemptJournal journal =
+            new AttemptJournal(
+                resolveStateDir(cmd), clockMs, null, ReleaseVersionHelper.detectCurrentVersion());
+        AttemptJournal.AttemptHandle attempt =
+            journal.startAttempt(
+                AttemptJournal.AttemptKind.APP_UPDATE, "laptop", repo, "", "CLI --self-update");
+        try {
+          Path runningJar =
+              ReleaseVersionHelper.resolveRunningJarPath()
+                  .orElseThrow(() ->
+                      new IllegalStateException(
+                          "Cannot --self-update when not running from a packaged FluxTray.jar"));
+          var outcome =
+              updater.checkAndStageUpdate(runningJar, List.of("--version"), false, () -> true);
+          attempt.setTargetVersion(outcome.latestVersion());
+          attempt.finish(
+              AttemptJournal.AttemptResult.SUCCESS,
+              "0",
+              outcome.message(),
+              outcome.stagedForRestart());
+          System.out.println(outcome.message());
+          return 0;
+        } catch (Exception ex) {
+          attempt.finish(AttemptJournal.AttemptResult.FAILED, "1", ex.getMessage());
+          throw ex;
+        }
       }
     }
     return 0;
@@ -349,6 +574,27 @@ public final class FluxTrayMain {
       return true;
     }
     return "true".equalsIgnoreCase(System.getProperty("flux.autoupdate", "false"));
+  }
+
+  static Path resolveSyncPendingLogsDir(ParsedCommand cmd) {
+    String logsOpt = cmd.optionOrNull("--logs-dir");
+    if (logsOpt != null && !logsOpt.isBlank()) {
+      return Path.of(logsOpt.trim());
+    }
+    if (cmd.verbArg() != null && !cmd.verbArg().isBlank()) {
+      return Path.of(cmd.verbArg().trim()).resolve(RunPullPipeline.DEFAULT_LOGS_SUBDIR_NAME);
+    }
+    String hubOpt = cmd.optionOrNull("--hub");
+    if (hubOpt != null && !hubOpt.isBlank()) {
+      return Path.of(hubOpt.trim()).resolve(RunPullPipeline.DEFAULT_LOGS_SUBDIR_NAME);
+    }
+    String logsProp = System.getProperty("flux.logs.dir");
+    if (logsProp != null && !logsProp.isBlank()) {
+      return Path.of(logsProp.trim());
+    }
+    Path defaultHub =
+        Path.of(System.getProperty("flux.hub.dir", RunPullPipeline.DEFAULT_HUB_DIR_NAME));
+    return defaultHub.resolve(RunPullPipeline.DEFAULT_LOGS_SUBDIR_NAME);
   }
 
   static Path resolveStateDir(ParsedCommand cmd) {
@@ -399,6 +645,64 @@ public final class FluxTrayMain {
     }
   }
 
+  private record CliMutationResult(String message, PostRestartVerifier.Expectation expectation) {}
+
+  @FunctionalInterface
+  private interface CliMutationAction {
+    CliMutationResult run() throws Exception;
+  }
+
+  private static int runCliMutation(
+      ParsedCommand cmd,
+      LongSupplier clockMs,
+      AttemptJournal.AttemptKind kind,
+      RobotFileOps robot,
+      String targetVersion,
+      CliMutationAction action)
+      throws Exception {
+    AttemptJournal.AttemptHandle attempt =
+        startCliAttempt(cmd, clockMs, kind, "", robot, targetVersion);
+    try {
+      CliMutationResult res = action.run();
+      PostRestartVerifier.VerificationResult v =
+          PostRestartVerifier.verify(
+              robot,
+              res.expectation(),
+              PostRestartVerifier.DEFAULT_TIMEOUT_MS,
+              PostRestartVerifier.DEFAULT_POLL_INTERVAL_MS);
+      attempt.setObservedRobot(v.observedRobot());
+      attempt.setObservedVersion(v.observedVersion());
+      if (!v.isVerified()) {
+        System.err.println("WARNING: " + v.summary());
+        attempt.finish(AttemptJournal.AttemptResult.INSTALLED_NOT_VERIFIED, "3", v.summary());
+        return 3;
+      }
+      attempt.finish(AttemptJournal.AttemptResult.SUCCESS, "0", res.message());
+      System.out.println(res.message());
+      return 0;
+    } catch (PackageDeployer.BackupFailedException bfe) {
+      attempt.finish(AttemptJournal.AttemptResult.HELD, "1", bfe.getMessage());
+      throw bfe;
+    } catch (Exception ex) {
+      attempt.finish(AttemptJournal.AttemptResult.FAILED, "1", ex.getMessage());
+      throw ex;
+    }
+  }
+
+  private static AttemptJournal.AttemptHandle startCliAttempt(
+      ParsedCommand cmd,
+      LongSupplier clockMs,
+      AttemptJournal.AttemptKind kind,
+      String intendedRobot,
+      RobotFileOps robot,
+      String targetVersion) {
+    AttemptJournal journal =
+        new AttemptJournal(
+            resolveStateDir(cmd), clockMs, null, ReleaseVersionHelper.detectCurrentVersion());
+    return journal.startAttempt(
+        kind, intendedRobot, robot.controllerPlatform(), targetVersion, "CLI " + cmd.verb().flag());
+  }
+
   private static int executeBootstrapRoboRio(ParsedCommand cmd, LongSupplier clockMs)
       throws IOException {
     String robotId;
@@ -419,19 +723,53 @@ public final class FluxTrayMain {
     RobotFileOps robot = buildRobotFileOps(cmd, lockout, clockMs);
     PackageDeployer deployer = new PackageDeployer(lockout, resolveLaptopId(), clockMs);
     RobotBootstrapper bootstrapper = new RobotBootstrapper();
-    RobotBootstrapper.BootstrapResult res =
-        bootstrapper.bootstrap(
+    AttemptJournal.AttemptHandle attempt =
+        startCliAttempt(
+            cmd,
+            clockMs,
+            AttemptJournal.AttemptKind.INITIALIZE,
             robotId,
             robot,
-            deployer,
-            sshKey,
-            skipSshKey,
-            stablePkg,
-            force,
-            line -> {
-              System.out.println(line);
-              System.out.flush();
-            });
+            stablePkg != null ? stablePkg.getFileName().toString() : "");
+    RobotBootstrapper.BootstrapResult res;
+    try {
+      res =
+          bootstrapper.bootstrap(
+              robotId,
+              robot,
+              deployer,
+              sshKey,
+              skipSshKey,
+              stablePkg,
+              force,
+              line -> {
+                attempt.recordOutput(line);
+                System.out.println(line);
+                System.out.flush();
+              });
+      attempt.setObservedRobot(res.robotId());
+      if (res.seededStableStamp() != null) {
+        attempt.setObservedVersion(
+            res.seededStableStamp().packageName() + " git=" + res.seededStableStamp().gitSha());
+      }
+      if (res.heartbeatConfirmed()) {
+        attempt.finish(
+            AttemptJournal.AttemptResult.SUCCESS,
+            "0",
+            "Bootstrap complete and DISABLED heartbeat confirmed for " + res.robotId());
+      } else {
+        attempt.finish(
+            AttemptJournal.AttemptResult.INSTALLED_NOT_VERIFIED,
+            "0",
+            PostRestartVerifier.UNVERIFIED_PREFIX
+                + ": bootstrap finished for "
+                + res.robotId()
+                + " but heartbeat is still pending.");
+      }
+    } catch (Exception ex) {
+      attempt.finish(AttemptJournal.AttemptResult.FAILED, "1", ex.getMessage());
+      throw ex;
+    }
 
     System.out.println("Bootstrap Complete: " + res.robotId() + " (" + res.host() + ")");
     System.out.println(
@@ -544,8 +882,8 @@ public final class FluxTrayMain {
     System.out.print(formatStatusRecord(status));
   }
 
-  private static void executePullAndPackageLogs(ParsedCommand cmd, LongSupplier clockMs)
-      throws IOException {
+  private static void executePullAndPackageLogs(
+      ParsedCommand cmd, LongSupplier clockMs, String attemptId) throws IOException {
     Path hubDir = Path.of(cmd.optionOrDefault("--hub", RunPullPipeline.DEFAULT_HUB_DIR_NAME));
     Path customOutputDir = null;
     String customZipFileName = null;
@@ -605,6 +943,7 @@ public final class FluxTrayMain {
     RunPullPipeline pipeline =
         new RunPullPipeline(
             hubDir, resolveStateDir(cmd), lockout, audio, clockMs, ZoneId.systemDefault(), null);
+    pipeline.setReceiptStore(new RunReceiptStore(resolveStateDir(cmd), clockMs));
     PullOptions opts =
         new PullOptions(
             runId,
@@ -619,7 +958,7 @@ public final class FluxTrayMain {
             false,
             false,
             false);
-    CompletedRunBundle bundle = pipeline.pullRun(opts, robot);
+    CompletedRunBundle bundle = pipeline.pullRun(opts, robot, "CLI_PULL", attemptId);
     System.out.println("Packaged ZIP   -> " + bundle.zipArchive().toAbsolutePath());
     printSnapshotAudit(bundle.runId(), bundle.systemSnapshot());
   }

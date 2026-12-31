@@ -21,10 +21,12 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.LongSupplier;
 import java.util.stream.Stream;
@@ -43,6 +45,7 @@ public final class RunPullPipeline {
   public static final String DEFAULT_HUB_DIR_NAME = "FLUX-10413-Hub";
   public static final String DEFAULT_LOGS_SUBDIR_NAME = "logs";
   public static final String PENDING_AUDIO_SPOOL_DIR_NAME = "pending-audio";
+  public static final String PENDING_FMS_DIR_NAME = FmsPitSync.PENDING_FMS_DIR_NAME;
   public static final String SYNCED_LEDGER_FILE_NAME = SyncedLedger.LEDGER_FILE_NAME;
 
   private static final DateTimeFormatter ZIP_TS_FMT =
@@ -55,6 +58,10 @@ public final class RunPullPipeline {
       String syncStatus,
       FluxSystemSnapshot systemSnapshot,
       List<WatchDecision> watchDecisions) {}
+
+  /** Outcome of a pit-side FMS sync pass, including any runs left pending for retry. */
+  public record FmsSyncResult(
+      List<CompletedRunBundle> synced, int remainingPending, List<String> skippedReasons) {}
 
   public record PullOptions(
       String runId,
@@ -70,14 +77,26 @@ public final class RunPullPipeline {
       boolean incrementalOnly,
       boolean skipIfNoNewFiles) {}
 
+  @FunctionalInterface
+  interface ZipVerifier {
+    void verify(Path zipFile, String expectedSha256, java.util.Collection<String> requiredEntries)
+        throws IOException;
+  }
+
+  static final String PUBLISHED_ZIP_MARKER_FILE = ".published-zip.json";
+
   private final Path hubRootDir;
   private final Path stateDir;
   private final SyncedLedger ledger;
   private final Path pendingAudioSpoolDir;
+  private final Path pendingFmsDir;
   private final RobotSafetyLockout lockout;
   private final MultiMicAudioRecorder audioRecorder;
   private final LongSupplier clockMs;
   private final ZoneId localZone;
+  private final DriveWatcher.NotificationSink notifications;
+  private volatile RunReceiptStore receiptStore = null;
+  private volatile ZipVerifier zipVerifier = LocalFileSupport::verifyZipReadableAndSha;
 
   public RunPullPipeline(
       Path hubRootDir,
@@ -89,8 +108,10 @@ public final class RunPullPipeline {
       DriveWatcher.NotificationSink notifications) {
     this.hubRootDir = Objects.requireNonNull(hubRootDir, "hubRootDir must not be null");
     this.stateDir = Objects.requireNonNull(stateDir, "stateDir must not be null");
-    this.ledger = new SyncedLedger(stateDir.resolve(SYNCED_LEDGER_FILE_NAME), notifications);
+    this.notifications = notifications != null ? notifications : (lvl, title, msg) -> {};
+    this.ledger = new SyncedLedger(stateDir.resolve(SYNCED_LEDGER_FILE_NAME), this.notifications);
     this.pendingAudioSpoolDir = stateDir.resolve(PENDING_AUDIO_SPOOL_DIR_NAME);
+    this.pendingFmsDir = stateDir.resolve(PENDING_FMS_DIR_NAME);
     this.lockout = Objects.requireNonNull(lockout, "lockout must not be null");
     this.audioRecorder = Objects.requireNonNull(audioRecorder, "audioRecorder must not be null");
     this.clockMs = Objects.requireNonNull(clockMs, "clockMs must not be null");
@@ -108,8 +129,25 @@ public final class RunPullPipeline {
     return pendingAudioSpoolDir;
   }
 
+  public Path pendingFmsDir() {
+    return pendingFmsDir;
+  }
+
+  public ZoneId localZone() {
+    return localZone;
+  }
+
   public SyncedLedger ledger() {
     return ledger;
+  }
+
+  public void setReceiptStore(RunReceiptStore receiptStore) {
+    this.receiptStore = receiptStore;
+  }
+
+  void setZipVerifier(ZipVerifier zipVerifier) {
+    this.zipVerifier =
+        zipVerifier != null ? zipVerifier : LocalFileSupport::verifyZipReadableAndSha;
   }
 
   public List<RemoteLogEntry> findUnsyncedRemoteLogs(RobotFileOps robot) throws IOException {
@@ -124,6 +162,12 @@ public final class RunPullPipeline {
    * into {@code outputDir}.
    */
   public CompletedRunBundle pullRun(PullOptions options, RobotFileOps robot) throws IOException {
+    return pullRun(options, robot, "PULL", "");
+  }
+
+  public CompletedRunBundle pullRun(
+      PullOptions options, RobotFileOps robot, String receiptKind, String attemptId)
+      throws IOException {
     Objects.requireNonNull(options, "options must not be null");
     Objects.requireNonNull(robot, "robot must not be null");
     if (options.enforcePostDisableWindow()
@@ -135,6 +179,16 @@ public final class RunPullPipeline {
     RobotSafetyLockout.TransferLease lease =
         lockout.beginTransferLeaseOrThrow("pullRun:" + options.runId());
     Path tempStageRoot = null;
+    RunReceiptStore rStore = this.receiptStore;
+    RunReceiptStore.ReceiptDraft draft =
+        rStore != null
+            ? rStore.startDraft(
+                options.runId(),
+                attemptId,
+                receiptKind != null && !receiptKind.isBlank() ? receiptKind : "PULL",
+                options.explicitRobotName())
+            : null;
+    boolean receiptCommitted = false;
     try (lease) {
       tempStageRoot = Files.createTempDirectory("fluxtray-run-stage-");
       long audioEnableMs = audioRecorder.enableStartEpochMs();
@@ -147,42 +201,72 @@ public final class RunPullPipeline {
           options.incrementalOnly() ? findUnsyncedRemoteLogs(robot) : robot.listRemoteLogEntries();
       List<Path> existingSpoolDirs = listPendingAudioSpoolDirs();
       if (options.skipIfNoNewFiles() && toDownload.isEmpty() && existingSpoolDirs.isEmpty()) {
+        receiptCommitted = true;
         return null;
       }
 
       Path runStageDir = tempStageRoot.resolve(options.runId());
       Files.createDirectories(runStageDir);
 
-      if (!existingSpoolDirs.isEmpty()) {
-        Path latestSpool = existingSpoolDirs.get(existingSpoolDirs.size() - 1);
-        copySpoolAudioIntoRunDir(latestSpool, runStageDir);
-        long[] spooledEpochs =
-            readAudioSyncEpochs(runStageDir.resolve(MultiMicAudioRecorder.AUDIO_SYNC_FILE_NAME));
-        if (audioEnableMs <= 0L && spooledEpochs[0] > 0L) {
-          audioEnableMs = spooledEpochs[0];
-        }
-        if (audioDisableMs <= 0L && spooledEpochs[1] > 0L) {
-          audioDisableMs = spooledEpochs[1];
-        }
-        for (int i = 0; i < existingSpoolDirs.size() - 1; i++) {
-          Path prior = existingSpoolDirs.get(i);
-          copySpoolAudioIntoRunDir(
-              prior, runStageDir.resolve("prior-audio").resolve(prior.getFileName()));
-        }
-      } else {
-        audioRecorder.flushAudioFile(runStageDir);
-      }
+      DrainedAudio drained =
+          copySpoolsOrFlushAudio(
+              existingSpoolDirs, runStageDir, audioEnableMs, audioDisableMs, true);
+      audioEnableMs = drained.enableMs();
+      audioDisableMs = drained.disableMs();
+      recordAudioReceipt(draft, runStageDir);
 
       if (!toDownload.isEmpty()) {
-        robot.downloadSelectedLogs(toDownload, runStageDir);
+        try {
+          robot.downloadSelectedLogs(toDownload, runStageDir);
+          if (draft != null) {
+            int landed = countLandedRemoteFiles(toDownload, runStageDir);
+            if (landed == toDownload.size()) {
+              draft.robotLogs(
+                  RunReceiptStore.ArtifactState.VERIFIED, landed + " robot file(s) downloaded");
+            } else {
+              draft.robotLogs(
+                  RunReceiptStore.ArtifactState.MISSING,
+                  landed + " of " + toDownload.size() + " robot file(s) downloaded");
+            }
+          }
+        } catch (IOException | RuntimeException dlEx) {
+          if (draft != null) {
+            int landed = countLandedRemoteFiles(toDownload, runStageDir);
+            draft.robotLogs(
+                RunReceiptStore.ArtifactState.MISSING,
+                "Downloaded "
+                    + landed
+                    + " of "
+                    + toDownload.size()
+                    + " before error: "
+                    + dlEx.getMessage());
+          }
+          throw dlEx;
+        }
+      } else if (draft != null) {
+        draft.robotLogs(RunReceiptStore.ArtifactState.SKIPPED, "No new robot logs");
       }
-      DsLogWindow.copyWindowedLocalDsLogs(
-          options.localDsLogDir(),
-          runStageDir,
-          options.nowMs(),
-          audioEnableMs,
-          audioDisableMs,
-          localZone);
+
+      int dsCopied =
+          DsLogWindow.copyWindowedLocalDsLogs(
+              options.localDsLogDir(),
+              runStageDir,
+              options.nowMs(),
+              audioEnableMs,
+              audioDisableMs,
+              localZone);
+      if (draft != null) {
+        if (dsCopied > 0) {
+          draft.laptopLogs(
+              RunReceiptStore.ArtifactState.VERIFIED, dsCopied + " DS log file(s) copied");
+        } else if (options.localDsLogDir() == null || !Files.isDirectory(options.localDsLogDir())) {
+          draft.laptopLogs(
+              RunReceiptStore.ArtifactState.SKIPPED, "Driver Station log folder not present");
+        } else {
+          draft.laptopLogs(
+              RunReceiptStore.ArtifactState.MISSING, "No matching .dslog/.dsevents in window");
+        }
+      }
 
       archiveRemoteTunedSnapshotIfPresent(robot, runStageDir);
 
@@ -191,6 +275,13 @@ public final class RunPullPipeline {
           runStageDir.resolve(FluxContracts.SYSTEM_SNAPSHOT_FILENAME),
           rawSnapshot,
           StandardCharsets.UTF_8);
+      if (draft != null) {
+        if (rawSnapshot.startsWith("# system-snapshot capture failed") || rawSnapshot.isBlank()) {
+          draft.snapshot(RunReceiptStore.ArtifactState.FAILED, "Snapshot capture failed");
+        } else {
+          draft.snapshot(RunReceiptStore.ArtifactState.VERIFIED, "system-snapshot.txt captured");
+        }
+      }
       FluxSystemSnapshot snapshot = FluxSystemSnapshot.parse(rawSnapshot);
       List<WatchDecision> decisions = snapshot.evaluate();
 
@@ -209,6 +300,9 @@ public final class RunPullPipeline {
               decisions.size(),
               snapshot.verdictSummary(decisions));
       RunMetaJson.writeTrayRunMeta(runStageDir, trayMeta);
+      if (draft != null) {
+        draft.robot(trayMeta.contract().robotId(), trayMeta.contract().configPreset());
+      }
 
       Path targetDir =
           options.outputDir() != null
@@ -224,8 +318,38 @@ public final class RunPullPipeline {
                   : options.customZipFileName() + ".zip")
               : defaultZipFileName(trayMeta.contract().robotId(), options.nowMs(), localZone);
       Path tempZip = tempStageRoot.resolve("bundle.zip");
-      writeDirectoryToZip(runStageDir, tempZip);
-      Path finalZip = publishCompletedZip(tempZip, targetDir, zipName, hasCustomZip);
+      List<String> writtenEntries = writeDirectoryToZip(runStageDir, tempZip);
+      String expectedSha = LocalFileSupport.sha256Hex(tempZip);
+      Path finalZip = null;
+      try {
+        finalZip = publishCompletedZip(tempZip, targetDir, zipName, hasCustomZip);
+        zipVerifier.verify(finalZip, expectedSha, writtenEntries);
+      } catch (IOException | RuntimeException pubEx) {
+        if (finalZip != null) {
+          try {
+            Files.deleteIfExists(finalZip);
+          } catch (IOException delEx) {
+            pubEx.addSuppressed(delEx);
+          }
+        }
+        if (draft != null) {
+          draft.archive(RunReceiptStore.ArtifactState.FAILED, pubEx.getMessage(), zipName);
+          draft.upload(RunReceiptStore.ArtifactState.FAILED, "Not verified in team folder");
+        }
+        throw pubEx;
+      }
+
+      if (draft != null) {
+        draft.archive(
+            RunReceiptStore.ArtifactState.VERIFIED,
+            writtenEntries.size() + " entry ZIP verified",
+            finalZip.getFileName().toString());
+        draft.upload(
+            RunReceiptStore.ArtifactState.VERIFIED,
+            "Verified in team folder (Drive syncs when online)");
+        draft.commitSuccess();
+        receiptCommitted = true;
+      }
 
       if (options.optionalUsbMirrorDir() != null) {
         Files.createDirectories(options.optionalUsbMirrorDir());
@@ -244,69 +368,201 @@ public final class RunPullPipeline {
 
       return new CompletedRunBundle(
           options.runId(), null, finalZip, "COMPLETE", snapshot, decisions);
+    } catch (IOException | RuntimeException ex) {
+      if (draft != null && !receiptCommitted) {
+        draft.commitFailure(ex.getMessage(), false);
+      }
+      throw ex;
     } finally {
       deleteRecursivelyQuietly(tempStageRoot);
     }
   }
 
   /**
-   * Competition FMS Step 1 ("Capture on Field"): Saves {@code mentor-audio.wav}, windowed {@code
-   * .dslog}/{@code .dsevents}, and {@link FluxContracts#TRAY_RUN_META_FILENAME} ({@code
-   * PENDING_ROBOT_LOGS}).
+   * Competition FMS Step 1 ("Capture on Field"): Saves spooled/active {@code mentor-audio.wav},
+   * windowed {@code .dslog}/{@code .dsevents}, and atomic {@link
+   * FluxContracts#TRAY_RUN_META_FILENAME} ({@code PENDING_ROBOT_LOGS}) into durable local storage
+   * ({@link #pendingFmsDir()}) with zero robot network access.
    */
   public CompletedRunBundle captureFieldSideFmsRun(
       String runId, String robotName, String gitSha, String configSha, Path localDsLogDir)
       throws IOException {
-    Path runDir = hubRootDir.resolve(DEFAULT_LOGS_SUBDIR_NAME).resolve(runId);
-    Files.createDirectories(runDir);
-    long nowMs = clockMs.getAsLong();
-    long audioEnableMs = audioRecorder.enableStartEpochMs();
-    long audioDisableMs = audioRecorder.disableStartEpochMs();
-    audioRecorder.flushAudioFile(runDir);
-    DsLogWindow.copyWindowedLocalDsLogs(
-        localDsLogDir, runDir, nowMs, audioEnableMs, audioDisableMs, localZone);
-
-    RunMetaJson.TrayRunMetadata meta =
-        RunMetaJson.buildTrayRunMetadata(
-            runId,
-            robotName,
-            gitSha,
-            configSha,
-            Map.of(),
-            Map.of(),
-            null,
-            true,
-            "PENDING_ROBOT_LOGS",
-            0,
-            "NO DATA");
-    RunMetaJson.writeTrayRunMeta(runDir, meta);
-    return new CompletedRunBundle(runId, runDir, null, "PENDING_ROBOT_LOGS", null, List.of());
+    return captureFieldSideFmsRun(runId, robotName, gitSha, configSha, localDsLogDir, 0L, 0L);
   }
 
   /**
-   * Competition FMS Step 2 ("Sync in Pit"): Downloads robot logs and captures system snapshot ONCE
-   * across all pending field runs, merges them into each pending run, preserves robot {@code
-   * run-meta.json}, writes {@code tray-run-meta.json}, and publishes each ZIP safely.
+   * Competition FMS Step 1 with explicit observed match start/end epoch bounds for accurate {@code
+   * .dslog} filtering and pit-side robot log matching across auto-to-teleop transitions.
    */
+  public CompletedRunBundle captureFieldSideFmsRun(
+      String runId,
+      String robotName,
+      String gitSha,
+      String configSha,
+      Path localDsLogDir,
+      long observedStartEpochMs,
+      long observedEndEpochMs)
+      throws IOException {
+    return captureFieldSideFmsRun(
+        runId,
+        robotName,
+        gitSha,
+        configSha,
+        localDsLogDir,
+        observedStartEpochMs,
+        observedEndEpochMs,
+        true);
+  }
+
+  CompletedRunBundle captureFieldSideFmsRun(
+      String runId,
+      String robotName,
+      String gitSha,
+      String configSha,
+      Path localDsLogDir,
+      long observedStartEpochMs,
+      long observedEndEpochMs,
+      boolean flushActiveAudio)
+      throws IOException {
+    long nowMs = clockMs.getAsLong();
+    long audioEnableMs = flushActiveAudio ? audioRecorder.enableStartEpochMs() : 0L;
+    long audioDisableMs = flushActiveAudio ? audioRecorder.disableStartEpochMs() : 0L;
+    // If a new enable was observed while audioRecorder is still in the prior run's post-disable
+    // debrief (disableStartEpochMs > 0), flush that finished run without touching a new recording.
+    boolean flushPriorDebrief =
+        !flushActiveAudio
+            && audioRecorder.isRecording()
+            && audioRecorder.disableStartEpochMs() > 0L;
+    if ((flushActiveAudio && audioRecorder.isRecording()) || flushPriorDebrief) {
+      audioRecorder.flushToSpool(pendingAudioSpoolDir);
+    }
+    List<Path> existingSpoolDirs =
+        filterSpoolsForFmsCapture(
+            listPendingAudioSpoolDirs(), observedEndEpochMs, flushActiveAudio);
+    Files.createDirectories(pendingFmsDir);
+    Path runDir = FmsPitSync.resolveUniqueRunDir(pendingFmsDir, runId);
+    String effectiveRunId = runDir.getFileName().toString();
+    boolean committed = false;
+    try {
+      Files.createDirectories(runDir);
+      DrainedAudio drained =
+          copySpoolsOrFlushAudio(
+              existingSpoolDirs, runDir, audioEnableMs, audioDisableMs, flushActiveAudio);
+      long[] bounds =
+          FmsPitSync.combineValidEpochs(
+              observedStartEpochMs,
+              observedEndEpochMs,
+              drained.earliestEnableMs(),
+              drained.latestDisableMs(),
+              audioEnableMs,
+              audioDisableMs);
+      long winStart =
+          bounds[0] > 0L ? bounds[0] : (DsLogWindow.isYearAtLeast2025(nowMs) ? nowMs : 0L);
+      long winEnd = bounds[1] > 0L ? bounds[1] : winStart;
+
+      DsLogWindow.copyWindowedLocalDsLogs(
+          localDsLogDir, runDir, nowMs, winStart, winEnd, localZone);
+
+      RunMetaJson.TrayRunMetadata meta =
+          RunMetaJson.buildTrayRunMetadata(
+              effectiveRunId,
+              robotName,
+              gitSha,
+              configSha,
+              Map.of(),
+              Map.of(),
+              null,
+              true,
+              FmsPitSync.PENDING_STATUS,
+              0,
+              "NO DATA",
+              winStart,
+              winEnd,
+              nowMs);
+      RunMetaJson.writeTrayRunMeta(runDir, meta);
+      committed = true;
+    } finally {
+      if (!committed) {
+        deleteRecursivelyQuietly(runDir);
+      }
+    }
+    for (Path sp : existingSpoolDirs) {
+      deleteRecursivelyQuietly(sp);
+    }
+    recordFmsFieldCaptureReceipt(effectiveRunId, runDir, robotName);
+    return new CompletedRunBundle(
+        effectiveRunId, runDir, null, FmsPitSync.PENDING_STATUS, null, List.of());
+  }
+
+  /** Counts pending {@code PENDING_ROBOT_LOGS} folders without touching the robot over SSH. */
+  public int countPendingFmsRuns(Path outputLogsDir) throws IOException {
+    Path targetLogs =
+        outputLogsDir != null ? outputLogsDir : hubRootDir.resolve(DEFAULT_LOGS_SUBDIR_NAME);
+    return FmsPitSync.discoverPendingRuns(localZone, pendingFmsDir, targetLogs).size();
+  }
+
+  /** Competition FMS Step 2 ("Sync in Pit") publishing to {@code <hub>/logs}. */
   public List<CompletedRunBundle> syncPendingFmsRuns(RobotFileOps robot) throws IOException {
+    return syncPendingFmsRunsDetailed(robot, null).synced();
+  }
+
+  /** Competition FMS Step 2 publishing completed ZIPs into {@code outputLogsDir}. */
+  public List<CompletedRunBundle> syncPendingFmsRuns(RobotFileOps robot, Path outputLogsDir)
+      throws IOException {
+    return syncPendingFmsRunsDetailed(robot, outputLogsDir).synced();
+  }
+
+  /**
+   * Competition FMS Step 2 ("Sync in Pit"): probes remote logs once, matches telemetry logs ({@code
+   * .wpilog}/{@code .hoot}) to each pending run without cross-contamination, downloads only the
+   * matched subset plus shared auxiliary files once, publishes each ZIP from staging, and marks a
+   * pending run {@code COMPLETE} (and updates {@link SyncedLedger}) strictly after publication.
+   */
+  public FmsSyncResult syncPendingFmsRunsDetailed(RobotFileOps robot, Path outputLogsDir)
+      throws IOException {
+    Objects.requireNonNull(robot, "robot must not be null");
     RobotSafetyLockout.TransferLease lease =
         lockout.beginTransferLeaseOrThrow("syncPendingFmsRuns");
     Path sharedStage = null;
     try (lease) {
-      robot.assertRobotDisabledForTransfer("syncPendingFmsRuns");
-      Path logsRoot = hubRootDir.resolve(DEFAULT_LOGS_SUBDIR_NAME);
-      if (!Files.isDirectory(logsRoot)) {
-        return List.of();
-      }
-      List<PendingFmsRun> pendingRuns = discoverPendingFmsRuns(logsRoot);
+      Path targetLogs =
+          outputLogsDir != null ? outputLogsDir : hubRootDir.resolve(DEFAULT_LOGS_SUBDIR_NAME);
+      List<FmsPitSync.PendingRun> pendingRuns =
+          FmsPitSync.discoverPendingRuns(localZone, pendingFmsDir, targetLogs);
       if (pendingRuns.isEmpty()) {
-        return List.of();
+        return new FmsSyncResult(List.of(), 0, List.of());
+      }
+      robot.assertRobotDisabledForTransfer("syncPendingFmsRuns");
+
+      List<RemoteLogEntry> allRemote = robot.listRemoteLogEntries();
+      Set<String> unsyncedPaths = new LinkedHashSet<>();
+      for (RemoteLogEntry entry : ledger.findUnsynced(allRemote)) {
+        unsyncedPaths.add(entry.remoteFullPath());
+      }
+      RobotFileOps.IdentityResolution identity = robot.inspectRobotIdentity();
+      if (!identity.error().isEmpty()) {
+        notifications.notify("WARN", "FluxTray Robot Identity Warning", identity.error());
+        List<String> reasons = new ArrayList<>();
+        for (FmsPitSync.PendingRun pending : pendingRuns) {
+          reasons.add(pending.runId() + ": robot identity invalid (" + identity.error() + ")");
+        }
+        return new FmsSyncResult(List.of(), pendingRuns.size(), List.copyOf(reasons));
+      }
+      String normConnected =
+          FluxContracts.isKnownRobotId(identity.robotId())
+              ? FluxContracts.normalizeRobotId(identity.robotId())
+              : null;
+      FmsPitSync.MatchPlan plan =
+          FmsPitSync.planMatches(pendingRuns, allRemote, unsyncedPaths, normConnected);
+      if (plan.allToDownload().isEmpty()) {
+        return new FmsSyncResult(
+            List.of(), pendingRuns.size(), List.copyOf(plan.skipReasons().values()));
       }
 
       sharedStage = Files.createTempDirectory("fluxtray-fms-sync-");
       Path sharedRobotLogsDir = sharedStage.resolve("robot-logs");
       Files.createDirectories(sharedRobotLogsDir);
-      robot.downloadAllLogs(sharedRobotLogsDir);
+      robot.downloadSelectedLogs(plan.allToDownload(), sharedRobotLogsDir);
       archiveRemoteTunedSnapshotIfPresent(robot, sharedRobotLogsDir);
       String rawSnapshot = captureSystemSnapshotNonFatal(robot);
       FluxSystemSnapshot snapshot = FluxSystemSnapshot.parse(rawSnapshot);
@@ -314,20 +570,28 @@ public final class RunPullPipeline {
       String verdict = snapshot.verdictSummary(decisions);
 
       List<CompletedRunBundle> synced = new ArrayList<>();
-      for (PendingFmsRun pending : pendingRuns) {
+      List<String> allSkipReasons = new ArrayList<>(plan.skipReasons().values());
+      for (int i = 0; i < pendingRuns.size(); i++) {
+        FmsPitSync.PendingRun pending = pendingRuns.get(i);
+        List<RemoteLogEntry> matchedTelemetry = plan.telemetryByRunDir().get(pending.runDir());
+        if (matchedTelemetry == null || matchedTelemetry.isEmpty()) {
+          continue;
+        }
         Path runDir = pending.runDir();
-        copyDirectoryContents(sharedRobotLogsDir, runDir);
-        Files.writeString(
-            runDir.resolve(FluxContracts.SYSTEM_SNAPSHOT_FILENAME),
-            rawSnapshot,
-            StandardCharsets.UTF_8);
+        Path runStage = sharedStage.resolve("bundle-" + i);
+        copyDirectoryContentsExcludingMarker(runDir, runStage);
+        copyMatchedRobotArtifacts(
+            sharedRobotLogsDir, runStage, matchedTelemetry, plan.sharedAuxiliary(), rawSnapshot);
 
-        Map<String, String> robotMeta = RunMetaJson.readDownloadedRobotMeta(runDir);
-        String runId =
-            FluxJson.optionalString(pending.fieldMeta(), "runId", runDir.getFileName().toString());
+        Map<String, String> robotMeta = RunMetaJson.readDownloadedRobotMeta(runStage);
+        String metaMismatch = checkRobotMetaConsistency(pending, robotMeta, normConnected);
+        if (metaMismatch != null) {
+          allSkipReasons.add(pending.runId() + ": " + metaMismatch);
+          continue;
+        }
         RunMetaJson.TrayRunMetadata merged =
             RunMetaJson.buildTrayRunMetadata(
-                runId,
+                pending.runId(),
                 pending.fieldMeta().get("robotId"),
                 pending.fieldMeta().get("gitSha"),
                 pending.fieldMeta().get(FluxContracts.CONFIG_SHA256_KEY),
@@ -335,54 +599,64 @@ public final class RunPullPipeline {
                 pending.fieldMeta(),
                 robot,
                 true,
-                "COMPLETE",
+                FmsPitSync.COMPLETE_STATUS,
                 decisions.size(),
-                verdict);
-        RunMetaJson.writeTrayRunMeta(runDir, merged);
+                verdict,
+                pending.windowStartMs() > 0L ? pending.windowStartMs() : 0L,
+                pending.windowEndMs() > 0L ? pending.windowEndMs() : 0L,
+                pending.capturedAtMs());
+        RunMetaJson.writeTrayRunMeta(runStage, merged);
 
-        Path tempZip = sharedStage.resolve("fms_" + runId + ".zip");
-        writeDirectoryToZip(runDir, tempZip);
+        Path tempZip = sharedStage.resolve("fms_" + i + ".zip");
+        List<String> writtenEntries =
+            writeDirectoryToZip(runStage, runDir.getFileName().toString(), tempZip);
+        String expectedSha = LocalFileSupport.sha256Hex(tempZip);
+        long zipTs = pending.windowStartMs() > 0L ? pending.windowStartMs() : clockMs.getAsLong();
+        String baseZipName = defaultZipFileName(merged.contract().robotId(), zipTs, localZone);
+
         Path zipPath =
-            publishCompletedZip(
-                tempZip,
-                logsRoot,
-                defaultZipFileName(merged.contract().robotId(), clockMs.getAsLong(), localZone),
-                false);
-        synced.add(new CompletedRunBundle(runId, runDir, zipPath, "COMPLETE", snapshot, decisions));
+            findAlreadyVerifiedPublishedZip(runDir, targetLogs, baseZipName, writtenEntries);
+        if (zipPath == null) {
+          zipPath = publishCompletedZip(tempZip, targetLogs, baseZipName, false);
+          writePublishedZipMarkerQuietly(runDir, zipPath.getFileName().toString(), expectedSha);
+          try {
+            zipVerifier.verify(zipPath, expectedSha, writtenEntries);
+          } catch (IOException | RuntimeException verifyEx) {
+            try {
+              Files.deleteIfExists(zipPath);
+            } catch (IOException delEx) {
+              verifyEx.addSuppressed(delEx);
+            }
+            try {
+              Files.deleteIfExists(runDir.resolve(PUBLISHED_ZIP_MARKER_FILE));
+            } catch (IOException delEx) {
+              verifyEx.addSuppressed(delEx);
+            }
+            throw verifyEx;
+          }
+        }
+
+        copyMatchedRobotArtifacts(
+            sharedRobotLogsDir, runDir, matchedTelemetry, plan.sharedAuxiliary(), rawSnapshot);
+        RunMetaJson.writeTrayRunMeta(runDir, merged);
+        Files.deleteIfExists(runDir.resolve(PUBLISHED_ZIP_MARKER_FILE));
+
+        List<RemoteLogEntry> syncedEntries = new ArrayList<>(matchedTelemetry);
+        syncedEntries.addAll(plan.sharedAuxiliary());
+        ledger.recordSynced(syncedEntries);
+        recordFmsSyncReceipt(
+            pending, merged, matchedTelemetry, zipPath, writtenEntries.size(), rawSnapshot);
+        synced.add(
+            new CompletedRunBundle(
+                pending.runId(), runDir, zipPath, FmsPitSync.COMPLETE_STATUS, snapshot, decisions));
       }
-      return Collections.unmodifiableList(synced);
+      return new FmsSyncResult(
+          Collections.unmodifiableList(synced),
+          pendingRuns.size() - synced.size(),
+          Collections.unmodifiableList(allSkipReasons));
     } finally {
       deleteRecursivelyQuietly(sharedStage);
     }
-  }
-
-  private record PendingFmsRun(Path runDir, Map<String, String> fieldMeta) {}
-
-  private static List<PendingFmsRun> discoverPendingFmsRuns(Path logsRoot) throws IOException {
-    List<PendingFmsRun> pending = new ArrayList<>();
-    try (Stream<Path> dirs = Files.list(logsRoot)) {
-      for (Path runDir : dirs.filter(Files::isDirectory).sorted().toList()) {
-        Path trayMetaPath = runDir.resolve(FluxContracts.TRAY_RUN_META_FILENAME);
-        Path candidatePath =
-            Files.isRegularFile(trayMetaPath)
-                ? trayMetaPath
-                : runDir.resolve(FluxContracts.RUN_META_FILENAME);
-        if (!Files.isRegularFile(candidatePath)) {
-          continue;
-        }
-        String raw = Files.readString(candidatePath, StandardCharsets.UTF_8);
-        Map<String, String> parsed;
-        try {
-          parsed = FluxJson.parseFlatObject(raw);
-        } catch (IllegalArgumentException malformed) {
-          continue;
-        }
-        if ("PENDING_ROBOT_LOGS".equals(parsed.get("syncStatus"))) {
-          pending.add(new PendingFmsRun(runDir, parsed));
-        }
-      }
-    }
-    return pending;
   }
 
   /** Returns {@code match-logs_<yyyy-MM-dd>_<HHmmss>_<ROBOT>.zip}. */
@@ -518,14 +792,23 @@ public final class RunPullPipeline {
     }
   }
 
-  private static void writeDirectoryToZip(Path runDir, Path tempZipFile) throws IOException {
-    String rootPrefix = runDir.getFileName().toString() + "/";
+  private static List<String> writeDirectoryToZip(Path runDir, Path tempZipFile)
+      throws IOException {
+    return writeDirectoryToZip(runDir, runDir.getFileName().toString(), tempZipFile);
+  }
+
+  private static List<String> writeDirectoryToZip(
+      Path runDir, String rootFolderName, Path tempZipFile) throws IOException {
+    String rootPrefix = rootFolderName + "/";
+    List<String> written = new ArrayList<>();
     try (OutputStream fos = Files.newOutputStream(tempZipFile);
         ZipOutputStream zos = new ZipOutputStream(fos, StandardCharsets.UTF_8);
         Stream<Path> walk = Files.walk(runDir)) {
       for (Path p : walk.filter(Files::isRegularFile).sorted().toList()) {
         String rel = runDir.relativize(p).toString().replace('\\', '/');
-        ZipEntry entry = new ZipEntry(rootPrefix + rel);
+        String entryName = rootPrefix + rel;
+        written.add(entryName);
+        ZipEntry entry = new ZipEntry(entryName);
         entry.setLastModifiedTime(Files.getLastModifiedTime(p));
         zos.putNextEntry(entry);
         Files.copy(p, zos);
@@ -533,6 +816,7 @@ public final class RunPullPipeline {
       }
       zos.finish();
     }
+    return written;
   }
 
   private List<Path> listPendingAudioSpoolDirs() throws IOException {
@@ -615,15 +899,307 @@ public final class RunPullPipeline {
     }
   }
 
-  private static void copyDirectoryContents(Path srcDir, Path dstDir) throws IOException {
+  private record DrainedAudio(
+      long enableMs, long disableMs, long earliestEnableMs, long latestDisableMs) {}
+
+  private DrainedAudio copySpoolsOrFlushAudio(
+      List<Path> existingSpoolDirs,
+      Path destRunDir,
+      long initialEnableMs,
+      long initialDisableMs,
+      boolean allowFlushActive)
+      throws IOException {
+    long enableMs = initialEnableMs;
+    long disableMs = initialDisableMs;
+    long earliestEnable = initialEnableMs > 0L ? initialEnableMs : Long.MAX_VALUE;
+    long latestDisable = initialDisableMs > 0L ? initialDisableMs : 0L;
+    if (!existingSpoolDirs.isEmpty()) {
+      copySpoolAudioIntoRunDir(existingSpoolDirs.get(existingSpoolDirs.size() - 1), destRunDir);
+      for (int i = 0; i < existingSpoolDirs.size(); i++) {
+        Path sp = existingSpoolDirs.get(i);
+        boolean isLast = i == existingSpoolDirs.size() - 1;
+        Path dest =
+            isLast ? destRunDir : destRunDir.resolve("prior-audio").resolve(sp.getFileName());
+        if (!isLast) {
+          copySpoolAudioIntoRunDir(sp, dest);
+        }
+        long[] epochs =
+            readAudioSyncEpochs(dest.resolve(MultiMicAudioRecorder.AUDIO_SYNC_FILE_NAME));
+        if (epochs[0] > 0L) {
+          earliestEnable = Math.min(earliestEnable, epochs[0]);
+          if (isLast && enableMs <= 0L) {
+            enableMs = epochs[0];
+          }
+        }
+        if (epochs[1] > 0L) {
+          latestDisable = Math.max(latestDisable, epochs[1]);
+          if (isLast && disableMs <= 0L) {
+            disableMs = epochs[1];
+          }
+        }
+      }
+    } else if (allowFlushActive) {
+      audioRecorder.flushAudioFile(destRunDir);
+    }
+    return new DrainedAudio(
+        enableMs, disableMs, earliestEnable == Long.MAX_VALUE ? 0L : earliestEnable, latestDisable);
+  }
+
+  private static List<Path> filterSpoolsForFmsCapture(
+      List<Path> spools, long observedEndEpochMs, boolean flushActiveAudio) {
+    if (flushActiveAudio || !DsLogWindow.isYearAtLeast2025(observedEndEpochMs)) {
+      return spools;
+    }
+    List<Path> kept = new ArrayList<>();
+    for (Path sp : spools) {
+      long en = readAudioSyncEpochs(sp.resolve(MultiMicAudioRecorder.AUDIO_SYNC_FILE_NAME))[0];
+      if (!DsLogWindow.isYearAtLeast2025(en) || en <= observedEndEpochMs + 1_000L) {
+        kept.add(sp);
+      }
+    }
+    return kept;
+  }
+
+  private static void copyMatchedRobotArtifacts(
+      Path sharedRobotLogsDir,
+      Path destDir,
+      List<RemoteLogEntry> telemetry,
+      List<RemoteLogEntry> sharedAux,
+      String rawSnapshot)
+      throws IOException {
+    copySelectedRelativeFiles(sharedRobotLogsDir, destDir, telemetry);
+    copySelectedRelativeFiles(sharedRobotLogsDir, destDir, sharedAux);
+    Path sharedTuned = sharedRobotLogsDir.resolve("tuned-snapshot.txt");
+    if (Files.isRegularFile(sharedTuned)) {
+      Files.copy(
+          sharedTuned, destDir.resolve("tuned-snapshot.txt"), StandardCopyOption.REPLACE_EXISTING);
+    }
+    Files.writeString(
+        destDir.resolve(FluxContracts.SYSTEM_SNAPSHOT_FILENAME),
+        rawSnapshot,
+        StandardCharsets.UTF_8);
+  }
+
+  private static void copySelectedRelativeFiles(
+      Path srcRoot, Path dstRoot, List<RemoteLogEntry> entries) throws IOException {
+    Path normSrc = srcRoot.toAbsolutePath().normalize();
+    Path normDst = dstRoot.toAbsolutePath().normalize();
+    for (RemoteLogEntry entry : entries) {
+      Path src = normSrc.resolve(entry.relativeKey()).normalize();
+      Path dst = normDst.resolve(entry.relativeKey()).normalize();
+      if (!src.startsWith(normSrc) || !dst.startsWith(normDst) || !Files.isRegularFile(src)) {
+        continue;
+      }
+      Files.createDirectories(dst.getParent());
+      Files.copy(src, dst, StandardCopyOption.REPLACE_EXISTING);
+    }
+  }
+
+  private static void copyDirectoryContentsExcludingMarker(Path srcDir, Path dstDir)
+      throws IOException {
     Files.createDirectories(dstDir);
     try (Stream<Path> s = Files.walk(srcDir)) {
       for (Path p : s.filter(Files::isRegularFile).toList()) {
+        if (PUBLISHED_ZIP_MARKER_FILE.equals(p.getFileName().toString())) {
+          continue;
+        }
         Path rel = srcDir.relativize(p);
         Path target = dstDir.resolve(rel);
         Files.createDirectories(target.getParent());
         Files.copy(p, target, StandardCopyOption.REPLACE_EXISTING);
       }
+    }
+  }
+
+  private static String checkRobotMetaConsistency(
+      FmsPitSync.PendingRun pending, Map<String, String> robotMeta, String normConnected) {
+    if (robotMeta == null || robotMeta.isEmpty()) {
+      return null;
+    }
+    String rawMetaRobot = robotMeta.get("robotId");
+    if (FluxContracts.isKnownRobotId(rawMetaRobot)) {
+      String normMeta = FluxContracts.normalizeRobotId(rawMetaRobot);
+      if (normConnected != null && !normMeta.equals(normConnected)) {
+        return "robot run-meta.json says " + normMeta + " but connected robot is " + normConnected;
+      }
+      String rawExpected = pending.fieldMeta().get("robotId");
+      if (FluxContracts.isKnownRobotId(rawExpected)) {
+        String normExpected = FluxContracts.normalizeRobotId(rawExpected);
+        if (!normMeta.equals(normExpected)) {
+          return "robot run-meta.json says " + normMeta + " but field capture says " + normExpected;
+        }
+      }
+    }
+    String expMatch = pending.fieldMeta().get("matchNumber");
+    String metaMatch = robotMeta.get("matchNumber");
+    if (expMatch != null
+        && !expMatch.isBlank()
+        && metaMatch != null
+        && !metaMatch.isBlank()
+        && !expMatch.trim().equals(metaMatch.trim())) {
+      return "matchNumber mismatch (field=" + expMatch.trim() + ", robot=" + metaMatch.trim() + ")";
+    }
+    return null;
+  }
+
+  private Path findAlreadyVerifiedPublishedZip(
+      Path runDir, Path targetLogs, String baseZipName, List<String> requiredEntries) {
+    Path marker = runDir.resolve(PUBLISHED_ZIP_MARKER_FILE);
+    String markerFileName = null;
+    if (Files.isRegularFile(marker)) {
+      try {
+        Map<String, String> m =
+            FluxJson.parseFlatObject(Files.readString(marker, StandardCharsets.UTF_8));
+        String fileName = FluxJson.optionalString(m, "zipFileName", "");
+        String sha = FluxJson.optionalString(m, "sha256", "");
+        if (!fileName.isBlank() && !sha.isBlank() && FmsPitSync.isSafeRunId(fileName)) {
+          markerFileName = fileName;
+          Path candidate = targetLogs.resolve(fileName);
+          if (Files.isRegularFile(candidate)) {
+            zipVerifier.verify(candidate, sha, requiredEntries);
+            return candidate;
+          }
+        }
+      } catch (IOException | IllegalArgumentException ignored) {
+      }
+    }
+    if (baseZipName.equals(markerFileName)) {
+      return null;
+    }
+    Path direct = targetLogs.resolve(baseZipName);
+    if (Files.isRegularFile(direct)) {
+      try {
+        zipVerifier.verify(direct, null, requiredEntries);
+        return direct;
+      } catch (IOException ignored) {
+      }
+    }
+    return null;
+  }
+
+  private static void writePublishedZipMarkerQuietly(Path runDir, String fileName, String sha256) {
+    try {
+      String json =
+          "{\n  \"zipFileName\": "
+              + FluxJson.quote(fileName)
+              + ",\n  \"sha256\": "
+              + FluxJson.quote(sha256)
+              + "\n}\n";
+      LocalFileSupport.writeStringAtomic(runDir.resolve(PUBLISHED_ZIP_MARKER_FILE), json, true);
+    } catch (IOException ignored) {
+    }
+  }
+
+  private void recordAudioReceipt(RunReceiptStore.ReceiptDraft draft, Path runStageDir) {
+    if (draft == null) {
+      return;
+    }
+    Path wav = runStageDir.resolve(MultiMicAudioRecorder.AUDIO_FILE_NAME);
+    try {
+      if (Files.isRegularFile(wav) && Files.size(wav) > 44L) {
+        draft.audio(
+            RunReceiptStore.ArtifactState.VERIFIED,
+            "mentor-audio.wav (" + (Files.size(wav) / 1024L) + " KB)");
+      } else if (!audioRecorder.isMicAvailable()) {
+        draft.audio(RunReceiptStore.ArtifactState.SKIPPED, "No microphone attached");
+      } else {
+        draft.audio(RunReceiptStore.ArtifactState.MISSING, "No audio samples recorded");
+      }
+    } catch (IOException ex) {
+      draft.audio(RunReceiptStore.ArtifactState.FAILED, ex.getMessage());
+    }
+  }
+
+  private static int countLandedRemoteFiles(List<RemoteLogEntry> expected, Path runStageDir) {
+    int count = 0;
+    Path normRoot = runStageDir.toAbsolutePath().normalize();
+    for (RemoteLogEntry entry : expected) {
+      Path p = normRoot.resolve(entry.relativeKey()).normalize();
+      if (p.startsWith(normRoot) && Files.isRegularFile(p)) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  private void recordFmsFieldCaptureReceipt(String runId, Path runDir, String robotName) {
+    RunReceiptStore rStore = this.receiptStore;
+    if (rStore == null) {
+      return;
+    }
+    boolean hasDs = hasAnyDsLog(runDir);
+    RunReceiptStore.ReceiptDraft draft =
+        rStore
+            .startDraft(runId, "", "FMS_FIELD_CAPTURE", robotName)
+            .robotLogs(RunReceiptStore.ArtifactState.PENDING, "Waiting for pit sync")
+            .laptopLogs(
+                hasDs
+                    ? RunReceiptStore.ArtifactState.VERIFIED
+                    : RunReceiptStore.ArtifactState.SKIPPED,
+                hasDs ? "Saved locally for pit sync" : "No .dslog copied")
+            .snapshot(RunReceiptStore.ArtifactState.SKIPPED, "Captured during pit sync")
+            .archive(RunReceiptStore.ArtifactState.PENDING, "Built during pit sync", "")
+            .upload(RunReceiptStore.ArtifactState.PENDING, "Waiting for pit sync");
+    recordAudioReceipt(draft, runDir);
+    draft.commitSuccess();
+  }
+
+  private void recordFmsSyncReceipt(
+      FmsPitSync.PendingRun pending,
+      RunMetaJson.TrayRunMetadata merged,
+      List<RemoteLogEntry> matchedTelemetry,
+      Path zipPath,
+      int entryCount,
+      String rawSnapshot) {
+    RunReceiptStore rStore = this.receiptStore;
+    if (rStore == null) {
+      return;
+    }
+    boolean hasDs = hasAnyDsLog(pending.runDir());
+    boolean snapOk =
+        rawSnapshot != null
+            && !rawSnapshot.isBlank()
+            && !rawSnapshot.startsWith("# system-snapshot capture failed");
+    RunReceiptStore.ReceiptDraft draft =
+        rStore
+            .startDraft(pending.runId(), "", "FMS_PIT_SYNC", merged.contract().robotId())
+            .robot(merged.contract().robotId(), merged.contract().configPreset())
+            .robotLogs(
+                RunReceiptStore.ArtifactState.VERIFIED,
+                matchedTelemetry.size() + " matched FMS log(s)")
+            .laptopLogs(
+                hasDs
+                    ? RunReceiptStore.ArtifactState.VERIFIED
+                    : RunReceiptStore.ArtifactState.SKIPPED,
+                hasDs ? "Merged from field capture" : "No .dslog in field capture")
+            .snapshot(
+                snapOk
+                    ? RunReceiptStore.ArtifactState.VERIFIED
+                    : RunReceiptStore.ArtifactState.MISSING,
+                snapOk ? "system-snapshot.txt captured" : "system-snapshot capture failed")
+            .archive(
+                RunReceiptStore.ArtifactState.VERIFIED,
+                entryCount + " entry ZIP verified",
+                zipPath.getFileName().toString())
+            .upload(
+                RunReceiptStore.ArtifactState.VERIFIED,
+                "Verified in team folder (Drive syncs when online)");
+    recordAudioReceipt(draft, pending.runDir());
+    draft.commitSuccess();
+  }
+
+  private static boolean hasAnyDsLog(Path dir) {
+    if (dir == null || !Files.isDirectory(dir)) {
+      return false;
+    }
+    try (Stream<Path> s = Files.list(dir)) {
+      return s.filter(Files::isRegularFile)
+          .anyMatch(p -> {
+            String n = p.getFileName().toString().toLowerCase(Locale.ROOT);
+            return n.endsWith(".dslog") || n.endsWith(".dsevents");
+          });
+    } catch (IOException ex) {
+      return false;
     }
   }
 

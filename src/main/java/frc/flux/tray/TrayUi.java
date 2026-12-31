@@ -52,8 +52,8 @@ public final class TrayUi {
   private TrayUi() {}
 
   /**
-   * Renders a 16x16 color-coded status icon (Green Ready / Red Enabled / Yellow Syncing / Gray
-   * Disconnected).
+   * Renders a 16x16 color-coded status icon (Green Connected · Disabled / Red Enabled or FMS /
+   * Amber Saving or Stale / Gray Disconnected).
    */
   public static BufferedImage createStatusIcon(TrayStatus status) {
     BufferedImage img = new BufferedImage(16, 16, BufferedImage.TYPE_INT_ARGB);
@@ -228,6 +228,8 @@ public final class TrayUi {
     Image iconDisconnected = createStatusIcon(TrayStatus.DISCONNECTED);
     Image iconReady = createStatusIcon(TrayStatus.READY);
     Image iconEnabled = createStatusIcon(TrayStatus.ENABLED);
+    Image iconFms = createStatusIcon(TrayStatus.FMS_CONNECTED);
+    Image iconStale = createStatusIcon(TrayStatus.STALE);
     Image iconSyncing = createStatusIcon(TrayStatus.SYNCING);
     PopupMenu menu = new PopupMenu("FLUX 10413 Tray");
     TrayIcon icon =
@@ -253,20 +255,65 @@ public final class TrayUi {
             hubDir, stateDir, lockout, audio, clockMs, ZoneId.systemDefault(), notify);
 
     AtomicBoolean autoDeployPaused = new AtomicBoolean(false);
+    AtomicReference<TrayController> controllerRef = new AtomicReference<>();
+    AtomicReference<RobotStatusWindow> windowRef = new AtomicReference<>();
+    MenuItem applyStagedItem = new MenuItem("Review & Apply Staged Update...");
+    applyStagedItem.setEnabled(false);
+    MenuItem syncPendingItem = new MenuItem("Sync Pending FMS Runs");
+    AtomicReference<String> lastSyncLabel = new AtomicReference<>(syncPendingItem.getLabel());
+    AtomicReference<String> lastStagedLabel = new AtomicReference<>(applyStagedItem.getLabel());
     TrayController.StatusSink statusSink =
         (status, host) -> {
           Image target =
               switch (status) {
                 case READY -> iconReady;
                 case ENABLED -> iconEnabled;
+                case FMS_CONNECTED -> iconFms;
+                case STALE -> iconStale;
                 case SYNCING -> iconSyncing;
                 case DISCONNECTED -> iconDisconnected;
               };
-          String pausedTag = autoDeployPaused.get() ? " [Auto-Deploy Paused]" : "";
-          String tooltip = "FLUX 10413 — " + status.label() + " (" + host + ")" + pausedTag;
+          TrayController ctrl = controllerRef.get();
+          int pendingFms = ctrl != null ? ctrl.pendingFmsRunCount() : 0;
+          DriveWatcher.StagedChange staged = ctrl != null ? ctrl.stagedChange() : null;
+          String pausedTag = autoDeployPaused.get() ? " [Updates Paused]" : "";
+          String pendingTag = pendingFms > 0 ? " [" + pendingFms + " Pending FMS]" : "";
+          String stagedTag = staged != null ? " [Update Staged]" : "";
+          String tooltip =
+              "FLUX 10413 — "
+                  + status.label()
+                  + " ("
+                  + host
+                  + ")"
+                  + pausedTag
+                  + pendingTag
+                  + stagedTag;
+          String syncLabel =
+              pendingFms > 0
+                  ? "Sync Pending FMS Runs (" + pendingFms + ")"
+                  : "Sync Pending FMS Runs";
+          String stagedLabel =
+              staged != null
+                  ? "Review & Apply Staged (" + truncate(staged.sourceName()) + ")..."
+                  : "Review & Apply Staged Update...";
+          boolean labelChanged = !syncLabel.equals(lastSyncLabel.getAndSet(syncLabel));
+          boolean stagedLabelChanged = !stagedLabel.equals(lastStagedLabel.getAndSet(stagedLabel));
+          boolean hasStaged = staged != null;
+          long now = clockMs.getAsLong();
           runOnEdt(() -> {
             icon.setImage(target);
             icon.setToolTip(tooltip);
+            if (labelChanged) {
+              syncPendingItem.setLabel(syncLabel);
+            }
+            if (stagedLabelChanged) {
+              applyStagedItem.setLabel(stagedLabel);
+            }
+            applyStagedItem.setEnabled(hasStaged);
+            RobotStatusWindow win = windowRef.get();
+            if (win != null && win.isVisible()) {
+              win.refreshNow(now);
+            }
           });
         };
 
@@ -283,6 +330,26 @@ public final class TrayUi {
             clockMs,
             notify,
             statusSink);
+    controllerRef.set(controller);
+    try {
+      Path safeReportsDir = ProblemReportStore.resolveSafeTeamReportsDir(hubDir, logsDir, codeDir);
+      controller.configureProblemReportTarget(safeReportsDir, codeDir);
+    } catch (IllegalArgumentException cfgEx) {
+      notify.notify("WARN", "Problem Reports Folder", cfgEx.getMessage());
+    }
+    List<AttemptJournal.AttemptRecord> recovered =
+        controller.attemptJournal().reconcileInterruptedOnStartup();
+    if (!recovered.isEmpty()) {
+      notify.notify(
+          "WARN",
+          "Interrupted Attempt Recorded",
+          recovered.size()
+              + " prior attempt(s) ended before finishing and were saved as INTERRUPTED (not"
+              + " resumed).");
+    }
+    if (controller.pendingFmsRunCount() > 0) {
+      statusSink.onStatusChanged(controller.currentStatus(), controller.activeHost());
+    }
 
     DriveWatcher driveWatcher =
         new DriveWatcher(
@@ -297,6 +364,9 @@ public final class TrayUi {
             stateDir,
             DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
             controller::setBusySyncing);
+    if (cmd.hasFlag("--supervised-auto-apply")) {
+      driveWatcher.setApplyMode(DriveWatcher.ApplyMode.SUPERVISED_AUTO);
+    }
     controller.setDriveWatcher(driveWatcher);
 
     Nt4RobotStateClient ntClient =
@@ -313,6 +383,7 @@ public final class TrayUi {
             !robot.isAllowMissingHeartbeat());
     ntClient.setConnectionChangeListener(
         () -> controller.onNt4ConnectionChanged(ntClient.isConnected(), ntClient.connectedHost()));
+    ntClient.setActivityListener(controller::onNt4Activity);
     ntClient.start();
 
     Runtime.getRuntime()
@@ -320,8 +391,8 @@ public final class TrayUi {
             new Thread(
                 () -> {
                   ntClient.close();
-                  audio.close();
                   controller.close();
+                  audio.close();
                   instanceLock.close();
                 },
                 "fluxtray-shutdown-cleanup"));
@@ -333,8 +404,38 @@ public final class TrayUi {
           return t;
         });
 
+    Runnable confirmRestore =
+        () ->
+            runOnEdt(() -> {
+              if (TrayDialogs.confirmAction(
+                  "Restore Stable Code and Settings?",
+                  "Restore prev_stable.jar and locked deploy/configs and restart robot code (~5"
+                      + " s)?\n\n"
+                      + "Pending logs are backed up first. If backup fails during crash recovery,"
+                      + " restore continues with an evidence warning. Enabled/FMS lockouts stay"
+                      + " active.",
+                  true)) {
+                controller.submitManualRestoreStable();
+              }
+            });
+    Runnable openProblemReport =
+        () -> runOnEdt(() -> RobotStatusWindow.showProblemReportDialog(controller, hubDir));
+    runOnEdt(() ->
+        windowRef.set(
+            new RobotStatusWindow(controller, logFile, confirmRestore, openProblemReport)));
+
     scheduler.scheduleWithFixedDelay(
-        () -> controller.tick(clockMs.getAsLong()), 1L, 1L, TimeUnit.SECONDS);
+        () -> {
+          long now = clockMs.getAsLong();
+          controller.tick(now);
+          RobotStatusWindow win = windowRef.get();
+          if (win != null && win.isVisible()) {
+            runOnEdt(() -> win.refreshNow(now));
+          }
+        },
+        1L,
+        1L,
+        TimeUnit.SECONDS);
 
     boolean autoUpdateEnabled = FluxTrayMain.isAutoUpdateEnabled(cmd);
     Path runningJarPath = ReleaseVersionHelper.resolveRunningJarPath().orElse(null);
@@ -364,23 +465,56 @@ public final class TrayUi {
           TimeUnit.SECONDS);
     }
 
+    MenuItem openRobotItem = new MenuItem("Open Robot Window");
+    MenuItem reportProblemItem = new MenuItem("Report a Problem...");
     MenuItem checkCodeItem = new MenuItem("Check Robot Status");
     MenuItem pullLogsItem = new MenuItem("Pull Logs Now");
     Menu codeMenu =
-        buildCodeMenu(codeDir, hubDir, runningJarPath, controller, autoDeployPaused, notify);
+        buildCodeMenu(
+            codeDir,
+            hubDir,
+            stateDir,
+            runningJarPath,
+            controller,
+            autoDeployPaused,
+            cmd.hasFlag("--supervised-auto-apply"),
+            confirmRestore,
+            notify);
     Menu configMenu = new Menu("Config");
     AtomicReference<List<String>> cachedOverlays = new AtomicReference<>(List.of());
     AtomicReference<String> cachedOverlaysEmpty = new AtomicReference<>("(Click Refresh Overlays)");
     populateSwitchConfigMenu(configMenu, cachedOverlays, cachedOverlaysEmpty, codeDir, controller);
+    MenuItem restoreTopItem = new MenuItem("Restore Stable Code and Settings...");
     MenuItem openLogItem = new MenuItem("Open Log");
     MenuItem exitItem = new MenuItem("Exit FluxTray");
 
+    Runnable showRobotWindow =
+        () ->
+            runOnEdt(() -> {
+              RobotStatusWindow win = windowRef.get();
+              if (win != null) {
+                win.showWindow(clockMs.getAsLong());
+              }
+            });
+    openRobotItem.addActionListener(e -> showRobotWindow.run());
+    icon.addActionListener(e -> showRobotWindow.run());
+    reportProblemItem.addActionListener(e -> openProblemReport.run());
+    applyStagedItem.addActionListener(e ->
+        runOnEdt(() -> {
+          DriveWatcher.StagedChange sc = controller.stagedChange();
+          if (sc != null) {
+            RobotStatusWindow.showStagedChangeDialog(
+                sc, controller::submitConfirmStagedChange, controller::dismissStagedChange);
+          }
+        }));
+    restoreTopItem.addActionListener(e -> confirmRestore.run());
     checkCodeItem.addActionListener(e ->
         controller.submitRobotStatusCheck(status ->
             runOnEdt(() ->
                 TrayDialogs.showCopyableText(
                     "Robot Code Status", FluxTrayMain.formatStatusRecord(status)))));
     pullLogsItem.addActionListener(e -> controller.submitManualPull());
+    syncPendingItem.addActionListener(e -> controller.submitManualSyncPendingFms());
     openLogItem.addActionListener(e -> runOnEdt(() -> TrayDialogs.openLogFile(logFile)));
     exitItem.addActionListener(e -> {
       FluxTrayMain.appendTrayLog(logFile, "INFO", "FluxTray exiting by user request.");
@@ -388,13 +522,23 @@ public final class TrayUi {
       scheduler.shutdownNow();
       controller.close();
       audio.close();
+      RobotStatusWindow win = windowRef.get();
+      if (win != null) {
+        runOnEdt(win::dispose);
+      }
       removeTrayIconSynchronously(tray, icon);
       instanceLock.close();
       System.exit(0);
     });
 
-    menu.add(checkCodeItem);
+    menu.add(openRobotItem);
+    menu.add(applyStagedItem);
     menu.add(pullLogsItem);
+    menu.add(syncPendingItem);
+    menu.add(reportProblemItem);
+    menu.addSeparator();
+    menu.add(restoreTopItem);
+    menu.add(checkCodeItem);
     menu.add(codeMenu);
     menu.add(configMenu);
     menu.add(openLogItem);
@@ -415,6 +559,8 @@ public final class TrayUi {
             + codeDir
             + ", logsDir="
             + logsDir
+            + ", pendingFms="
+            + controller.pendingFmsRunCount()
             + ")");
     System.out.println("FluxTray running in system tray (log: " + logFile + ").");
   }
@@ -422,11 +568,14 @@ public final class TrayUi {
   private static Menu buildCodeMenu(
       Path codeDir,
       Path hubDir,
+      Path stateDir,
       Path runningJarPath,
       TrayController controller,
       AtomicBoolean autoDeployPaused,
+      boolean initialSupervisedAuto,
+      Runnable confirmRestore,
       DriveWatcher.NotificationSink notify) {
-    Menu codeMenu = new Menu("Code");
+    Menu codeMenu = new Menu("Code (Advanced)");
     Path browseDir =
         (runningJarPath != null && runningJarPath.getParent() != null)
             ? runningJarPath.getParent()
@@ -453,14 +602,37 @@ public final class TrayUi {
     Menu rollbackMenu = new Menu("Rollback");
     populateRollbackMenu(rollbackMenu, List.of(), "(Click Refresh Slots)", controller);
 
-    MenuItem restoreItem = new MenuItem("Restore STABLE");
-    restoreItem.addActionListener(e -> controller.submitManualRestoreStable());
+    MenuItem restoreItem = new MenuItem("Restore STABLE...");
+    restoreItem.addActionListener(e -> confirmRestore.run());
 
-    CheckboxMenuItem pauseItem = new CheckboxMenuItem("Pause Auto-Deploy", false);
+    CheckboxMenuItem pauseItem = new CheckboxMenuItem("Pause Update Checking", false);
     pauseItem.addItemListener(e -> {
       boolean paused = e.getStateChange() == ItemEvent.SELECTED;
       autoDeployPaused.set(paused);
       controller.setAutoDeployPaused(paused);
+    });
+
+    CheckboxMenuItem autoApplyItem =
+        new CheckboxMenuItem("Supervised Auto-Apply (Practice Only)", initialSupervisedAuto);
+    autoApplyItem.addItemListener(e -> {
+      boolean wantAuto = e.getStateChange() == ItemEvent.SELECTED;
+      if (wantAuto) {
+        runOnEdt(() -> {
+          if (TrayDialogs.confirmAction(
+              "Enable Supervised Auto-Apply?",
+              "Apply validated drops from code/ automatically during supervised practice?"
+                  + "\n\nEmpty or partially synced folders still never apply or restore, and"
+                  + " failed backups still hold changes. Leave OFF for mentor-free practice.",
+              true)) {
+            controller.setDriveApplyMode(DriveWatcher.ApplyMode.SUPERVISED_AUTO);
+          } else {
+            autoApplyItem.setState(false);
+            controller.setDriveApplyMode(DriveWatcher.ApplyMode.STAGE_CONFIRM);
+          }
+        });
+      } else {
+        controller.setDriveApplyMode(DriveWatcher.ApplyMode.STAGE_CONFIRM);
+      }
     });
 
     MenuItem initItem = new MenuItem("Initialize Robot...");
@@ -472,7 +644,13 @@ public final class TrayUi {
                 autoDeployPaused.set(true);
                 pauseItem.setState(true);
                 controller.setAutoDeployPaused(true);
-                handleInitializeRobot(runningJarPath, controller.robotPlatform(), input, notify);
+                handleInitializeRobot(
+                    runningJarPath,
+                    controller.robotPlatform(),
+                    stateDir,
+                    controller.attemptJournal(),
+                    input,
+                    notify);
               });
         }));
 
@@ -483,12 +661,15 @@ public final class TrayUi {
     codeMenu.addSeparator();
     codeMenu.add(initItem);
     codeMenu.add(pauseItem);
+    codeMenu.add(autoApplyItem);
     return codeMenu;
   }
 
   private static void handleInitializeRobot(
       Path runningJarPath,
       String platform,
+      Path stateDir,
+      AttemptJournal journal,
       TrayDialogs.BootstrapInput input,
       DriveWatcher.NotificationSink notify) {
     Path displayJar = runningJarPath != null ? runningJarPath : Path.of("FluxTray.jar");
@@ -496,7 +677,12 @@ public final class TrayUi {
     try {
       if (TrayBootstrapConsole.isWindows() && runningJarPath != null) {
         TrayBootstrapConsole.launchInWindowsConsole(
-            runningJarPath, input.robotId(), input.host(), platform, input.stablePackageZip());
+            runningJarPath,
+            input.robotId(),
+            input.host(),
+            platform,
+            input.stablePackageZip(),
+            stateDir);
         notify.notify(
             "INFO",
             "Initialize Robot",
@@ -504,7 +690,7 @@ public final class TrayUi {
                 + input.robotId()
                 + " ("
                 + input.host()
-                + "). Auto-deploy paused; uncheck Pause Auto-Deploy when done.");
+                + "). Update checking paused; uncheck Pause Update Checking when done.");
         return;
       }
       String cmd =
@@ -519,6 +705,18 @@ public final class TrayUi {
           "Initialize Robot — Run in Terminal",
           "Run this command in a terminal so SSH can prompt for a password:\n\n" + cmd + "\n");
     } catch (Exception ex) {
+      if (journal != null) {
+        AttemptJournal.AttemptHandle failed =
+            journal.startAttempt(
+                AttemptJournal.AttemptKind.INITIALIZE,
+                input.robotId(),
+                platform,
+                input.stablePackageZip() != null
+                    ? input.stablePackageZip().getFileName().toString()
+                    : "",
+                "Launch Initialize Robot console");
+        failed.finish(AttemptJournal.AttemptResult.FAILED, "LAUNCH_ERROR", ex.getMessage());
+      }
       notify.notify("ERROR", "Initialize Robot Failed", ex.getMessage());
     }
   }

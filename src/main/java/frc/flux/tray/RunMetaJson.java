@@ -6,8 +6,10 @@ import frc.lib.fluxfig.FluxFig;
 import frc.lib.fluxfig.FluxJson;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -35,81 +37,95 @@ public final class RunMetaJson {
       String gitShaSource,
       String configChannelSource,
       String configPresetSource,
-      String loopPeriodMsSource) {
+      String loopPeriodMsSource,
+      long windowStartEpochMs,
+      long windowEndEpochMs,
+      long capturedAtEpochMs) {
 
     public String toJson() {
-      return "{\n"
-          + "  \"runId\": "
-          + FluxJson.quote(runId)
-          + ",\n"
-          + "  \"robotId\": "
-          + FluxJson.quote(contract.robotId())
-          + ",\n"
-          + "  \"profile\": "
-          + FluxJson.quote(contract.profile())
-          + ",\n"
-          + "  \""
-          + FluxContracts.CONFIG_SHA256_KEY
-          + "\": "
-          + FluxJson.quote(contract.configSha256())
-          + ",\n"
-          + "  \"gitSha\": "
-          + FluxJson.quote(contract.gitSha())
-          + ",\n"
-          + "  \"configChannel\": "
-          + FluxJson.quote(contract.configChannel())
-          + ",\n"
-          + "  \"configPreset\": "
-          + FluxJson.quote(contract.configPreset())
-          + ",\n"
-          + "  \"loopPeriodMs\": "
-          + contract.loopPeriodMs()
-          + ",\n"
-          + "  \"batteryId\": "
-          + FluxJson.quote(contract.batteryId())
-          + ",\n"
-          + "  \"namedBattery\": "
-          + FluxJson.quote(contract.namedBattery())
-          + ",\n"
-          + "  \"watchVerdict\": "
-          + FluxJson.quote(contract.watchVerdict())
-          + ",\n"
-          + "  \"watchAlertCount\": "
-          + watchAlertCount
-          + ",\n"
-          + "  \"bootTimestampIso\": "
-          + FluxJson.quote(bootTimestampIso != null ? bootTimestampIso : "")
-          + ",\n"
-          + "  \"isFmsMatch\": "
-          + isFmsMatch
-          + ",\n"
-          + "  \"syncStatus\": "
-          + FluxJson.quote(syncStatus)
-          + ",\n"
-          + "  \"source\": "
-          + FluxJson.quote(contract.source())
-          + ",\n"
-          + "  \"robotIdSource\": "
-          + FluxJson.quote(contract.robotIdSource())
-          + ",\n"
-          + "  \"profileSource\": "
-          + FluxJson.quote(profileSource)
-          + ",\n"
-          + "  \"configSha256Source\": "
-          + FluxJson.quote(configSha256Source)
-          + ",\n"
-          + "  \"gitShaSource\": "
-          + FluxJson.quote(gitShaSource)
-          + ",\n"
-          + "  \"configChannelSource\": "
-          + FluxJson.quote(configChannelSource)
-          + ",\n"
-          + "  \"configPresetSource\": "
-          + FluxJson.quote(configPresetSource)
-          + ",\n"
-          + "  \"loopPeriodMsSource\": "
-          + FluxJson.quote(loopPeriodMsSource)
-          + "\n}\n";
+      StringBuilder sb = new StringBuilder(512);
+      sb.append("{\n")
+          .append("  \"runId\": ")
+          .append(FluxJson.quote(runId))
+          .append(",\n")
+          .append("  \"robotId\": ")
+          .append(FluxJson.quote(contract.robotId()))
+          .append(",\n")
+          .append("  \"profile\": ")
+          .append(FluxJson.quote(contract.profile()))
+          .append(",\n")
+          .append("  \"")
+          .append(FluxContracts.CONFIG_SHA256_KEY)
+          .append("\": ")
+          .append(FluxJson.quote(contract.configSha256()))
+          .append(",\n")
+          .append("  \"gitSha\": ")
+          .append(FluxJson.quote(contract.gitSha()))
+          .append(",\n")
+          .append("  \"configChannel\": ")
+          .append(FluxJson.quote(contract.configChannel()))
+          .append(",\n")
+          .append("  \"configPreset\": ")
+          .append(FluxJson.quote(contract.configPreset()))
+          .append(",\n")
+          .append("  \"loopPeriodMs\": ")
+          .append(contract.loopPeriodMs())
+          .append(",\n")
+          .append("  \"batteryId\": ")
+          .append(FluxJson.quote(contract.batteryId()))
+          .append(",\n")
+          .append("  \"namedBattery\": ")
+          .append(FluxJson.quote(contract.namedBattery()))
+          .append(",\n")
+          .append("  \"watchVerdict\": ")
+          .append(FluxJson.quote(contract.watchVerdict()))
+          .append(",\n")
+          .append("  \"watchAlertCount\": ")
+          .append(watchAlertCount)
+          .append(",\n")
+          .append("  \"bootTimestampIso\": ")
+          .append(FluxJson.quote(bootTimestampIso != null ? bootTimestampIso : ""))
+          .append(",\n")
+          .append("  \"isFmsMatch\": ")
+          .append(isFmsMatch)
+          .append(",\n")
+          .append("  \"syncStatus\": ")
+          .append(FluxJson.quote(syncStatus))
+          .append(",\n");
+      if (windowStartEpochMs > 0L) {
+        sb.append("  \"windowStartEpochMs\": ").append(windowStartEpochMs).append(",\n");
+      }
+      if (windowEndEpochMs > 0L) {
+        sb.append("  \"windowEndEpochMs\": ").append(windowEndEpochMs).append(",\n");
+      }
+      if (capturedAtEpochMs > 0L) {
+        sb.append("  \"capturedAtEpochMs\": ").append(capturedAtEpochMs).append(",\n");
+      }
+      sb.append("  \"source\": ")
+          .append(FluxJson.quote(contract.source()))
+          .append(",\n")
+          .append("  \"robotIdSource\": ")
+          .append(FluxJson.quote(contract.robotIdSource()))
+          .append(",\n")
+          .append("  \"profileSource\": ")
+          .append(FluxJson.quote(profileSource))
+          .append(",\n")
+          .append("  \"configSha256Source\": ")
+          .append(FluxJson.quote(configSha256Source))
+          .append(",\n")
+          .append("  \"gitShaSource\": ")
+          .append(FluxJson.quote(gitShaSource))
+          .append(",\n")
+          .append("  \"configChannelSource\": ")
+          .append(FluxJson.quote(configChannelSource))
+          .append(",\n")
+          .append("  \"configPresetSource\": ")
+          .append(FluxJson.quote(configPresetSource))
+          .append(",\n")
+          .append("  \"loopPeriodMsSource\": ")
+          .append(FluxJson.quote(loopPeriodMsSource))
+          .append("\n}\n");
+      return sb.toString();
     }
   }
 
@@ -165,6 +181,39 @@ public final class RunMetaJson {
       String syncStatus,
       int watchAlertCount,
       String watchVerdict) {
+    return buildTrayRunMetadata(
+        runId,
+        explicitRobotName,
+        explicitGitSha,
+        explicitConfigSha,
+        robotMeta,
+        priorTrayMeta,
+        robot,
+        isFmsMatch,
+        syncStatus,
+        watchAlertCount,
+        watchVerdict,
+        0L,
+        0L,
+        0L);
+  }
+
+  /** Builds provenance-tagged metadata including optional run-window and capture epoch stamps. */
+  public static TrayRunMetadata buildTrayRunMetadata(
+      String runId,
+      String explicitRobotName,
+      String explicitGitSha,
+      String explicitConfigSha,
+      Map<String, String> robotMeta,
+      Map<String, String> priorTrayMeta,
+      RobotFileOps robot,
+      boolean isFmsMatch,
+      String syncStatus,
+      int watchAlertCount,
+      String watchVerdict,
+      long windowStartEpochMs,
+      long windowEndEpochMs,
+      long capturedAtEpochMs) {
     Map<String, String> rMeta = robotMeta != null ? robotMeta : Map.of();
     Map<String, String> pMeta = priorTrayMeta != null ? priorTrayMeta : Map.of();
 
@@ -314,6 +363,18 @@ public final class RunMetaJson {
             effectiveVerdict,
             overallSource,
             robotIdSource);
+    long effectiveStart =
+        windowStartEpochMs > 0L
+            ? windowStartEpochMs
+            : FluxJson.optionalLong(pMeta, "windowStartEpochMs", 0L);
+    long effectiveEnd =
+        windowEndEpochMs > 0L
+            ? windowEndEpochMs
+            : FluxJson.optionalLong(pMeta, "windowEndEpochMs", 0L);
+    long effectiveCaptured =
+        capturedAtEpochMs > 0L
+            ? capturedAtEpochMs
+            : FluxJson.optionalLong(pMeta, "capturedAtEpochMs", 0L);
     return new TrayRunMetadata(
         contract,
         runId,
@@ -326,14 +387,28 @@ public final class RunMetaJson {
         gitShaSource,
         channelSource,
         presetSource,
-        loopPeriodMsSource);
+        loopPeriodMsSource,
+        effectiveStart,
+        effectiveEnd,
+        effectiveCaptured);
   }
 
-  /** Writes {@link FluxContracts#TRAY_RUN_META_FILENAME} inside {@code runDir}. */
+  /** Atomically writes {@link FluxContracts#TRAY_RUN_META_FILENAME} inside {@code runDir}. */
   public static Path writeTrayRunMeta(Path runDir, TrayRunMetadata metadata) throws IOException {
+    Files.createDirectories(runDir);
     Path out = runDir.resolve(FluxContracts.TRAY_RUN_META_FILENAME);
-    Files.writeString(out, metadata.toJson(), StandardCharsets.UTF_8);
-    return out;
+    Path tmp = runDir.resolve(FluxContracts.TRAY_RUN_META_FILENAME + ".tmp");
+    try {
+      Files.writeString(tmp, metadata.toJson(), StandardCharsets.UTF_8);
+      try {
+        Files.move(tmp, out, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+      } catch (AtomicMoveNotSupportedException e) {
+        Files.move(tmp, out, StandardCopyOption.REPLACE_EXISTING);
+      }
+      return out;
+    } finally {
+      Files.deleteIfExists(tmp);
+    }
   }
 
   private static String nonBlank(String s) {

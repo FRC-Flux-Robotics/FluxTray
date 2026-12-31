@@ -55,6 +55,17 @@ public final class PackageDeployer {
     }
   }
 
+  /** Raised when backing up the robot's current code or config fails before a routine change. */
+  public static final class BackupFailedException extends IOException {
+    public BackupFailedException(String message) {
+      super(message);
+    }
+
+    public BackupFailedException(String message, Throwable cause) {
+      super(message, cause);
+    }
+  }
+
   /** Permanent package-validation verdict (distinct from transient local/Drive I/O failures). */
   public static class PackageValidationException extends IllegalStateException {
     public PackageValidationException(String message) {
@@ -579,21 +590,57 @@ public final class PackageDeployer {
 
   private static void rotateRollbackRing(RobotFileOps robot, String activeJarTarget)
       throws IOException {
-    for (int i = ROLLBACK_RING_SLOTS - 1; i >= 1; i--) {
-      String srcJar = "jars/prev_" + i + ".jar";
-      String dstJar = "jars/prev_" + (i + 1) + ".jar";
-      if (robot.remoteFileExists(srcJar)) {
-        robot.copyRemoteFile(srcJar, dstJar);
+    try {
+      for (int i = ROLLBACK_RING_SLOTS - 1; i >= 1; i--) {
+        String srcJar = "jars/prev_" + i + ".jar";
+        String dstJar = "jars/prev_" + (i + 1) + ".jar";
+        if (robot.remoteFileExists(srcJar) && !robot.copyRemoteFile(srcJar, dstJar)) {
+          throw new BackupFailedException(
+              "Backup failed rotating " + srcJar + " to " + dstJar + "; no live files changed.");
+        }
+        String srcDeploy = "jars/prev_" + i + "_deploy";
+        String dstDeploy = "jars/prev_" + (i + 1) + "_deploy";
+        if (robot.remoteFileExists(srcDeploy + "/configs/parameters.csv")
+            || robot.remoteFileExists(srcDeploy + "/" + FluxContracts.DEPLOY_STAMP_FILENAME)) {
+          if (!robot.copyRemoteDirectory(srcDeploy, dstDeploy)) {
+            throw new BackupFailedException(
+                "Backup failed rotating "
+                    + srcDeploy
+                    + " to "
+                    + dstDeploy
+                    + "; no live files changed.");
+          }
+        } else {
+          robot.copyRemoteDirectory(srcDeploy, dstDeploy);
+        }
       }
-      robot.copyRemoteDirectory("jars/prev_" + i + "_deploy", "jars/prev_" + (i + 1) + "_deploy");
+      if (robot.remoteFileExists(activeJarTarget)
+          && !robot.copyRemoteFile(activeJarTarget, "jars/prev_1.jar")) {
+        throw new BackupFailedException(
+            "Backup failed saving "
+                + activeJarTarget
+                + " to jars/prev_1.jar; no live files changed.");
+      }
+      boolean hasLiveDeploy =
+          robot.remoteFileExists("deploy/configs/parameters.csv")
+              || robot.remoteFileExists(REMOTE_DEPLOY_STAMP_PATH);
+      if (hasLiveDeploy) {
+        if (!robot.copyRemoteDirectory("deploy", "jars/prev_1_deploy")) {
+          throw new BackupFailedException(
+              "Backup failed saving deploy/ to jars/prev_1_deploy; no live files changed.");
+        }
+      } else {
+        robot.copyRemoteDirectory("deploy", "jars/prev_1_deploy");
+      }
+    } catch (BackupFailedException bfe) {
+      throw bfe;
+    } catch (IOException ioEx) {
+      throw new BackupFailedException(
+          "Backup before write failed (" + ioEx.getMessage() + "); no live files changed.", ioEx);
     }
-    if (robot.remoteFileExists(activeJarTarget)) {
-      robot.copyRemoteFile(activeJarTarget, "jars/prev_1.jar");
-    }
-    robot.copyRemoteDirectory("deploy", "jars/prev_1_deploy");
   }
 
-  private static List<String> detectPackageVsLiveConfigDiffs(Path pkgConfigsDir, RobotFileOps robot)
+  static List<String> detectPackageVsLiveConfigDiffs(Path pkgConfigsDir, RobotFileOps robot)
       throws IOException {
     if (!Files.isDirectory(pkgConfigsDir)
         || !robot.remoteFileExists("deploy/configs/parameters.csv")) {

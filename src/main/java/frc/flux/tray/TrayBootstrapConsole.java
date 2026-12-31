@@ -28,6 +28,17 @@ final class TrayBootstrapConsole {
   /** Builds validated {@code FluxTray.jar --bootstrap-roborio ...} arguments without executing. */
   static List<String> buildBootstrapArgs(
       Path jarPath, String robotId, String host, String platform, Path stablePackageZip) {
+    return buildBootstrapArgs(jarPath, robotId, host, platform, stablePackageZip, null);
+  }
+
+  /** Builds validated bootstrap args, optionally forwarding {@code --state-dir} for journaling. */
+  static List<String> buildBootstrapArgs(
+      Path jarPath,
+      String robotId,
+      String host,
+      String platform,
+      Path stablePackageZip,
+      Path stateDir) {
     Objects.requireNonNull(jarPath, "jarPath must not be null");
     String normalizedId = RobotBootstrapper.normalizeAndValidateRobotId(robotId);
     List<String> args = new ArrayList<>();
@@ -47,6 +58,10 @@ final class TrayBootstrapConsole {
     if (stablePackageZip != null && !stablePackageZip.toString().isBlank()) {
       args.add("--package");
       args.add(stablePackageZip.toAbsolutePath().toString());
+    }
+    if (stateDir != null && !stateDir.toString().isBlank()) {
+      args.add("--state-dir");
+      args.add(stateDir.toAbsolutePath().toString());
     }
     return List.copyOf(args);
   }
@@ -97,9 +112,20 @@ final class TrayBootstrapConsole {
         + "start \"FLUX 10413 Initialize Robot\" cmd.exe /d /k call \"run-bootstrap.cmd\"\r\n";
   }
 
-  /** Opens a new visible Windows Command Prompt running {@code --bootstrap-roborio}. */
   static Process launchInWindowsConsole(
       Path jarPath, String robotId, String host, String platform, Path stablePackageZip)
+      throws IOException {
+    return launchInWindowsConsole(jarPath, robotId, host, platform, stablePackageZip, null);
+  }
+
+  /** Opens a new visible Windows Command Prompt running {@code --bootstrap-roborio}. */
+  static Process launchInWindowsConsole(
+      Path jarPath,
+      String robotId,
+      String host,
+      String platform,
+      Path stablePackageZip,
+      Path stateDir)
       throws IOException {
     if (!isWindows()) {
       throw new UnsupportedOperationException("Visible console launch is only wired for Windows.");
@@ -108,7 +134,8 @@ final class TrayBootstrapConsole {
       throw new IOException("STABLE package not found: " + stablePackageZip);
     }
     Path javaExe = UpdateSwapLauncher.resolveJavaExecutable(false);
-    List<String> args = buildBootstrapArgs(jarPath, robotId, host, platform, stablePackageZip);
+    List<String> args =
+        buildBootstrapArgs(jarPath, robotId, host, platform, stablePackageZip, stateDir);
     Path tempDir = Files.createTempDirectory("fluxtray-init-");
     Path runScript = tempDir.resolve("run-bootstrap.cmd");
     Path launchScript = tempDir.resolve("launch-bootstrap.cmd");

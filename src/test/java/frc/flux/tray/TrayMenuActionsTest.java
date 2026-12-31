@@ -439,7 +439,19 @@ final class TrayMenuActionsTest {
   }
 
   static void testHeadlessFilesHaveNoGuiImports() throws Exception {
-    for (String name : List.of("TrayController.java", "TrayBootstrapConsole.java")) {
+    for (String name :
+        List.of(
+            "TrayController.java",
+            "TrayBootstrapConsole.java",
+            "FmsPitSync.java",
+            "RunPullPipeline.java",
+            "LocalFileSupport.java",
+            "AttemptJournal.java",
+            "ProblemReportStore.java",
+            "RunReceiptStore.java",
+            "PostRestartVerifier.java",
+            "DriveWatcher.java",
+            "DriveWatcherApplyStep.java")) {
       Path file = Path.of("src/main/java/frc/flux/tray/" + name);
       String text = Files.readString(file, StandardCharsets.UTF_8);
       assertTrue(

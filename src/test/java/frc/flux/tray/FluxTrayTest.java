@@ -173,7 +173,19 @@ public final class FluxTrayTest {
               TrayMenuActionsTest::testWindowsSshQuotingAndHeartbeatMarkerValidation,
               TrayMenuActionsTest::testAtomicDirectorySwapHandlesUnremovableBackupDir,
               TrayMenuActionsTest::testBootstrapEmitsOrderedProgressSteps,
-              TrayMenuActionsTest::testSetupScriptBroadensPhoenixTunerXDetection);
+              TrayMenuActionsTest::testSetupScriptBroadensPhoenixTunerXDetection,
+              FmsPitSyncTest::testFmsLockoutStateMachineAutoTeleopDisconnectAndIdle,
+              FmsPitSyncTest::testFieldCaptureSpoolsAudioUsesStateDirAndRejectsTraversal,
+              FmsPitSyncTest::testPitSyncMatchesByTimestampIsolatesRunsAndPreservesPending,
+              FmsPitSyncTest::testPitSyncKeepsPendingWhenZipPublishFailsAndHonorsLogsDirCli,
+              FmsPitSyncTest::testTrayControllerAutoCaptureAutoSyncPriorityBackoffAndLockout,
+              TrayP0UsabilityTest::testAttemptJournalLifecycleSanitizationCrashRecoveryAndFullDisk,
+              TrayP0UsabilityTest::testProblemReportStoreSanitizationQueueCopyVerifyDedupAndUsb,
+              TrayP0UsabilityTest::testTruthfulStatusLabelsDebriefAndPersistentDisconnectReceipt,
+              TrayP0UsabilityTest
+                  ::testDriveWatcherStagedDefaultPartialEmptyBackupHoldAndPostRestartVerify,
+              TrayP0UsabilityTest
+                  ::testFmsPitSyncTiedTimestampsIdentityMatchEvidenceVerifyAndZeroDup);
       int ran = 0;
       for (RunnableTest suite : suites) {
         suite.run();
@@ -922,6 +934,7 @@ public final class FluxTrayTest {
             stateDir,
             DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
             null);
+    watcher.setApplyMode(DriveWatcher.ApplyMode.SUPERVISED_AUTO);
 
     // Seed a valid STABLE roboRIO package into code/.
     Path cfgDir = createSampleFluxFigConfigs(temp.resolve("pkg-cfg"), "Drivetrain", 60.0);
@@ -1035,23 +1048,25 @@ public final class FluxTrayTest {
     assertEquals(
         restartsBeforeBadCfg, rioServer.restartCount(), "Robot untouched on invalid config");
 
-    // Emptying code/ (both .fluxpkg.zip and code/configs/*.csv removed) waits >= 25 s debounce.
+    // TRAY-UX-04: Emptying code/ must NOT auto-restore; emits a single WARN and keeps robot
+    // untouched.
     Files.delete(codeDir.resolve("STABLE_v2027.2.0_roborio-2026_fluxpkg.zip"));
     deleteCsvsInDir(badConfigsDir);
-    assertEquals(ActionType.NONE, watcher.pollOnce(nowMs + 4_000L).action(), "Empty poll 1 waits");
+    assertEquals(ActionType.NONE, watcher.pollOnce(nowMs + 4_000L).action(), "Empty poll 1 idle");
     assertEquals(
         ActionType.NONE,
         watcher.pollOnce(nowMs + 10_000L).action(),
-        "Empty poll at +6s still waits inside 25s debounce");
+        "Empty poll at +6s does not restore");
     PollOutcome restoreOutcome = watcher.pollOnce(nowMs + 30_000L);
     assertEquals(
-        ActionType.RESTORED_STABLE,
-        restoreOutcome.action(),
-        "Emptying code/ restores prev_stable after >= 25s debounce and restarts robot");
+        ActionType.NONE, restoreOutcome.action(), "Emptying code/ never auto-restores prev_stable");
     assertEquals(
-        restartsBeforeBadCfg + 1,
+        restartsBeforeBadCfg,
         rioServer.restartCount(),
-        "Robot restarted on empty-code restore");
+        "Robot not restarted on empty code/ folder");
+    assertTrue(
+        toasts.stream().anyMatch(t -> t.startsWith("WARN:FluxTray Code Folder Empty:")),
+        "Single WARN emitted when code/ goes empty");
 
     // Tray icon colors & persistent fluxtray.log check.
     BufferedImage green = TrayUi.createStatusIcon(TrayController.TrayStatus.READY);
@@ -2131,6 +2146,7 @@ public final class FluxTrayTest {
               stateDir,
               DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
               coordinator::setBusySyncing);
+      watcher.setApplyMode(DriveWatcher.ApplyMode.SUPERVISED_AUTO);
       coordinator.setDriveWatcher(watcher);
 
       // Idle Drive poll must NEVER flip busySyncing to true (no Yellow strobe).
@@ -2475,6 +2491,7 @@ public final class FluxTrayTest {
             stateDir,
             DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
             null);
+    watcher1.setApplyMode(DriveWatcher.ApplyMode.SUPERVISED_AUTO);
 
     long t = 1_763_650_000_000L;
     assertEquals(ActionType.NONE, watcher1.pollOnce(t).action(), "Poll 1 stabilizes");
@@ -2498,6 +2515,7 @@ public final class FluxTrayTest {
             stateDir,
             DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
             null);
+    watcher2.setApplyMode(DriveWatcher.ApplyMode.SUPERVISED_AUTO);
     for (int i = 0; i < 4; i++) {
       assertEquals(
           ActionType.NONE,
@@ -2537,6 +2555,7 @@ public final class FluxTrayTest {
             stateDir,
             DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
             null);
+    watcher3.setApplyMode(DriveWatcher.ApplyMode.SUPERVISED_AUTO);
     watcher3.pollOnce(t + 30_000L);
     watcher3.pollOnce(t + 31_000L);
     assertTrue(
@@ -2565,25 +2584,21 @@ public final class FluxTrayTest {
         ActionType.NONE, watcher3.pollOnce(t + 42_000L).action(), "Partial config latched");
     assertEquals(1, toasts3.size(), "No toast spam on latched partial config");
 
-    // Emptying code/ (both ZIPs and code/configs/*.csv) waits full >= 25 s debounce before Restore
-    // STABLE.
+    // TRAY-UX-04: Emptying code/ must never auto-restore prev_stable.
     Files.deleteIfExists(corruptPkg);
     Files.deleteIfExists(validPkg);
     deleteCsvsInDir(partialConfigs);
-    assertEquals(
-        ActionType.NONE, watcher3.pollOnce(t + 50_000L).action(), "Empty poll at +0s waits");
-    assertEquals(
-        ActionType.NONE, watcher3.pollOnce(t + 52_000L).action(), "Empty poll at +2s waits");
-    assertEquals(
-        ActionType.NONE, watcher3.pollOnce(t + 70_000L).action(), "Empty poll at +20s waits");
-    assertEquals(1, rioServer.restartCount(), "No accidental Restore STABLE before 25s debounce");
+    assertEquals(ActionType.NONE, watcher3.pollOnce(t + 50_000L).action(), "Empty poll at +0s");
+    assertEquals(ActionType.NONE, watcher3.pollOnce(t + 52_000L).action(), "Empty poll at +2s");
+    assertEquals(ActionType.NONE, watcher3.pollOnce(t + 70_000L).action(), "Empty poll at +20s");
     PollOutcome restored = watcher3.pollOnce(t + 75_000L);
     assertEquals(
-        ActionType.RESTORED_STABLE,
-        restored.action(),
-        "Empty code/ triggers Restore STABLE after >= 25s debounce");
+        ActionType.NONE, restored.action(), "Empty code/ never triggers automatic Restore STABLE");
+    assertEquals(1, rioServer.restartCount(), "Robot not restarted when code/ is emptied");
     assertEquals(
-        2, rioServer.restartCount(), "Robot restarted after 25s empty-code Restore STABLE");
+        1L,
+        toasts3.stream().filter(m -> m.startsWith("WARN:FluxTray Code Folder Empty:")).count(),
+        "Strictly 1 empty-folder WARN toast emitted");
     audio.close();
   }
 
@@ -3995,6 +4010,7 @@ public final class FluxTrayTest {
             stateDir,
             DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
             null);
+    watcher.setApplyMode(DriveWatcher.ApplyMode.SUPERVISED_AUTO);
 
     long baseMs = 1_763_660_000_000L;
     for (int i = 0; i < 20; i++) {
@@ -4195,18 +4211,32 @@ public final class FluxTrayTest {
             stateDir,
             DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
             null);
+    watcher.setApplyMode(DriveWatcher.ApplyMode.SUPERVISED_AUTO);
 
+    // TRAY-UX-04: Routine deploy MUST hold on failed pre-deploy log backup without touching robot.
     long baseMs = 1_763_660_100_000L;
     watcher.pollOnce(baseMs);
-    PollOutcome deployed = watcher.pollOnce(baseMs + 1_000L);
+    PollOutcome held = watcher.pollOnce(baseMs + 1_000L);
+    assertEquals(
+        ActionType.HELD_BACKUP_FAILED,
+        held.action(),
+        "Routine package deploy must hold when pre-deploy log backup hits IOException");
+    assertEquals(0, rioServer.restartCount(), "Live robot untouched when backup fails");
+    assertTrue(
+        notifications.stream().anyMatch(n -> n.contains("Backup Failed")),
+        "Backup failure notification must be emitted");
+
+    // Once downloads succeed, deploy passes and seeds prev_stable.jar for crash recovery check.
+    failDownloadIo.set(false);
+    PollOutcome deployed = watcher.pollOnce(baseMs + 5_000L);
     assertEquals(
         ActionType.DEPLOYED_PACKAGE,
         deployed.action(),
-        "Package deploy must still succeed when pre-deploy log pull hits IOException");
-    assertTrue(
-        notifications.stream().anyMatch(n -> n.contains("Pre-Deploy Log Pull Skipped")),
-        "Warning toast must be emitted when pre-deploy log pull is skipped");
+        "Package deploy succeeds once pre-deploy log backup recovers");
 
+    // Deliberate Restore STABLE still proceeds on failed log pull with an evidence warning.
+    rioServer.seedSimulatedMatchLogs("2026-11-21_12-05-00", "FUEL", "cafebabe");
+    failDownloadIo.set(true);
     int restartsBeforeRestore = rioServer.restartCount();
     try (TrayController coord =
         new TrayController(
@@ -4229,8 +4259,10 @@ public final class FluxTrayTest {
         "Manual Restore STABLE must still restore prev_stable and restart despite log pull"
             + " IOException");
     assertTrue(
-        notifications.stream().anyMatch(n -> n.contains("Pre-Restore Log Pull Skipped")),
-        "Warning toast must be emitted when pre-restore log pull is skipped");
+        notifications.stream()
+            .anyMatch(
+                n -> n.contains("Pre-Restore Log Pull Skipped") && n.contains("EVIDENCE WARNING")),
+        "Evidence warning toast must be emitted when pre-restore log pull is skipped");
 
     failDownloadIo.set(false);
     failListLockout.set(true);
@@ -4241,10 +4273,10 @@ public final class FluxTrayTest {
             "STABLE_fix2", "roborio-2026", "STABLE", "abc9999", false, cfgSha, "boris"),
         jar,
         cfg);
-    watcher.pollOnce(baseMs + 3_000L);
+    watcher.pollOnce(baseMs + 10_000L);
     boolean lockoutAborted = false;
     try {
-      watcher.pollOnce(baseMs + 4_000L);
+      watcher.pollOnce(baseMs + 11_000L);
     } catch (IllegalStateException expected) {
       lockoutAborted = expected.getMessage().contains("LOCKOUT");
     }
@@ -4355,6 +4387,7 @@ public final class FluxTrayTest {
             stateDir,
             DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
             null);
+    watcher.setApplyMode(DriveWatcher.ApplyMode.SUPERVISED_AUTO);
 
     long t = 1_763_670_000_000L;
     for (int i = 0; i < 6; i++) {
@@ -4401,6 +4434,7 @@ public final class FluxTrayTest {
             stateDir,
             DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
             null);
+    rebootedWatcher.setApplyMode(DriveWatcher.ApplyMode.SUPERVISED_AUTO);
     assertEquals(
         ActionType.NONE,
         rebootedWatcher.pollOnce(t + 20_000L).action(),
@@ -4439,12 +4473,12 @@ public final class FluxTrayTest {
     assertEquals(
         ActionType.NONE,
         rebootedWatcher.pollOnce(t + 40_000L).action(),
-        "Empty code/ starts debounce for FUEL");
+        "Empty code/ stays idle for FUEL");
     assertEquals(
-        ActionType.RESTORED_STABLE,
+        ActionType.NONE,
         rebootedWatcher.pollOnce(t + 66_000L).action(),
-        "FUEL restores STABLE after 25 s empty-code debounce");
-    assertEquals(3, fuel.restartCount(), "FUEL restarted after Restore STABLE");
+        "FUEL never auto-restores on empty code/");
+    assertEquals(2, fuel.restartCount(), "FUEL restart count unchanged on empty code/");
 
     rebootedWatcher.onRobotDisconnected();
     activeRobot.set(coral);
@@ -4452,12 +4486,12 @@ public final class FluxTrayTest {
     assertEquals(
         ActionType.NONE,
         rebootedWatcher.pollOnce(t + 70_000L).action(),
-        "Empty code/ starts debounce for CORAL");
+        "Empty code/ stays idle for CORAL");
     assertEquals(
-        ActionType.RESTORED_STABLE,
+        ActionType.NONE,
         rebootedWatcher.pollOnce(t + 96_000L).action(),
-        "CORAL also restores STABLE independently");
-    assertEquals(3, coral.restartCount(), "CORAL restarted after Restore STABLE");
+        "CORAL never auto-restores on empty code/");
+    assertEquals(2, coral.restartCount(), "CORAL restart count unchanged on empty code/");
 
     rebootedWatcher.onRobotDisconnected();
     activeRobot.set(chassis3);
@@ -4565,6 +4599,7 @@ public final class FluxTrayTest {
             stateDir,
             DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
             null);
+    watcher.setApplyMode(DriveWatcher.ApplyMode.SUPERVISED_AUTO);
 
     long baseMs = 1_763_700_000_000L;
     assertEquals(ActionType.NONE, watcher.pollOnce(baseMs).action(), "Poll 0 stabilizes package");
@@ -4659,6 +4694,7 @@ public final class FluxTrayTest {
             temp.resolve("state-b"),
             DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
             null);
+    watcherB.setApplyMode(DriveWatcher.ApplyMode.SUPERVISED_AUTO);
     watcherB.pollOnce(baseMs);
     for (int i = 1; i <= 6; i++) {
       assertEquals(
@@ -4754,6 +4790,7 @@ public final class FluxTrayTest {
             stateDir,
             DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
             null);
+    watcher.setApplyMode(DriveWatcher.ApplyMode.SUPERVISED_AUTO);
 
     long t = 1_763_710_000_000L;
     for (int i = 0; i < 4; i++) {
@@ -4803,6 +4840,7 @@ public final class FluxTrayTest {
             stateDir,
             DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
             null);
+    bootstrapWatcher.setApplyMode(DriveWatcher.ApplyMode.SUPERVISED_AUTO);
     assertEquals(
         ActionType.NONE, bootstrapWatcher.pollOnce(t + 9_000L).action(), "Bootstrap stabilizes");
     PollOutcome bootstrapped = bootstrapWatcher.pollOnce(t + 10_000L);
@@ -4818,6 +4856,7 @@ public final class FluxTrayTest {
 
     // Writing robot-identity.txt on rioB unlocks normal keyed deploy under CHASSIS_3.
     rioB.setRobotIdentityFile("CHASSIS_3");
+    rioB.setRobotStateFile(false, false, "CHASSIS_3");
     current.set(rioB);
     watcher.onRobotConnected();
     assertEquals(
@@ -5931,6 +5970,36 @@ public final class FluxTrayTest {
         stableBlocked,
         "switchToStableConfig must refuse when locked base hash differs from robot's STABLE hash");
 
+    // UT-03: running-STABLE hash guard must block alone when last_stable_config_sha.txt is absent
+    // (robot seeded by an older tray).
+    assertTrue(
+        rio.readRemoteText("deploy/configs/" + FluxFig.ACTIVE_PROFILE_FILE).contains("STABLE"),
+        "Precondition: robot active-profile.txt is on STABLE channel");
+    rio.deleteRemoteFile(ConfigSwitcher.LAST_STABLE_CONFIG_SHA_FILE);
+    assertTrue(
+        !rio.remoteFileExists(ConfigSwitcher.LAST_STABLE_CONFIG_SHA_FILE),
+        "Precondition: last_stable_config_sha.txt absent");
+    int restartsBeforeHalf1 = rioServer.restartCount();
+    boolean presetBlockedHalf1 = false;
+    try {
+      switcher.switchToBehavioralPreset(presetCrawl, FluxFig.Mode.PRODUCTION, rio);
+    } catch (IllegalStateException expected) {
+      presetBlockedHalf1 = expected.getMessage().contains("running STABLE config hash");
+    }
+    assertTrue(
+        presetBlockedHalf1,
+        "UT-03: switchToBehavioralPreset blocked by running STABLE hash without sha file");
+    boolean stableBlockedHalf1 = false;
+    try {
+      switcher.switchToStableConfig(rio);
+    } catch (IllegalStateException expected) {
+      stableBlockedHalf1 = expected.getMessage().contains("running STABLE config hash");
+    }
+    assertTrue(
+        stableBlockedHalf1,
+        "UT-03: switchToStableConfig blocked by running STABLE hash without sha file");
+    assertEquals(restartsBeforeHalf1, rioServer.restartCount(), "No restart when half 1 blocks");
+
     rio.writeRemoteText(
         "jars/prev_stable_deploy/configs/swerve_modules.csv",
         baseSwerve.replace("0.4716796875", "0.25"));
@@ -5942,6 +6011,39 @@ public final class FluxTrayTest {
         "EXPERIMENTAL",
         postRestorePreset.channel(),
         "Switch Config must succeed cleanly after restoreStable() resyncs last stable hash");
+
+    // UT-03: last_stable_config_sha.txt guard must block alone while an EXPERIMENTAL preset is
+    // active (preset-to-preset runbook order, where the running-STABLE check does not fire).
+    assertTrue(
+        rio.readRemoteText("deploy/configs/" + FluxFig.ACTIVE_PROFILE_FILE)
+            .contains("EXPERIMENTAL"),
+        "Precondition: robot active-profile.txt is on EXPERIMENTAL channel");
+    assertTrue(
+        rio.remoteFileExists(ConfigSwitcher.LAST_STABLE_CONFIG_SHA_FILE),
+        "Precondition: last_stable_config_sha.txt present");
+    rio.writeRemoteText(
+        "jars/prev_stable_deploy/configs/swerve_modules.csv",
+        baseSwerve.replace("0.4716796875", "0.999"));
+    int restartsBeforeHalf2 = rioServer.restartCount();
+    boolean presetBlockedHalf2 = false;
+    try {
+      switcher.switchToBehavioralPreset(presetCrawl, FluxFig.Mode.PRODUCTION, rio);
+    } catch (IllegalStateException expected) {
+      presetBlockedHalf2 = expected.getMessage().contains("last STABLE config hash");
+    }
+    assertTrue(
+        presetBlockedHalf2,
+        "UT-03: preset-to-preset switch blocked by last STABLE hash while EXPERIMENTAL active");
+    boolean stableBlockedHalf2 = false;
+    try {
+      switcher.switchToStableConfig(rio);
+    } catch (IllegalStateException expected) {
+      stableBlockedHalf2 = expected.getMessage().contains("last STABLE config hash");
+    }
+    assertTrue(
+        stableBlockedHalf2,
+        "UT-03: switchToStableConfig blocked by last STABLE hash while EXPERIMENTAL active");
+    assertEquals(restartsBeforeHalf2, rioServer.restartCount(), "No restart when half 2 blocks");
   }
 
   private static void testDeployWarnsWhenPackageConfigDiffersFromLive() throws Exception {
@@ -6870,7 +6972,7 @@ public final class FluxTrayTest {
             jar,
             cfg);
 
-    List<String> errorToasts = new CopyOnWriteArrayList<>();
+    List<String> warnToasts = new CopyOnWriteArrayList<>();
     DriveWatcher watcher =
         new DriveWatcher(
             codeDir,
@@ -6881,13 +6983,14 @@ public final class FluxTrayTest {
             pipeline,
             lockout,
             (lvl, title, msg) -> {
-              if ("ERROR".equalsIgnoreCase(lvl)) {
-                errorToasts.add(title + ":" + msg);
+              if ("WARN".equalsIgnoreCase(lvl)) {
+                warnToasts.add(title + ":" + msg);
               }
             },
             stateDir,
             DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
             null);
+    watcher.setApplyMode(DriveWatcher.ApplyMode.SUPERVISED_AUTO);
 
     long t = 1_764_200_000_000L;
     watcher.pollOnce(t);
@@ -6898,28 +7001,25 @@ public final class FluxTrayTest {
     assertTrue(!rio.remoteFileExists("jars/prev_stable.jar"), "prev_stable.jar absent");
     String stateBeforeEmpty = Files.readString(watcher.stateFile(), StandardCharsets.UTF_8);
 
-    // Empty code/ and wait past 25 s debounce.
+    // TRAY-UX-04: Empty code/ emits one WARN and preserves state without attempting restore.
     Files.delete(expZip);
-    assertEquals(ActionType.NONE, watcher.pollOnce(t + 5_000L).action(), "Debounce starts");
-    PollOutcome unavailable1 = watcher.pollOnce(t + 35_000L);
-    assertEquals(
-        ActionType.RESTORE_UNAVAILABLE,
-        unavailable1.action(),
-        "TRAY-F2: Missing prev_stable.jar returns RESTORE_UNAVAILABLE");
-    assertEquals(1, errorToasts.size(), "TRAY-F2: Emits exactly ONE ERROR notification");
+    PollOutcome empty1 = watcher.pollOnce(t + 5_000L);
+    assertEquals(ActionType.NONE, empty1.action(), "Empty code/ does not restore");
+    PollOutcome empty2 = watcher.pollOnce(t + 35_000L);
+    assertEquals(ActionType.NONE, empty2.action(), "Still NONE past 25 s");
+    assertEquals(1, warnToasts.size(), "Emits strictly ONE WARN notification per empty period");
     assertTrue(
-        errorToasts.get(0).contains("FUEL") && errorToasts.get(0).contains("EXP_v1_only"),
-        "TRAY-F2: ERROR toast names robot and running package: " + errorToasts.get(0));
+        warnToasts.get(0).contains("FluxTray Code Folder Empty"),
+        "WARN toast explains code/ is empty: " + warnToasts.get(0));
     assertEquals(
         stateBeforeEmpty,
         Files.readString(watcher.stateFile(), StandardCharsets.UTF_8),
-        "TRAY-F2: Active state preserved unchanged when restore is unavailable");
+        "Active state preserved unchanged when code/ is emptied");
+    assertEquals(1, rioServer.restartCount(), "Robot not restarted when code/ is emptied");
 
-    // Repeated empty polls in the same empty period must NOT spam ERROR notifications.
-    PollOutcome unavailable2 = watcher.pollOnce(t + 40_000L);
-    assertEquals(
-        ActionType.RESTORE_UNAVAILABLE, unavailable2.action(), "Still RESTORE_UNAVAILABLE");
-    assertEquals(1, errorToasts.size(), "TRAY-F2: Still strictly 1 ERROR toast per empty period");
+    // Repeated empty polls in the same empty period must NOT spam WARN notifications.
+    assertEquals(ActionType.NONE, watcher.pollOnce(t + 40_000L).action(), "Still NONE");
+    assertEquals(1, warnToasts.size(), "Still strictly 1 WARN toast per empty period");
     audio.close();
   }
 
@@ -6997,6 +7097,7 @@ public final class FluxTrayTest {
               }
               return PackageDeployer.validatePackageArchiveLocally(zip, expectedPlatform);
             });
+    watcher.setApplyMode(DriveWatcher.ApplyMode.SUPERVISED_AUTO);
 
     long t = 1_764_300_000_000L;
     assertEquals(
@@ -7043,6 +7144,7 @@ public final class FluxTrayTest {
             stateDir2,
             DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
             null);
+    rioOnlyWatcher.setApplyMode(DriveWatcher.ApplyMode.SUPERVISED_AUTO);
     rioOnlyWatcher.pollOnce(t + 10_000L);
     assertEquals(
         ActionType.REJECTED_INVALID_PACKAGE,
@@ -7064,6 +7166,7 @@ public final class FluxTrayTest {
             stateDir2,
             DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
             null);
+    scWatcher.setApplyMode(DriveWatcher.ApplyMode.SUPERVISED_AUTO);
     scWatcher.pollOnce(t + 12_000L);
     assertEquals(
         ActionType.DEPLOYED_PACKAGE,
@@ -7127,6 +7230,7 @@ public final class FluxTrayTest {
             stateDir,
             DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
             null);
+    watcher.setApplyMode(DriveWatcher.ApplyMode.SUPERVISED_AUTO);
 
     long t = 1_764_400_000_000L;
     watcher.pollOnce(t);
@@ -7153,24 +7257,14 @@ public final class FluxTrayTest {
         watcher.pollOnce(t + 5_000L).action(),
         "TRAY-17: Identical code/configs/ drop applied to CHASSIS_3");
 
-    // Emptying code/configs/ obeys the exact >= 25 s debounce and restores STABLE configs on
-    // CHASSIS_3.
+    // TRAY-UX-04: Emptying code/configs/ must never auto-restore on CHASSIS_3.
     deleteCsvsInDir(configsDrop);
     int restartsBeforeEmpty = chassis3.restartCount();
-    assertEquals(
-        ActionType.NONE, watcher.pollOnce(t + 10_000L).action(), "Empty configs poll 1 waits");
-    assertEquals(
-        ActionType.NONE,
-        watcher.pollOnce(t + 25_000L).action(),
-        "Empty configs at +15s still inside 25s debounce");
-    assertEquals(restartsBeforeEmpty, chassis3.restartCount(), "No early restore before 25s");
+    assertEquals(ActionType.NONE, watcher.pollOnce(t + 10_000L).action(), "Empty configs idle");
+    assertEquals(ActionType.NONE, watcher.pollOnce(t + 25_000L).action(), "Empty configs +15s");
     PollOutcome restored = watcher.pollOnce(t + 36_000L);
-    assertEquals(
-        ActionType.RESTORED_STABLE,
-        restored.action(),
-        "TRAY-17: Emptying code/configs/ restores STABLE configs after >= 25 s debounce");
-    assertEquals(
-        restartsBeforeEmpty + 1, chassis3.restartCount(), "CHASSIS_3 restarted on restore");
+    assertEquals(ActionType.NONE, restored.action(), "Emptying code/configs/ never auto-restores");
+    assertEquals(restartsBeforeEmpty, chassis3.restartCount(), "CHASSIS_3 not restarted");
     audio.close();
   }
 
@@ -7262,24 +7356,41 @@ public final class FluxTrayTest {
           "No .part file left after cross-volume publish");
     }
 
-    // TRAY-D03: syncPendingFmsRuns downloads robot logs ONCE across 3 pending field runs.
+    // TRAY-D03 + M6.2: syncPendingFmsRuns probes robot logs ONCE across 3 pending field runs,
+    // downloads each file ONCE, and routes each match's telemetry only into its own bundle.
     MockRobotServer rioServer = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
     rioServer.setRobotIdentityFile("FUEL");
-    rioServer.seedSimulatedMatchLogs("2026-11-27_15-00-00", "FUEL", "cafebabe");
+    long baseMatchMs = Instant.parse("2026-11-27T15:00:00Z").toEpochMilli();
+    String[] matchPrefixes = {"2026-11-27_15-00-00", "2026-11-27_15-30-00", "2026-11-27_16-00-00"};
+    for (int i = 0; i < matchPrefixes.length; i++) {
+      rioServer.seedSimulatedMatchLogs(matchPrefixes[i], "FUEL", "cafebabe");
+      FileTime ft = FileTime.fromMillis(baseMatchMs + i * 30L * 60_000L + 120_000L);
+      Files.setLastModifiedTime(
+          rioServer.rootDir().resolve("logs/akit_" + matchPrefixes[i] + ".wpilog"), ft);
+      Files.setLastModifiedTime(
+          rioServer.rootDir().resolve("logs/Drivetrain_" + matchPrefixes[i] + ".hoot"), ft);
+    }
     String originalRobotRunMeta =
         Files.readString(
             rioServer.rootDir().resolve("logs/" + FluxContracts.RUN_META_FILENAME),
             StandardCharsets.UTF_8);
 
+    AtomicLong fmsClock = new AtomicLong(baseMatchMs);
     RobotSafetyLockout lockout = new RobotSafetyLockout();
-    RobotFileOps rio = rioServer.fileOps(lockout, CLOCK);
-    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null, CLOCK);
+    RobotFileOps rio = rioServer.fileOps(lockout, fmsClock::get);
+    rioServer.setRobotStateFile(false, false, "FUEL");
+    MultiMicAudioRecorder audio = new MultiMicAudioRecorder(fmt -> null, fmsClock::get);
     RunPullPipeline pipeline =
-        new RunPullPipeline(hubDir, stateDir, lockout, audio, CLOCK, ZoneId.systemDefault(), null);
+        new RunPullPipeline(
+            hubDir, stateDir, lockout, audio, fmsClock::get, ZoneId.of("UTC"), null);
 
     for (int i = 1; i <= 3; i++) {
-      pipeline.captureFieldSideFmsRun("Qual_" + i + "_FUEL", "FUEL", "1111111", "22222222", dsDir);
+      long start = baseMatchMs + (i - 1) * 30L * 60_000L;
+      fmsClock.set(start + 150_000L);
+      pipeline.captureFieldSideFmsRun(
+          "Qual_" + i + "_FUEL", "FUEL", "1111111", "22222222", dsDir, start, start + 150_000L);
     }
+    fmsClock.set(baseMatchMs + 95L * 60_000L);
     int opsBeforeFmsSync = rioServer.operationLog().size();
     List<CompletedRunBundle> synced = pipeline.syncPendingFmsRuns(rio);
     assertEquals(3, synced.size(), "Synced all 3 pending FMS runs");
@@ -7287,9 +7398,37 @@ public final class FluxTrayTest {
         rioServer.operationLog().subList(opsBeforeFmsSync, rioServer.operationLog().size());
     long listLogCount = fmsOps.stream().filter("listLogs"::equals).count();
     assertEquals(
-        1L,
-        listLogCount,
-        "TRAY-D03: 3 pending FMS runs must probe/download robot logs ONCE: " + fmsOps);
+        1L, listLogCount, "TRAY-D03: 3 pending FMS runs must probe robot logs ONCE: " + fmsOps);
+    for (int i = 0; i < matchPrefixes.length; i++) {
+      String expectedWpiGet = "get:logs/akit_" + matchPrefixes[i] + ".wpilog";
+      String expectedHootGet = "get:logs/Drivetrain_" + matchPrefixes[i] + ".hoot";
+      assertEquals(
+          1L,
+          fmsOps.stream().filter(expectedWpiGet::equals).count(),
+          "Each match wpilog downloaded strictly once: " + expectedWpiGet);
+      assertEquals(
+          1L,
+          fmsOps.stream().filter(expectedHootGet::equals).count(),
+          "Each match hoot downloaded strictly once: " + expectedHootGet);
+      String folder = "Qual_" + (i + 1) + "_FUEL/";
+      assertTrue(
+          Files.isRegularFile(
+              synced.get(i).runDir().resolve("akit_" + matchPrefixes[i] + ".wpilog")),
+          "Qual_" + (i + 1) + " received its own wpilog");
+      String other = matchPrefixes[(i + 1) % matchPrefixes.length];
+      assertTrue(
+          !Files.exists(synced.get(i).runDir().resolve("akit_" + other + ".wpilog")),
+          "Qual_" + (i + 1) + " must not contain " + other);
+      try (ZipFile zf = new ZipFile(synced.get(i).zipArchive().toFile(), StandardCharsets.UTF_8)) {
+        assertTrue(
+            zf.getEntry(folder + "akit_" + matchPrefixes[i] + ".wpilog") != null
+                && zf.getEntry(folder + "Drivetrain_" + matchPrefixes[i] + ".hoot") != null,
+            "Qual_" + (i + 1) + " ZIP contains its own wpilog and hoot");
+        assertTrue(
+            zf.getEntry(folder + "akit_" + other + ".wpilog") == null,
+            "Qual_" + (i + 1) + " ZIP excludes " + other);
+      }
+    }
 
     // PT-6: Robot run-meta.json preserved byte-for-byte unmodified while tray-run-meta.json parses
     // via FluxContracts.RunMeta.
@@ -7663,6 +7802,7 @@ public final class FluxTrayTest {
             CLOCK,
             (lvl, title, msg) -> notifications.add(lvl + ":" + title + ":" + msg),
             (status, host) -> {})) {
+      ctrl.setVerificationTimings(100L, 20L);
       int restartsBefore = rio.restartCount();
       ctrl.submitManualRestoreStable().get(5, TimeUnit.SECONDS);
       assertEquals(
@@ -7674,11 +7814,14 @@ public final class FluxTrayTest {
           readJarMarker(rio.rootDir().resolve("Flux-RoboRIO-2027.jar")),
           "PT-22: Active JAR restored to STABLE");
       assertTrue(
-          notifications.stream().anyMatch(n -> n.contains("FluxTray Restore STABLE")),
-          "Success toast emitted after recovery restore: " + notifications);
+          notifications.stream().anyMatch(n -> n.contains("Installed, not verified")),
+          "TRAY-UX-04: Unverified toast emitted when heartbeat stays ABSENT after restore: "
+              + notifications);
       assertTrue(
-          notifications.stream().anyMatch(n -> n.contains("Pre-Restore Log Pull Skipped")),
-          "Pre-restore log pull warning emitted on absent-heartbeat lockout: " + notifications);
+          notifications.stream()
+              .anyMatch(n ->
+                  n.contains("Pre-Restore Log Pull Skipped") && n.contains("EVIDENCE WARNING")),
+          "Pre-restore evidence warning emitted on absent-heartbeat lockout: " + notifications);
 
       // Re-deploy broken JAR, then simulate stale DISABLED while JVM runs -> recovery succeeds.
       rio.setRobotStateFile(false, false, "CHASSIS_3");
@@ -7997,6 +8140,7 @@ public final class FluxTrayTest {
             stateDir,
             DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
             null);
+    watcher.setApplyMode(DriveWatcher.ApplyMode.SUPERVISED_AUTO);
 
     long t = 1_766_000_010_000L;
     watcher.pollOnce(t);
@@ -8136,6 +8280,7 @@ public final class FluxTrayTest {
             stateDir,
             DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
             null);
+    failWatcher.setApplyMode(DriveWatcher.ApplyMode.SUPERVISED_AUTO);
     Path jarV4 = writeMinimalJar(temp.resolve("v4.jar"), "UT01_V4");
     Path pkgV4 =
         PackageDeployer.createFluxPkgZip(
@@ -8175,6 +8320,7 @@ public final class FluxTrayTest {
             stateDir,
             DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
             null);
+    restartedWatcher.setApplyMode(DriveWatcher.ApplyMode.SUPERVISED_AUTO);
     boolean repushedAfterRestart = false;
     for (int i = 0; i < 4; i++) {
       if (restartedWatcher.pollOnce(t + (25 + i) * 1_000L).action() == ActionType.PUSHED_CONFIGS) {
@@ -8361,6 +8507,7 @@ public final class FluxTrayTest {
             stateDir,
             DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
             null);
+    watcher.setApplyMode(DriveWatcher.ApplyMode.SUPERVISED_AUTO);
     watcher.pollOnce(1_766_000_000_000L);
     assertEquals(
         ActionType.NONE,
