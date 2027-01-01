@@ -69,19 +69,19 @@ $StateDir = $StateDir.Trim().TrimEnd("\", "/")
 if ($StateDir -match '^[A-Za-z]:$') { $StateDir = $StateDir + '\' }
 $isIsolatedLayout = (-not [string]::Equals($InstallDir, $defaultInstallDir.TrimEnd("\"), [System.StringComparison]::OrdinalIgnoreCase)) -or (-not [string]::Equals($StateDir, $defaultStateDir.TrimEnd("\"), [System.StringComparison]::OrdinalIgnoreCase))
 if ($Quick -and $Verify) {
-  Write-Error "Conflicting options: cannot combine -Quick and -Verify."
+  [Console]::Error.WriteLine("ERROR: Conflicting options: cannot combine -Quick and -Verify.")
   exit 2
 }
 if ($GetReady -and ($InitRepair -or $IncludeSourceCheckout -or $Verify -or $OpenSetup)) {
-  Write-Error "Conflicting options: -GetReady cannot be combined with repair, verify, developer, or open-setup flags."
+  [Console]::Error.WriteLine("ERROR: Conflicting options: -GetReady cannot be combined with repair, verify, developer, or open-setup flags.")
   exit 2
 }
 if ($GetReady -and (-not [string]::IsNullOrWhiteSpace($OnlyChecks))) {
-  Write-Error "Conflicting options: -GetReady cannot be combined with -OnlyChecks (partial checks never pass Get Ready)."
+  [Console]::Error.WriteLine("ERROR: Conflicting options: -GetReady cannot be combined with -OnlyChecks (partial checks never pass Get Ready).")
   exit 2
 }
 if ($CheckOnly -and ($InitRepair -or $IncludeSourceCheckout -or $OpenSetup)) {
-  Write-Error "Conflicting options: -CheckOnly cannot be combined with -InitRepair, -IncludeSourceCheckout, or -OpenSetup."
+  [Console]::Error.WriteLine("ERROR: Conflicting options: -CheckOnly cannot be combined with -InitRepair, -IncludeSourceCheckout, or -OpenSetup.")
   exit 2
 }
 $isGetReadyMode = [bool]$GetReady
@@ -1506,7 +1506,7 @@ $procScopeInst = if ($isIsolatedLayout) { $InstallDir } else { "" }
 $procScopeState = if ($isIsolatedLayout) { $StateDir } else { "" }
 
 try {
-  Write-Host "FLUX 10413 Start Practice / Laptop Setup (rev 2027-01-01c)" -ForegroundColor Cyan
+  Write-Host "FLUX 10413 Start Practice / Laptop Setup (rev 2027-01-01d)" -ForegroundColor Cyan
   Write-Host "Mode: $modeLabel" -ForegroundColor Cyan
   if ($isInitRepairMode -and (-not $CheckOnly)) {
     Write-Host "Planned changes (laptop): stage only missing or mismatched files in $InstallDir, preserve .prev/.bak rollback, write installed-manifest.sha256, and install the local Get Ready shortcut. Robot is NOT modified unless you run guided Initialize Robot." -ForegroundColor Yellow
