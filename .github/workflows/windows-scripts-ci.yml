@@ -290,7 +290,7 @@ jobs:
           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ps1Path -AttemptId $reuseId -CheckOnly -NoLaunch -SkipRobotCheck -HubDir $hub -InstallDir $inst -StateDir $state -OnlyChecks 'windows_version' > $null 2>&1
           $ErrorActionPreference = $prevEap2
           $reuseJson = Get-Content -LiteralPath (Join-Path $reuseDir 'attempt.json') -Raw -Encoding UTF8
-          if ($reuseJson -match 'INTERRUPTED') { throw "Self-reconciled reused -AttemptId to INTERRUPTED!" }
+          if ($reuseJson -match 'INTERRUPTED') { throw "Self-reconciled reused -AttemptId to INTERRUPTED! $reuseJson" }
           if (-not ($reuseJson -match '"result"\s*:\s*"SUCCESS"')) { throw "Expected reused -AttemptId to finish SUCCESS, got: $reuseJson" }
           # Verify last-verified-change.json is loaded (ConvertTo-SanitizedLine defined before use) and -ParentAttemptId preserves parent preflight report.
           Write-TextAtomic (Join-Path (Join-Path $state 'attempts') 'last-verified-change.json') '{"summary":"CHASSIS_3 STABLE 6a318b5a verified"}'
@@ -464,7 +464,7 @@ jobs:
             echo Expected post-run [I] exit code 4 to propagate on [Q], got %ERRORLEVEL%
             exit /b 1
           )
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$dirs = @(Get-ChildItem -LiteralPath (Join-Path $env:FLUX_STATE_DIR 'attempts') -Directory); if ($dirs.Count -ne 2) { throw ('Expected 2 attempt dirs (parent+child) after [1]->[I], got ' + $dirs.Count) }; $p = $dirs | Where-Object { $_.Name -notlike 'win-wiz-*' }; $c = $dirs | Where-Object { $_.Name -like 'win-wiz-*' }; $pj = Get-Content (Join-Path $p.FullName 'attempt.json') -Raw; $cj = Get-Content (Join-Path $c.FullName 'attempt.json') -Raw; if (-not ($pj -match '\"result\": \"SUCCESS\"')) { throw ('Parent overwritten: ' + $pj) }; if (-not ($cj -match '\"result\": \"FAILED\"')) { throw ('Child not FAILED: ' + $cj) }; $pe = Get-Content (Join-Path $p.FullName 'events.log') -Raw; if (-not ($pe -match $c.Name)) { throw ('Parent missing linked child ' + $c.Name) }"
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$dirs = @(Get-ChildItem -LiteralPath (Join-Path $env:FLUX_STATE_DIR 'attempts') -Directory); if ($dirs.Count -ne 2) { throw ('Expected 2 attempt dirs (parent+child) after [1]->[I], got ' + $dirs.Count) }; $p = $dirs | Where-Object { $_.Name -notlike 'win-wiz-*' }; $c = $dirs | Where-Object { $_.Name -like 'win-wiz-*' }; $pj = Get-Content (Join-Path $p.FullName 'attempt.json') -Raw | ConvertFrom-Json; $cj = Get-Content (Join-Path $c.FullName 'attempt.json') -Raw | ConvertFrom-Json; if ($pj.result -ne 'SUCCESS') { throw ('Parent overwritten: ' + $pj.result) }; if ($cj.result -ne 'FAILED') { throw ('Child not FAILED: ' + $cj.result) }; if ($cj.parentAttemptId -ne $p.Name) { throw ('Child parentAttemptId mismatch: ' + $cj.parentAttemptId) }; $pe = Get-Content (Join-Path $p.FullName 'events.log') -Raw; if (-not ($pe -match [regex]::Escape($c.Name))) { throw ('Parent missing linked child ' + $c.Name) }"
           if errorlevel 1 exit /b 1
           REM Verify findstr IN_PROGRESS guard does not clobber a finalized SUCCESS attempt whose summary mentions IN_PROGRESS.
           set "FLUX_STATE_DIR=%RUNNER_TEMP%\st-nocl"

@@ -3253,6 +3253,8 @@ final class TraySetupAndLaptopTest {
         ps1.contains("function Wait-ForSetupWizardAck(")
             && ps1.contains("function Append-LinkedParentOutcome(")
             && ps1.contains("[string]$ParentAttemptId")
+            && ps1.contains("$rawAttemptId = $AttemptId")
+            && ps1.contains("$rawParentAttemptId = $ParentAttemptId")
             && ps1.contains("WIZARD_BUSY")
             && ps1.contains("APPROVED_BUNDLE_MATCH")
             && ps1.contains(".Replace('$', '$$')")

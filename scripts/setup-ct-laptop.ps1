@@ -59,9 +59,10 @@ try {
 } catch {
   $attemptProcStartMs = [long]0
 }
+$rawAttemptId = $AttemptId
 $attemptId = ""
-if (-not [string]::IsNullOrWhiteSpace($AttemptId)) {
-  $candId = $AttemptId.Trim()
+if (-not [string]::IsNullOrWhiteSpace($rawAttemptId)) {
+  $candId = $rawAttemptId.Trim()
   if (($candId -match '^[A-Za-z0-9._-]{4,96}$') -and (-not $candId.Contains(".."))) {
     $attemptId = $candId
   }
@@ -69,9 +70,10 @@ if (-not [string]::IsNullOrWhiteSpace($AttemptId)) {
 if ([string]::IsNullOrEmpty($attemptId)) {
   $attemptId = "{0}_LAPTOP_SETUP_{1}_{2}" -f (Get-Date).ToUniversalTime().ToString("yyyyMMdd-HHmmss-fff"), $PID, ([Guid]::NewGuid().ToString("N").Substring(0, 8))
 }
+$rawParentAttemptId = $ParentAttemptId
 $parentAttemptId = ""
-if (-not [string]::IsNullOrWhiteSpace($ParentAttemptId)) {
-  $candParent = $ParentAttemptId.Trim()
+if (-not [string]::IsNullOrWhiteSpace($rawParentAttemptId)) {
+  $candParent = $rawParentAttemptId.Trim()
   if (($candParent -match '^[A-Za-z0-9._-]{4,96}$') -and (-not $candParent.Contains("..")) -and ($candParent -ne $attemptId)) {
     $parentAttemptId = $candParent
   }
