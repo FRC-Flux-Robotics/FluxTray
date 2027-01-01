@@ -148,6 +148,9 @@ jobs:
           Write-TextAtomic (Join-Path $ackState 'open-setup.ack') "REQUEST_ID=req-2`nSTATUS=OPENED`nDETAIL=ok`n"
           $aOk = Wait-ForSetupWizardAck $ackState 'req-2' 1
           if (-not $aOk.Matched -or $aOk.Status -ne 'OPENED') { throw "Expected OPENED ack, got $($aOk.Status)" }
+          Write-TextAtomic (Join-Path $ackState 'open-setup.ack') "REQUEST_ID=req-3`nSTATUS=BUSY`nDETAIL=active setup`n"
+          $aBusy = Wait-ForSetupWizardAck $ackState 'req-3' 1
+          if (-not $aBusy.Matched -or $aBusy.Status -ne 'BUSY') { throw "Expected BUSY ack, got $($aBusy.Status)" }
           Write-Host "Wizard ack checks OK"
 
           # Exercise SemVer bundle selection, manifest verification, tamper/partial rejection, and safe cleanup.
@@ -191,9 +194,12 @@ jobs:
           Write-Host "Bundle verification and safe cleanup OK"
 
           # Verify Parse-RobotStatusOutput checks serial match, run metadata, effective config, recovery copy, unreadable logs, ENABLED/FMS, prev_stable, fw mismatch.
-          $okRaw = "Robot Identity    : CHASSIS_3`nHardware Serial   : 025CDDCC`nExpected Serial   : 025CDDCC (CHASSIS_3)`nSerial Match      : MATCH`nHeartbeat Live    : FRESH_DISABLED (jvmRunning=true, age=0s, pid=123)`nDeploy Stamp      : STABLE_v2027.1.0_roborio-2026 [STABLE] git=6a318b5a`nRun Metadata      : robot=CHASSIS_3 git=6a318b5a cfg=87ad3d87 ch=STABLE preset=default`nEffective Config  : channel=STABLE, preset=default, cfg=87ad3d87`nRecovery Copy     : READABLE (STABLE_v2027.1.0_roborio-2026 git=6a318b5a)`nChecked At        : 2026-12-31T23:00:00Z`nprev_stable.jar   : PRESENT`nRecent Log Errors : 0`nSetup Verdict     : Robot setup verified"
+          $okRaw = "Robot Identity    : CHASSIS_3`nHardware Serial   : 025CDDCC`nExpected Serial   : 025CDDCC (CHASSIS_3)`nSerial Match      : MATCH`nHeartbeat Live    : FRESH_DISABLED (jvmRunning=true, age=0s, pid=123)`nDeploy Stamp      : STABLE_v2027.1.0_roborio-2026 [STABLE] git=6a318b5a`nRun Metadata      : robot=CHASSIS_3 git=6a318b5a cfg=87ad3d87 ch=STABLE preset=default`nEffective Config  : channel=STABLE, preset=default, cfg=87ad3d87`nRecovery Copy     : READABLE (STABLE_v2027.1.0_roborio-2026 git=6a318b5a)`nChecked At        : 2026-12-31T23:00:00Z`nprev_stable.jar   : PRESENT`nRecent Log Errors : 0`nApproved Bundle   : STABLE_v2027.1.0_roborio-2026_fluxpkg.zip`nVerification Mode : APPROVED_BUNDLE_MATCH`nSetup Verdict     : Robot setup verified"
           $pOk = Parse-RobotStatusOutput $okRaw 'CHASSIS_3'
           if (-not $pOk.Ok) { throw "Expected healthy status OK, got: $($pOk.Issues -join '; ')" }
+          $consRaw = $okRaw.Replace('Verification Mode : APPROVED_BUNDLE_MATCH', 'Verification Mode : CONSISTENCY_CHECK_ONLY')
+          $pCons = Parse-RobotStatusOutput $consRaw 'CHASSIS_3'
+          if ($pCons.Ok -or -not $pCons.ConsistencyOnly) { throw "Expected CONSISTENCY_CHECK_ONLY not to pass as Ok!" }
           $recBad = $okRaw.Replace('Recovery Copy     : READABLE (STABLE_v2027.1.0_roborio-2026 git=6a318b5a)', 'Recovery Copy     : INCOMPLETE (parameters.csv missing)')
           if ((Parse-RobotStatusOutput $recBad 'CHASSIS_3').Ok) { throw "Expected incomplete recovery copy to fail!" }
           $cfgBad = $okRaw.Replace('Effective Config  : channel=STABLE, preset=default, cfg=87ad3d87', 'Effective Config  : UNKNOWN (absent)')
@@ -286,7 +292,37 @@ jobs:
           $reuseJson = Get-Content -LiteralPath (Join-Path $reuseDir 'attempt.json') -Raw -Encoding UTF8
           if ($reuseJson -match 'INTERRUPTED') { throw "Self-reconciled reused -AttemptId to INTERRUPTED!" }
           if (-not ($reuseJson -match '"result"\s*:\s*"SUCCESS"')) { throw "Expected reused -AttemptId to finish SUCCESS, got: $reuseJson" }
-          Write-Host "End-to-end -CheckOnly and attempt-id reuse OK ($syncTxt)"
+          # Verify last-verified-change.json is loaded (ConvertTo-SanitizedLine defined before use) and -ParentAttemptId preserves parent preflight report.
+          Write-TextAtomic (Join-Path (Join-Path $state 'attempts') 'last-verified-change.json') '{"summary":"CHASSIS_3 STABLE 6a318b5a verified"}'
+          $parentId = 'win-ci-parent-5678'
+          $parentDir = Join-Path (Join-Path $state 'attempts') $parentId
+          $prevEap3 = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ps1Path -AttemptId $parentId -CheckOnly -NoLaunch -SkipRobotCheck -HubDir $hub -InstallDir $inst -StateDir $state -OnlyChecks 'windows_version' > $null 2>&1
+          $parentChecksBefore = Get-Content -LiteralPath (Join-Path $parentDir 'checks.json') -Raw -Encoding UTF8
+          $parentShareBefore = Get-Content -LiteralPath (Join-Path $parentDir 'shareable-report.txt') -Raw -Encoding UTF8
+          $parentJsonBefore = Get-Content -LiteralPath (Join-Path $parentDir 'attempt.json') -Raw -Encoding UTF8
+          if (-not ($parentJsonBefore -match 'CHASSIS_3 STABLE 6a318b5a verified')) { throw "lastVerifiedChange dropped in parent attempt.json: $parentJsonBefore" }
+          $childId = 'win-ci-child-9012'
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ps1Path -AttemptId $childId -ParentAttemptId $parentId -OpenSetup -SkipRobotCheck -HubDir $hub -InstallDir $inst -StateDir $state -OnlyChecks 'setup_wizard' -NoLaunch > $null 2>&1
+          $ErrorActionPreference = $prevEap3
+          if ((Get-Content -LiteralPath (Join-Path $parentDir 'checks.json') -Raw -Encoding UTF8) -ne $parentChecksBefore) { throw "Child wizard open overwrote parent checks.json!" }
+          if ((Get-Content -LiteralPath (Join-Path $parentDir 'shareable-report.txt') -Raw -Encoding UTF8) -ne $parentShareBefore) { throw "Child wizard open overwrote parent shareable-report.txt!" }
+          $parentJsonAfter = Get-Content -LiteralPath (Join-Path $parentDir 'attempt.json') -Raw -Encoding UTF8
+          $null = ($parentJsonAfter | ConvertFrom-Json -ErrorAction Stop)
+          if (-not ($parentJsonAfter -match '"result"\s*:\s*"SUCCESS"') -or -not ($parentJsonAfter -match 'CHASSIS_3 STABLE 6a318b5a verified') -or -not ($parentJsonAfter -match '"linkedOutcome"\s*:\s*"WIZARD_SKIPPED"')) { throw "Parent attempt.json lost result/lastVerifiedChange/linkedOutcome: $parentJsonAfter" }
+          $parentEventsAfter = Get-Content -LiteralPath (Join-Path $parentDir 'events.log') -Raw -Encoding UTF8
+          if (-not ($parentEventsAfter -match $childId)) { throw "Parent events.log missing linked child $childId" }
+          $savedParent = $parentAttemptId; $savedAtt = $attemptId; $savedRoot = $attemptsRoot
+          try {
+            $parentAttemptId = $parentId; $attemptId = $childId; $attemptsRoot = Join-Path $state 'attempts'
+            Append-LinkedParentOutcome 'dollar' 'WIZARD_SKIPPED' 'Check dir_$&_$1' 'detail'
+            $parsedDollar = (Get-Content -LiteralPath (Join-Path $parentDir 'attempt.json') -Raw -Encoding UTF8) | ConvertFrom-Json -ErrorAction Stop
+            if ($parsedDollar.nextAction -ne 'Check dir_$&_$1') { throw "Regex substitution corrupted nextAction: $($parsedDollar.nextAction)" }
+          } finally {
+            $parentAttemptId = $savedParent; $attemptId = $savedAtt; $attemptsRoot = $savedRoot
+          }
+          Write-Host "End-to-end -CheckOnly, attempt-id reuse, lastVerifiedChange, and parent preservation OK ($syncTxt)"
           exit 0
 
       - name: Run check-laptop.cmd --check --no-launch
@@ -428,6 +464,8 @@ jobs:
             echo Expected post-run [I] exit code 4 to propagate on [Q], got %ERRORLEVEL%
             exit /b 1
           )
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$dirs = @(Get-ChildItem -LiteralPath (Join-Path $env:FLUX_STATE_DIR 'attempts') -Directory); if ($dirs.Count -ne 2) { throw ('Expected 2 attempt dirs (parent+child) after [1]->[I], got ' + $dirs.Count) }; $p = $dirs | Where-Object { $_.Name -notlike 'win-wiz-*' }; $c = $dirs | Where-Object { $_.Name -like 'win-wiz-*' }; $pj = Get-Content (Join-Path $p.FullName 'attempt.json') -Raw; $cj = Get-Content (Join-Path $c.FullName 'attempt.json') -Raw; if (-not ($pj -match '\"result\": \"SUCCESS\"')) { throw ('Parent overwritten: ' + $pj) }; if (-not ($cj -match '\"result\": \"FAILED\"')) { throw ('Child not FAILED: ' + $cj) }; $pe = Get-Content (Join-Path $p.FullName 'events.log') -Raw; if (-not ($pe -match $c.Name)) { throw ('Parent missing linked child ' + $c.Name) }"
+          if errorlevel 1 exit /b 1
           REM Verify findstr IN_PROGRESS guard does not clobber a finalized SUCCESS attempt whose summary mentions IN_PROGRESS.
           set "FLUX_STATE_DIR=%RUNNER_TEMP%\st-nocl"
           if exist "%FLUX_STATE_DIR%" rmdir /s /q "%FLUX_STATE_DIR%"

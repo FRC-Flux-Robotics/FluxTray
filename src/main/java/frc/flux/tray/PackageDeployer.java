@@ -496,33 +496,62 @@ public final class PackageDeployer {
           || !manifest.configSha().equalsIgnoreCase(liveStamp.configSha())) {
         return Optional.empty();
       }
+      Path deployDir = tempExtract.resolve("deploy");
+      Files.createDirectories(deployDir);
+      Path pkgConfigsDir = deployDir.resolve("configs");
+      boolean hasParams = Files.isRegularFile(pkgConfigsDir.resolve("parameters.csv"));
+      String stableCfgSha = hasParams ? new FluxFig(pkgConfigsDir).getConfigSha256() : null;
       String rawDirective = robot.readRemoteText("deploy/configs/" + FluxFig.ACTIVE_PROFILE_FILE);
+      boolean equivalentStableDirective = false;
       if (rawDirective != null && !rawDirective.isBlank()) {
         try {
           FluxFig.ActiveProfileDirective dir = FluxFig.parseActiveProfileDirective(rawDirective);
+          String expectedDirSha =
+              (stableCfgSha != null && !stableCfgSha.isBlank())
+                  ? stableCfgSha
+                  : manifest.configSha();
+          boolean profileMatches =
+              expectedRobotId == null
+                  || !FluxContracts.isKnownRobotId(expectedRobotId)
+                  || (dir.profile() != null
+                      && expectedRobotId.equalsIgnoreCase(dir.profile().trim()));
+          boolean shaMatches =
+              dir.expectedConfigSha256() != null
+                  && !dir.expectedConfigSha256().isBlank()
+                  && expectedDirSha != null
+                  && !expectedDirSha.isBlank()
+                  && dir.expectedConfigSha256().trim().equalsIgnoreCase(expectedDirSha.trim());
           if (dir.mode() != FluxFig.Mode.PRODUCTION
               || !"STABLE".equalsIgnoreCase(dir.channel())
               || (dir.preset() != null
                   && !dir.preset().isBlank()
-                  && !"STABLE".equalsIgnoreCase(dir.preset()))) {
+                  && !"STABLE".equalsIgnoreCase(dir.preset()))
+              || !profileMatches
+              || !shaMatches) {
             return Optional.empty();
           }
+          equivalentStableDirective = true;
         } catch (IllegalArgumentException badDir) {
           return Optional.empty();
         }
       }
-      Path deployDir = tempExtract.resolve("deploy");
-      Files.createDirectories(deployDir);
-      if (!detectPackageVsLiveConfigDiffs(deployDir.resolve("configs"), robot).isEmpty()) {
+      if (!detectPackageVsLiveConfigDiffs(pkgConfigsDir, robot).isEmpty()) {
         return Optional.empty();
       }
       Files.writeString(
           deployDir.resolve(FluxContracts.DEPLOY_STAMP_FILENAME),
           rawLiveStamp,
           StandardCharsets.UTF_8);
-      String expectedDeploySha = RobotFileOps.localDirectorySha256(deployDir);
+      String baseDeploySha = RobotFileOps.localDirectorySha256(deployDir);
+      String liveExpectedDeploySha = baseDeploySha;
+      if (equivalentStableDirective) {
+        Path directiveFile = pkgConfigsDir.resolve(FluxFig.ACTIVE_PROFILE_FILE);
+        Files.createDirectories(pkgConfigsDir);
+        Files.writeString(directiveFile, rawDirective, StandardCharsets.UTF_8);
+        liveExpectedDeploySha = RobotFileOps.localDirectorySha256(deployDir);
+      }
       String liveDeploySha = robot.remoteDirectorySha256("deploy");
-      if (liveDeploySha == null || !expectedDeploySha.equalsIgnoreCase(liveDeploySha)) {
+      if (liveDeploySha == null || !liveExpectedDeploySha.equalsIgnoreCase(liveDeploySha)) {
         return Optional.empty();
       }
       if (PostRestartVerifier.verifyBootRunMeta(
@@ -530,13 +559,10 @@ public final class PackageDeployer {
           != null) {
         return Optional.empty();
       }
-      Path pkgConfigsDir = deployDir.resolve("configs");
-      boolean hasParams = Files.isRegularFile(pkgConfigsDir.resolve("parameters.csv"));
-      String stableCfgSha = hasParams ? new FluxFig(pkgConfigsDir).getConfigSha256() : null;
       if (verifyRecoveryCopy(
               robot,
               incomingJarSha,
-              liveDeploySha,
+              baseDeploySha,
               manifest.packageName(),
               manifest.gitSha(),
               manifest.configSha(),

@@ -8095,13 +8095,35 @@ public final class FluxTrayTest {
 
     Path localKey = temp.resolve("client-ssh/id_ed25519");
     RobotBootstrapper bootstrapper = new RobotBootstrapper(stubKeyInstaller, 2_000L, 25L);
+    // Bootstrap refuses before installing a key when passwordless SSH is absent.
+    boolean refusedBeforeKey = false;
+    try {
+      bootstrapper.bootstrap("chassis_3", rioOps, deployer, localKey, false, stableZip, false);
+    } catch (RobotBootstrapper.SshAccessRequiredException expected) {
+      refusedBeforeKey = true;
+    }
+    assertTrue(refusedBeforeKey, "Bootstrap requires separate mentor SSH prerequisite first");
+    assertEquals(0, interactiveInstalls.get(), "Zero interactive key installs during bootstrap");
+    assertTrue(
+        !Files.exists(rio.rootDir().resolve(".ssh/authorized_keys")),
+        "authorized_keys untouched when bootstrap refuses");
+
+    // Separate mentor prerequisite installs and verifies SSH access without writing identity/code.
+    assertTrue(
+        bootstrapper.installSshAccessPrerequisite(rioOps, localKey, null),
+        "Mentor prerequisite used interactive install");
+    assertEquals(1, interactiveInstalls.get(), "Interactive install invoked once");
+    assertTrue(
+        !Files.exists(rio.rootDir().resolve("robot-identity.txt")),
+        "Mentor prerequisite leaves robot-identity.txt untouched");
+
     RobotBootstrapper.BootstrapResult first =
         bootstrapper.bootstrap("chassis_3", rioOps, deployer, localKey, false, stableZip, false);
 
     assertEquals("CHASSIS_3", first.robotId(), "Bootstrap normalized robotId");
     assertTrue(first.sshKeyInstalled(), "SSH key installed");
-    assertTrue(first.usedInteractiveKeyInstall(), "Used interactive fallback on virgin roboRIO");
-    assertEquals(1, interactiveInstalls.get(), "Interactive install invoked once");
+    assertTrue(!first.usedInteractiveKeyInstall(), "Bootstrap never runs interactive key install");
+    assertEquals(1, interactiveInstalls.get(), "Interactive install still invoked once");
     assertTrue(first.heartbeatConfirmed(), "Matching CHASSIS_3 DISABLED heartbeat confirmed");
     assertEquals("025CDDCC", first.hardwareSerial(), "Hardware serial normalized without 0x");
     assertEquals(

@@ -27,6 +27,16 @@ public final class RobotBootstrapper {
   public static final long DEFAULT_HEARTBEAT_WAIT_MS = PostRestartVerifier.DEFAULT_TIMEOUT_MS;
   public static final long DEFAULT_POLL_INTERVAL_MS = 500L;
 
+  /**
+   * Raised when guided bootstrap is invoked before passwordless SSH access is verified via the
+   * separate mentor prerequisite ({@link #installSshAccessPrerequisite}).
+   */
+  public static final class SshAccessRequiredException extends IllegalStateException {
+    public SshAccessRequiredException(String message) {
+      super(message);
+    }
+  }
+
   /** Port isolating local {@code ssh-keygen} and interactive first-time key upload for testing. */
   public interface LocalKeyInstaller {
     /** Ensures {@code privateKeyPath} and {@code .pub} exist and returns the trimmed public key. */
@@ -250,6 +260,61 @@ public final class RobotBootstrapper {
         onStepVerified);
   }
 
+  /**
+   * Separate mentor-only prerequisite: ensures a local Ed25519 keypair and installs the public key
+   * interactively when passwordless SSH is not yet configured. Performs no robot identity, package,
+   * restart, or log-backup changes; returns {@code true} if interactive installation ran.
+   */
+  public boolean installSshAccessPrerequisite(
+      RobotFileOps robot, Path sshPrivateKeyPath, Consumer<String> progress) throws IOException {
+    Objects.requireNonNull(robot, "robot must not be null");
+    Consumer<String> emit = progress != null ? progress : msg -> {};
+    RobotFileOps recoveryOps = robot.forRecoveryRestore();
+    Path keyPath = sshPrivateKeyPath != null ? sshPrivateKeyPath : defaultEd25519KeyPath();
+    String pubKey =
+        RobotFileOps.validateSshPublicKeyLine(keyInstaller.ensureLocalEd25519PublicKey(keyPath));
+    String user =
+        "systemcore-2027".equalsIgnoreCase(recoveryOps.controllerPlatform())
+            ? "systemcore"
+            : "lvuser";
+    if (recoveryOps.isReachable()) {
+      recoveryOps.assertRobotDisabledForTransfer("installSshAccessPrerequisite");
+      recoveryOps.installSshPublicKey(pubKey);
+      emit.accept(
+          "Passwordless SSH is already active and verified for "
+              + user
+              + "@"
+              + recoveryOps.activeHost()
+              + ".");
+      return false;
+    }
+    emit.accept(
+        "Mentor prerequisite: ensure the robot is Disabled and off-field before entering the SSH"
+            + " password.");
+    emit.accept(
+        "Installing Ed25519 key interactively for "
+            + user
+            + "@"
+            + recoveryOps.activeHost()
+            + "...");
+    keyInstaller.installKeyInteractively(
+        recoveryOps.activeHost(), user, recoveryOps.transport().remoteHomeDir(), pubKey);
+    if (!recoveryOps.isReachable()) {
+      throw new IOException(
+          "Passwordless SSH verification failed for "
+              + user
+              + "@"
+              + recoveryOps.activeHost()
+              + " after installing "
+              + keyPath.getFileName()
+              + ".pub");
+    }
+    emit.accept(
+        "SSH key installed and verified. Re-run Check Target and Initialize Robot — no identity,"
+            + " package, or backup changes were made.");
+    return true;
+  }
+
   BootstrapResult bootstrap(
       String rawRobotId,
       RobotFileOps robot,
@@ -310,7 +375,16 @@ public final class RobotBootstrapper {
     DeployStamp alreadyVerifiedStamp = null;
     boolean installedOrRestarted = false;
     boolean reachableBeforeKey = recoveryOps.isReachable();
-    if (reachableBeforeKey) {
+    if (!reachableBeforeKey) {
+      throw new SshAccessRequiredException(
+          "Passwordless SSH access is not verified yet on "
+              + recoveryOps.activeHost()
+              + ". Complete the separate mentor SSH prerequisite (--install-ssh-key --host "
+              + recoveryOps.activeHost()
+              + ") first, then re-run Check Target so target, serial, Disabled/off-field, and"
+              + " backup checks run before any write.");
+    }
+    {
       recoveryOps.assertRobotDisabledForTransfer("bootstrapRoboRio:" + robotId);
       preSerial = readSerialQuietly(recoveryOps);
       assertSerialAndOwnershipBeforeWrite(
@@ -471,55 +545,14 @@ public final class RobotBootstrapper {
       Path keyPath = sshPrivateKeyPath != null ? sshPrivateKeyPath : defaultEd25519KeyPath();
       String pubKey =
           RobotFileOps.validateSshPublicKeyLine(keyInstaller.ensureLocalEd25519PublicKey(keyPath));
-      if (reachableBeforeKey) {
-        recoveryOps.installSshPublicKey(pubKey);
-        emit.accept("    SSH key verified.");
-      } else {
-        usedInteractive = true;
-        String user =
-            "systemcore-2027".equalsIgnoreCase(recoveryOps.controllerPlatform())
-                ? "systemcore"
-                : "lvuser";
-        emit.accept(
-            "    Installing Ed25519 key interactively for "
-                + user
-                + "@"
-                + recoveryOps.activeHost()
-                + "...");
-        keyInstaller.installKeyInteractively(
-            recoveryOps.activeHost(), user, recoveryOps.transport().remoteHomeDir(), pubKey);
-        if (!recoveryOps.isReachable()) {
-          throw new IOException(
-              "Passwordless SSH verification failed for "
-                  + user
-                  + "@"
-                  + recoveryOps.activeHost()
-                  + " after installing "
-                  + keyPath.getFileName()
-                  + ".pub");
-        }
-        emit.accept("    SSH key installed and verified.");
-      }
+      recoveryOps.installSshPublicKey(pubKey);
+      emit.accept("    SSH key verified.");
       sshKeyInstalled = true;
-      emitStep.accept(
-          RobotSetupStateStore.SetupStep.SSH_KEY_VERIFIED,
-          usedInteractive ? "SSH key installed interactively and verified." : "SSH key verified.");
+      emitStep.accept(RobotSetupStateStore.SetupStep.SSH_KEY_VERIFIED, "SSH key verified.");
     } else {
       emit.accept("[" + step + "/" + totalSteps + "] Skipping SSH key setup (--skip-ssh-key).");
     }
 
-    if (!reachableBeforeKey) {
-      recoveryOps.assertRobotDisabledForTransfer("bootstrapRoboRio:" + robotId);
-      preSerial = readSerialQuietly(recoveryOps);
-      assertSerialAndOwnershipBeforeWrite(
-          robotId,
-          preSerial,
-          allowSerialReplacement,
-          expectedHardwareSerial,
-          recoveryOps,
-          deployer,
-          forceDeploy);
-    }
     if (beforeWrite != null && !beforeWriteRan) {
       beforeWrite.run(recoveryOps);
       recoveryOps.assertRobotDisabledForTransfer("bootstrapRoboRio:" + robotId);

@@ -17,6 +17,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.util.List;
 import java.util.Locale;
+import java.util.Optional;
 import java.util.function.LongSupplier;
 
 /**
@@ -489,6 +490,9 @@ public final class FluxTrayMain {
       case ROBOT_STATUS -> {
         return printRobotStatus(cmd, clockMs);
       }
+      case INSTALL_SSH_KEY -> {
+        return executeInstallSshKey(cmd, clockMs);
+      }
       case BOOTSTRAP_ROBORIO -> {
         return executeBootstrapRoboRio(cmd, clockMs);
       }
@@ -919,6 +923,78 @@ public final class FluxTrayMain {
         parentAttemptId);
   }
 
+  private static int executeInstallSshKey(ParsedCommand cmd, LongSupplier clockMs)
+      throws IOException {
+    String sshKeyOpt = cmd.optionOrNull("--ssh-key");
+    Path sshKey = (sshKeyOpt != null && !sshKeyOpt.isBlank()) ? Path.of(sshKeyOpt.trim()) : null;
+    String requestedAttemptId = cmd.optionOrNull("--attempt-id");
+    if (requestedAttemptId != null
+        && !requestedAttemptId.isBlank()
+        && !AttemptJournal.isSafeAttemptId(requestedAttemptId)) {
+      System.err.println("ERROR: Invalid --attempt-id: '" + requestedAttemptId + "'");
+      return FluxTrayCli.USAGE_EXIT_CODE;
+    }
+    String cleanParent = requestedAttemptId != null ? requestedAttemptId.trim() : "";
+    RobotSafetyLockout lockout = new RobotSafetyLockout();
+    RobotFileOps robot = buildRobotFileOps(cmd, lockout, clockMs);
+    Path stateDir = resolveStateDir(cmd);
+    AttemptJournal.AttemptHandle attempt =
+        startCliAttempt(
+            cmd,
+            clockMs,
+            AttemptJournal.AttemptKind.INITIALIZE,
+            cmd.optionOrDefault("--robot", ""),
+            robot,
+            "",
+            cleanParent);
+    if (!attempt.saveStatus().saved()) {
+      System.err.println(
+          "ERROR: Robot check blocked — Local attempt record is not writable ("
+              + attempt.saveStatus().warning()
+              + "). No SSH key changes were made.");
+      return 1;
+    }
+    AttemptJournal linkJournal =
+        !cleanParent.isEmpty()
+            ? new AttemptJournal(
+                stateDir, clockMs, null, ReleaseVersionHelper.detectCurrentVersion())
+            : null;
+    try {
+      boolean usedInteractive =
+          new RobotBootstrapper()
+              .installSshAccessPrerequisite(
+                  robot,
+                  sshKey,
+                  line -> {
+                    attempt.recordOutput(line);
+                    System.out.println(line);
+                    System.out.flush();
+                  });
+      String msg =
+          usedInteractive
+              ? "Mentor SSH key installed and verified for " + robot.activeHost() + "."
+              : "Passwordless SSH already verified for " + robot.activeHost() + ".";
+      String next = "Re-run Check Target (and then Initialize Robot) before making setup writes.";
+      attempt.setNextAction(next);
+      attempt.finish(AttemptJournal.AttemptResult.SUCCESS, "0", msg);
+      if (linkJournal != null) {
+        linkJournal.recordLinkedOutcome(
+            cleanParent, "ssh-prerequisite", "SSH_ACCESS_VERIFIED", next, msg);
+      }
+      return 0;
+    } catch (Exception ex) {
+      String msg = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
+      String next = "Verify controller connection/password and retry --install-ssh-key.";
+      attempt.setNextAction(next);
+      attempt.finish(AttemptJournal.AttemptResult.FAILED, "1", msg);
+      if (linkJournal != null) {
+        linkJournal.recordLinkedOutcome(
+            cleanParent, "ssh-prerequisite", "SSH_ACCESS_FAILED", next, msg);
+      }
+      throw ex;
+    }
+  }
+
   private static int executeBootstrapRoboRio(ParsedCommand cmd, LongSupplier clockMs)
       throws IOException {
     String robotId;
@@ -1282,13 +1358,27 @@ public final class FluxTrayMain {
           res.heartbeatConfirmed()
               && (mode == RobotSetupStateStore.SetupMode.IDENTITY_ONLY || res.stablePromoted());
       if (fullVerified && mode == RobotSetupStateStore.SetupMode.FULL_STABLE) {
+        String effectiveCfg = RobotSetupStateStore.readEffectiveConfigSummary(robot);
+        PackageDeployer.RecoveryCopyStatus recoveryCopy =
+            PackageDeployer.inspectRecoveryCopy(robot);
+        String serialPart = res.hardwareSerial().isBlank() ? "UNKNOWN" : res.hardwareSerial();
         String msg =
             "Robot setup verified for "
                 + res.robotId()
+                + " (serial="
+                + serialPart
+                + ", build="
+                + seededVer
+                + ", settings="
+                + effectiveCfg
+                + ", recovery="
+                + recoveryCopy.state()
+                + ": "
+                + recoveryCopy.summary()
                 + (res.installedOrRestarted()
                     ? ""
-                    : " (already up to date — no reinstall or restart)")
-                + " [checked "
+                    : "; already up to date — no reinstall or restart")
+                + ") [checked "
                 + checkedIso
                 + "]. "
                 + RobotSetupStateStore.ENABLE_NOTICE;
@@ -1398,6 +1488,32 @@ public final class FluxTrayMain {
               blocked);
         }
       }
+    } catch (RobotBootstrapper.SshAccessRequiredException sshEx) {
+      String msg =
+          "Robot check blocked — "
+              + (sshEx.getMessage() != null ? sshEx.getMessage() : "SSH access required");
+      String next =
+          "Run the separate mentor --install-ssh-key prerequisite, then re-run Check Target and"
+              + " Initialize Robot.";
+      System.err.println("ERROR: " + msg);
+      System.err.println("Next Action: " + next);
+      setupStore.advanceVerifiedStep(
+          setupSession[0],
+          setupSession[0].lastVerifiedStep(),
+          RobotSetupStateStore.SessionStatus.PAUSED_CANCELLED,
+          msg,
+          "",
+          "",
+          "");
+      if (attempt != null) {
+        attempt.setNextAction(next);
+        attempt.finish(AttemptJournal.AttemptResult.HELD, "NEEDS_SSH_ACCESS", msg);
+      }
+      if (linkJournal != null) {
+        linkJournal.recordLinkedOutcome(
+            cleanParent, "initialize-needs-ssh", "NEEDS_SSH_ACCESS", next, msg);
+      }
+      return 1;
     } catch (PackageDeployer.BackupFailedException bfe) {
       String msg =
           bfe.getMessage() != null && bfe.getMessage().startsWith("Backup blocked")
@@ -1503,8 +1619,12 @@ public final class FluxTrayMain {
               + "] git="
               + res.seededStableStamp().gitSha()
               + " config="
-              + res.seededStableStamp().configSha()
-              + " (recovery copy verified)");
+              + res.seededStableStamp().configSha());
+      System.out.println(
+          "Effective Config  : " + RobotSetupStateStore.readEffectiveConfigSummary(robot));
+      PackageDeployer.RecoveryCopyStatus recStatus = PackageDeployer.inspectRecoveryCopy(robot);
+      System.out.println(
+          "Recovery Copy     : " + recStatus.state() + " (" + recStatus.summary() + ")");
       String cfgWarn = deployer.getLastDeployConfigWarning();
       if (cfgWarn != null && !cfgWarn.isBlank()) {
         System.out.println("Config Warning    : " + cfgWarn);
@@ -1517,10 +1637,17 @@ public final class FluxTrayMain {
   private static int printRobotStatus(ParsedCommand cmd, LongSupplier clockMs) throws IOException {
     RobotSafetyLockout lockout = new RobotSafetyLockout();
     RobotFileOps robot = buildRobotFileOps(cmd, lockout, clockMs);
-    return printRobotStatus(robot, cmd.optionOrNull("--robot"));
+    String pkgOpt = cmd.optionOrNull("--package");
+    Path expectedPkg = (pkgOpt != null && !pkgOpt.isBlank()) ? Path.of(pkgOpt.trim()) : null;
+    return printRobotStatus(robot, cmd.optionOrNull("--robot"), expectedPkg);
   }
 
   static int printRobotStatus(RobotFileOps robot, String expectedRobot) throws IOException {
+    return printRobotStatus(robot, expectedRobot, null);
+  }
+
+  static int printRobotStatus(RobotFileOps robot, String expectedRobot, Path expectedPackageZip)
+      throws IOException {
     PackageDeployer.RobotCodeStatus status = PackageDeployer.inspectRobotCode(robot);
     printStatusRecord(status);
     if (status.generation() != PackageDeployer.CodeGeneration.UNREACHABLE) {
@@ -1633,6 +1760,16 @@ public final class FluxTrayMain {
         System.out.println("Run Metadata      : UNKNOWN (unreadable)");
       }
       String effectiveConfig = RobotSetupStateStore.readEffectiveConfigSummary(robot);
+      FluxFig.ActiveProfileDirective activeDir = null;
+      String directiveError = null;
+      try {
+        String rawDir = robot.readRemoteText("deploy/configs/" + FluxFig.ACTIVE_PROFILE_FILE);
+        if (rawDir != null && !rawDir.isBlank()) {
+          activeDir = FluxFig.parseActiveProfileDirective(rawDir);
+        }
+      } catch (IOException | IllegalArgumentException ex) {
+        directiveError = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
+      }
       PackageDeployer.RecoveryCopyStatus recoveryCopy = PackageDeployer.inspectRecoveryCopy(robot);
       String checkedAt = Instant.ofEpochMilli(robot.clockMs().getAsLong()).toString();
       System.out.println("Effective Config  : " + effectiveConfig);
@@ -1653,7 +1790,7 @@ public final class FluxTrayMain {
         System.out.println(
             "Recent Log Errors : UNKNOWN (" + scan.status() + ": " + scan.detail() + ")");
       }
-      String verdict =
+      String consistencyVerdict =
           computeReadOnlySetupVerdict(
               rawExpected,
               identity,
@@ -1665,9 +1802,90 @@ public final class FluxTrayMain {
               metaGit,
               metaCfg,
               effectiveConfig,
+              activeDir,
+              directiveError,
               recoveryCopy,
               scan,
               hasFwMismatch);
+      String verificationMode;
+      String verdict;
+      if (expectedPackageZip != null) {
+        String pkgFileName = expectedPackageZip.getFileName().toString();
+        if (!Files.isRegularFile(expectedPackageZip)) {
+          System.out.println("Approved Bundle   : MISSING (" + pkgFileName + ")");
+          verificationMode = "APPROVED_BUNDLE_INVALID";
+          verdict =
+              "Robot check blocked — Selected approved bundle not found ("
+                  + pkgFileName
+                  + "); stage a clean STABLE package and retry.";
+        } else {
+          try {
+            FluxContracts.PackageManifest manifest =
+                PackageDeployer.validatePackageArchiveLocally(
+                    expectedPackageZip, robot.controllerPlatform());
+            System.out.println(
+                "Approved Bundle   : "
+                    + pkgFileName
+                    + " ("
+                    + manifest.packageName()
+                    + " ["
+                    + manifest.channel()
+                    + "] git="
+                    + manifest.gitSha()
+                    + " cfg="
+                    + manifest.configSha()
+                    + ")");
+            if (!"STABLE".equalsIgnoreCase(manifest.channel()) || manifest.gitDirty()) {
+              verificationMode = "APPROVED_BUNDLE_INVALID";
+              verdict =
+                  "Robot check blocked — Selected bundle "
+                      + pkgFileName
+                      + " is not a clean STABLE package.";
+            } else if (!"CONSISTENCY_OK".equals(consistencyVerdict)) {
+              verificationMode = "APPROVED_BUNDLE_CHECK_BLOCKED";
+              verdict = consistencyVerdict;
+            } else {
+              Optional<PackageDeployer.DeployStamp> matched =
+                  PackageDeployer.checkAlreadyVerifiedStable(
+                      expectedPackageZip, robot, robotForSerial);
+              if (matched.isPresent()) {
+                verificationMode = "APPROVED_BUNDLE_MATCH";
+                verdict = "Robot setup verified";
+              } else {
+                verificationMode = "APPROVED_BUNDLE_MISMATCH";
+                verdict =
+                    "Robot check blocked — Controller does not match selected approved bundle "
+                        + pkgFileName
+                        + " ("
+                        + manifest.packageName()
+                        + " git="
+                        + manifest.gitSha()
+                        + "); run guided Initialize Robot.";
+              }
+            }
+          } catch (IOException | RuntimeException pkgEx) {
+            System.out.println("Approved Bundle   : INVALID (" + pkgFileName + ")");
+            verificationMode = "APPROVED_BUNDLE_INVALID";
+            verdict =
+                "Robot check blocked — Selected approved bundle is invalid ("
+                    + pkgEx.getMessage()
+                    + ").";
+          }
+        }
+      } else {
+        System.out.println(
+            "Approved Bundle   : NONE (pass --package <STABLE.fluxpkg.zip> to verify against an"
+                + " approved bundle)");
+        verificationMode = "CONSISTENCY_CHECK_ONLY";
+        if ("CONSISTENCY_OK".equals(consistencyVerdict)) {
+          verdict =
+              "Robot check blocked — Consistency check passed, but no approved bundle was supplied"
+                  + " (pass --package <STABLE.fluxpkg.zip> to verify).";
+        } else {
+          verdict = consistencyVerdict;
+        }
+      }
+      System.out.println("Verification Mode : " + verificationMode);
       System.out.println("Setup Verdict     : " + verdict);
       System.out.println("Enable Notice     : " + RobotSetupStateStore.ENABLE_NOTICE);
       System.out.println(
@@ -1688,6 +1906,8 @@ public final class FluxTrayMain {
       String metaGit,
       String metaCfg,
       String effectiveConfig,
+      FluxFig.ActiveProfileDirective activeDir,
+      String directiveError,
       PackageDeployer.RecoveryCopyStatus recoveryCopy,
       RobotFileOps.LogErrorScanResult scan,
       boolean hasFwMismatch) {
@@ -1759,20 +1979,48 @@ public final class FluxTrayMain {
           + stamp.gitSha()
           + "); restart or re-run guided Initialize Robot.";
     }
+    if (directiveError != null) {
+      return "Robot check blocked — Active config directive unreadable or invalid ("
+          + directiveError
+          + "); reset settings to STABLE or run guided Initialize Robot.";
+    }
+    if (activeDir != null
+        && (activeDir.mode() != FluxFig.Mode.PRODUCTION
+            || !"STABLE".equalsIgnoreCase(activeDir.channel()))) {
+      return "Robot check blocked — Active config directive is not STABLE/PRODUCTION (channel="
+          + activeDir.channel()
+          + ", mode="
+          + activeDir.mode()
+          + "); reset settings to STABLE or run guided Initialize Robot.";
+    }
     if (!stamp.configSha().isBlank() && !stamp.configSha().equalsIgnoreCase(metaCfg)) {
-      int metaIdx = effectiveConfig.indexOf("[boot run-meta:");
-      String directiveOnly = metaIdx >= 0 ? effectiveConfig.substring(0, metaIdx) : effectiveConfig;
-      boolean matchesActiveDirective =
-          !metaCfg.isBlank()
+      String dirSha = activeDir != null ? activeDir.expectedConfigSha256() : "";
+      boolean matchesApprovedDirective =
+          activeDir != null
+              && activeDir.mode() == FluxFig.Mode.PRODUCTION
+              && "STABLE".equalsIgnoreCase(activeDir.channel())
+              && dirSha != null
+              && !dirSha.isBlank()
+              && !metaCfg.isBlank()
               && !"UNKNOWN".equalsIgnoreCase(metaCfg)
-              && directiveOnly.contains("cfg=" + metaCfg);
-      if (!matchesActiveDirective) {
+              && dirSha.trim().equalsIgnoreCase(metaCfg.trim());
+      if (!matchesApprovedDirective) {
         return "Robot check blocked — Running config ("
             + metaCfg
             + ") differs from deploy stamp ("
             + stamp.configSha()
             + "); restart or re-run guided Initialize Robot.";
       }
+    }
+    if (activeDir != null
+        && activeDir.expectedConfigSha256() != null
+        && !activeDir.expectedConfigSha256().isBlank()
+        && !activeDir.expectedConfigSha256().trim().equalsIgnoreCase(metaCfg.trim())) {
+      return "Robot check blocked — Running config ("
+          + metaCfg
+          + ") differs from active-profile.txt ("
+          + activeDir.expectedConfigSha256()
+          + "); restart or re-run guided Initialize Robot.";
     }
     if (effectiveConfig.startsWith("UNKNOWN")) {
       return "Robot check blocked — Effective config could not be read (" + effectiveConfig + ").";
@@ -1792,7 +2040,7 @@ public final class FluxTrayMain {
           + scan.lines().size()
           + " recent robot log error(s); inspect before enabling.";
     }
-    return "Robot setup verified";
+    return "CONSISTENCY_OK";
   }
 
   static String formatStatusRecord(PackageDeployer.RobotCodeStatus status) {

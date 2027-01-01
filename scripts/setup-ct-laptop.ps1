@@ -32,6 +32,7 @@ param(
   [switch]$SkipRobotCheck,
   [switch]$OpenSetup,
   [string]$AttemptId = "",
+  [string]$ParentAttemptId = "",
   [string]$WizardStatusFile = "",
   [int]$WizardAckTimeoutSec = 15
 )
@@ -68,6 +69,14 @@ if (-not [string]::IsNullOrWhiteSpace($AttemptId)) {
 if ([string]::IsNullOrEmpty($attemptId)) {
   $attemptId = "{0}_LAPTOP_SETUP_{1}_{2}" -f (Get-Date).ToUniversalTime().ToString("yyyyMMdd-HHmmss-fff"), $PID, ([Guid]::NewGuid().ToString("N").Substring(0, 8))
 }
+$parentAttemptId = ""
+if (-not [string]::IsNullOrWhiteSpace($ParentAttemptId)) {
+  $candParent = $ParentAttemptId.Trim()
+  if (($candParent -match '^[A-Za-z0-9._-]{4,96}$') -and (-not $candParent.Contains("..")) -and ($candParent -ne $attemptId)) {
+    $parentAttemptId = $candParent
+  }
+}
+$trayAttemptId = if (-not [string]::IsNullOrEmpty($parentAttemptId)) { $parentAttemptId } else { $attemptId }
 $attemptsRoot = Join-Path $StateDir "attempts"
 $attemptDir = Join-Path $attemptsRoot $attemptId
 $existingEventsPath = Join-Path $attemptDir "events.log"
@@ -77,15 +86,6 @@ if (Test-Path -LiteralPath $existingEventsPath -PathType Leaf) {
       if (-not [string]::IsNullOrWhiteSpace($evLine)) {
         $attemptEvents.Add($evLine) | Out-Null
       }
-    }
-  } catch { }
-}
-$lastVerifiedFile = Join-Path $attemptsRoot "last-verified-change.json"
-if (Test-Path -LiteralPath $lastVerifiedFile -PathType Leaf) {
-  try {
-    $lvRaw = Get-Content -LiteralPath $lastVerifiedFile -Raw -Encoding UTF8 -ErrorAction Stop
-    if ($lvRaw -match '"summary"\s*:\s*"((?:\\.|[^"\\])*)"') {
-      $attemptLastVerifiedChange = ConvertTo-SanitizedLine $Matches[1]
     }
   } catch { }
 }
@@ -210,7 +210,7 @@ function Reconcile-InterruptedSetupAttempts {
   $nowIso = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
   $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
   Get-ChildItem -Path $attemptsRoot -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-    if ($_.Name -eq $attemptId) { return }
+    if ($_.Name -eq $attemptId -or ((-not [string]::IsNullOrEmpty($parentAttemptId)) -and ($_.Name -eq $parentAttemptId))) { return }
     $jsonPath = Join-Path $_.FullName "attempt.json"
     if (-not (Test-Path $jsonPath)) { return }
     try {
@@ -260,6 +260,7 @@ function Write-AttemptFiles([string]$NewEventLine) {
   $json = @"
 {
   "attemptId": "$(Escape-JsonString $attemptId)",
+  "parentAttemptId": "$(Escape-JsonString $parentAttemptId)",
   "kind": "LAPTOP_SETUP",
   "result": "$attemptResult",
   "startedAtEpochMs": $attemptStartedMs,
@@ -281,10 +282,12 @@ function Write-AttemptFiles([string]$NewEventLine) {
   "summary": "$(Escape-JsonString $safeSummary)"
 }
 "@
+  $parentLine = if (-not [string]::IsNullOrEmpty($parentAttemptId)) { @("Parent Attempt ID    : $parentAttemptId") } else { @() }
   $rep = @(
     "FLUX 10413 — FluxTray Attempt Report",
     "====================================",
-    "Attempt ID           : $attemptId",
+    "Attempt ID           : $attemptId"
+  ) + $parentLine + @(
     "Operation            : LAPTOP_SETUP",
     "Result               : $attemptResult",
     "Phase                : $safePhase",
@@ -320,6 +323,49 @@ function Record-AttemptPhase([string]$Phase, [string]$Detail) {
   $script:attemptPhase = $Phase
   $script:attemptSummary = $Detail
   Write-AttemptFiles $line
+}
+
+function Append-LinkedParentOutcome([string]$Phase, [string]$Outcome, [string]$NextAction, [string]$Detail) {
+  if ([string]::IsNullOrEmpty($parentAttemptId)) { return }
+  $pDir = Join-Path $attemptsRoot $parentAttemptId
+  $pJson = Join-Path $pDir "attempt.json"
+  if (-not (Test-Path -LiteralPath $pJson -PathType Leaf)) { return }
+  $nowIso = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+  $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+  $safePhase = ConvertTo-SanitizedLine $Phase
+  $safeOutcome = ConvertTo-SanitizedLine $Outcome
+  $safeNext = ConvertTo-SanitizedLine $NextAction
+  $safeDetail = ConvertTo-SanitizedLine $Detail
+  $evLine = "$nowIso [PHASE] $safePhase ($safeOutcome, child=$attemptId): $safeDetail"
+  try {
+    [System.IO.File]::AppendAllText((Join-Path $pDir "events.log"), $evLine + "`n", $utf8NoBom)
+    $pRep = Join-Path $pDir "report.txt"
+    if (Test-Path -LiteralPath $pRep -PathType Leaf) {
+      $footer = "`n$evLine`nLinked Outcome       : $safeOutcome (child=$attemptId)`nNext Action          : $safeNext`n"
+      [System.IO.File]::AppendAllText($pRep, $footer, $utf8NoBom)
+    }
+    $raw = Get-Content -LiteralPath $pJson -Raw -Encoding UTF8 -ErrorAction Stop
+    $updated = $raw -replace '"updatedAtEpochMs"\s*:\s*\d+', ('"updatedAtEpochMs": ' + $nowMs)
+    if ($updated -match '"lastPhase"\s*:\s*"(?:\\.|[^"\\])*"') {
+      $repPhase = ('"lastPhase": "' + (Escape-JsonString $safePhase) + '"').Replace('$', '$$')
+      $updated = $updated -replace '"lastPhase"\s*:\s*"(?:\\.|[^"\\])*"', $repPhase
+    }
+    if ($updated -match '"nextAction"\s*:\s*"(?:\\.|[^"\\])*"') {
+      $repNext = ('"nextAction": "' + (Escape-JsonString $safeNext) + '"').Replace('$', '$$')
+      $updated = $updated -replace '"nextAction"\s*:\s*"(?:\\.|[^"\\])*"', $repNext
+    }
+    if ($updated -match '"linkedOutcome"\s*:\s*"(?:\\.|[^"\\])*"') {
+      $repOutcome = ('"linkedOutcome": "' + (Escape-JsonString $safeOutcome) + '"').Replace('$', '$$')
+      $updated = $updated -replace '"linkedOutcome"\s*:\s*"(?:\\.|[^"\\])*"', $repOutcome
+    } else {
+      $closeIdx = $updated.LastIndexOf("}")
+      if ($closeIdx -gt 0) {
+        $before = $updated.Substring(0, $closeIdx).TrimEnd()
+        $updated = $before + ",`n  `"linkedOutcome`": `"" + (Escape-JsonString $safeOutcome) + "`"`n}`n"
+      }
+    }
+    Write-TextAtomic $pJson $updated
+  } catch { }
 }
 
 function Add-CheckResult([string]$Id, [string]$Tier, [string]$Status, [string]$Label, [string]$Detail, [string]$Fix, [bool]$RetryWhenJavaFixed) {
@@ -903,6 +949,8 @@ function Parse-RobotStatusOutput([string]$RawText, [string]$ExpectedRobotId) {
   $obsEffectiveCfg = if ($text -match '(?m)^Effective Config\s*:\s*([^\r\n]+)') { $matches[1].Trim() } else { "UNKNOWN" }
   $obsRecovery = if ($text -match '(?m)^Recovery Copy\s*:\s*([^\r\n]+)') { $matches[1].Trim() } else { "UNKNOWN" }
   $obsCheckedAt = if ($text -match '(?m)^Checked At\s*:\s*([^\r\n]+)') { $matches[1].Trim() } else { "" }
+  $obsBundle = if ($text -match '(?m)^Approved Bundle\s*:\s*([^\r\n]+)') { $matches[1].Trim() } else { "NONE" }
+  $obsVerMode = if ($text -match '(?m)^Verification Mode\s*:\s*(\S+)') { $matches[1].Trim() } else { "CONSISTENCY_CHECK_ONLY" }
   $obsVerdict = if ($text -match '(?m)^Setup Verdict\s*:\s*([^\r\n]+)') { $matches[1].Trim() } else { "" }
   $obsErrRaw = if ($text -match '(?m)^Recent Log Errors\s*:\s*([^\r\n]+)') { $matches[1].Trim() } else { "UNKNOWN" }
   $obsErrCnt = if ($obsErrRaw -match '^(\d+)$') { [int]$matches[1] } else { -1 }
@@ -959,6 +1007,12 @@ function Parse-RobotStatusOutput([string]$RawText, [string]$ExpectedRobotId) {
   } elseif ($obsErrCnt -gt 0) {
     $issues += "$obsErrCnt recent log error(s)"
   }
+  $consistencyOnly = ($obsVerMode -eq "CONSISTENCY_CHECK_ONLY")
+  if ($consistencyOnly) {
+    $issues += "consistency check only (no approved STABLE bundle supplied)"
+  } elseif ($obsVerMode -ne "APPROVED_BUNDLE_MATCH") {
+    $issues += "approved bundle check: $obsVerMode"
+  }
   return [pscustomobject]@{
     RobotId           = $obsId
     HardwareSerial    = $obsSerial
@@ -967,6 +1021,9 @@ function Parse-RobotStatusOutput([string]$RawText, [string]$ExpectedRobotId) {
     EffectiveConfig   = $obsEffectiveCfg
     RecoveryCopy      = $obsRecovery
     CheckedAt         = $obsCheckedAt
+    ApprovedBundle    = $obsBundle
+    VerificationMode  = $obsVerMode
+    ConsistencyOnly   = [bool]$consistencyOnly
     SetupVerdict      = $obsVerdict
     Summary           = $summaryLine
     Issues            = $issues
@@ -976,6 +1033,16 @@ function Parse-RobotStatusOutput([string]$RawText, [string]$ExpectedRobotId) {
   }
 }
 
+$lastVerifiedFile = Join-Path $attemptsRoot "last-verified-change.json"
+if (Test-Path -LiteralPath $lastVerifiedFile -PathType Leaf) {
+  try {
+    $lvRaw = Get-Content -LiteralPath $lastVerifiedFile -Raw -Encoding UTF8 -ErrorAction Stop
+    $lvObj = $lvRaw | ConvertFrom-Json -ErrorAction Stop
+    if ($lvObj -and (-not [string]::IsNullOrWhiteSpace([string]$lvObj.summary))) {
+      $attemptLastVerifiedChange = ConvertTo-SanitizedLine ([string]$lvObj.summary)
+    }
+  } catch { }
+}
 $resolvedLaptopId = Resolve-LaptopId $InstallDir $LaptopId ([bool]$CheckOnly)
 $modeLabel = if ($CheckOnly) { "Check only (no changes)" } elseif ($IncludeSourceCheckout) { "Developer setup (includes source checkout)" } else { "Routine check & repair (no source checkout)" }
 Reconcile-InterruptedSetupAttempts
@@ -983,6 +1050,7 @@ Record-AttemptPhase "start" "Laptop setup started for $RobotId ($modeLabel, lapt
 if ((-not $CheckOnly) -and (-not $script:attemptSaved)) {
   $blockMsg = "Laptop blocked — Local attempt record is not writable; free disk space or fix permissions on $StateDir and retry."
   Write-Host "ERROR: $blockMsg" -ForegroundColor Red
+  Append-LinkedParentOutcome "wizard-blocked" "RECORD_UNWRITABLE" "Free disk space or fix write permissions on $StateDir and retry." $blockMsg
   if ($OpenSetup -and (-not [string]::IsNullOrWhiteSpace($WizardStatusFile))) {
     try { Write-TextAtomic $WizardStatusFile ("Blocked — Local attempt record is not writable.`r`n") } catch { }
   }
@@ -992,10 +1060,11 @@ if ((-not $CheckOnly) -and (-not $script:attemptSaved)) {
 $savedSharePath = ""
 $robotStatusLine = ""
 $wizardStatusLine = ""
+$wizardAckStatus = ""
 $exitCode = 1
 
 try {
-  Write-Host "FLUX 10413 Start Practice / Laptop Setup (rev 2026-12-31g)" -ForegroundColor Cyan
+  Write-Host "FLUX 10413 Start Practice / Laptop Setup (rev 2026-12-31h)" -ForegroundColor Cyan
   Write-Section "1. Required Tools (Java 17+, OpenSSH & Driver Station)"
 
   $wpilibJdkBin = "C:\Users\Public\wpilib\2026\jdk\bin"
@@ -1534,7 +1603,23 @@ try {
   }
   if ((-not $SkipRobotCheck) -and $javaOk -and $trayStaged -and (Should-RunCheck "robot_diag")) {
     Write-Section "5. Attached Robot Diagnostics (Read-Only, No Motion)"
-    $rRes = Invoke-NativeCapture "java" @("-Djava.awt.headless=true", "-jar", $dstTray, "--robot-status", "--host", $RobotHost, "--robot", $RobotId, "--roborio", "--state-dir", $StateDir)
+    $expectedStableForStatus = ""
+    if ((-not [string]::IsNullOrWhiteSpace($dstStable)) -and (Test-Path -LiteralPath $dstStable -PathType Leaf)) {
+      $expectedStableForStatus = $dstStable
+    } elseif ($activeBundle -and $activeBundle.Valid) {
+      $bKey = $activeBundle.Files.Keys | Where-Object { $_ -match '^STABLE_.*_fluxpkg\.zip$' } | Sort-Object -Descending | Select-Object -First 1
+      if ($bKey -and (Test-Path -LiteralPath $activeBundle.Files[$bKey] -PathType Leaf)) {
+        $expectedStableForStatus = $activeBundle.Files[$bKey]
+      }
+    } elseif (Test-Path -LiteralPath $InstallDir -PathType Container) {
+      $localStable = Get-ChildItem -LiteralPath $InstallDir -Filter "STABLE_*_fluxpkg.zip" -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+      if ($localStable) { $expectedStableForStatus = $localStable.FullName }
+    }
+    $statusArgs = @("-Djava.awt.headless=true", "-jar", $dstTray, "--robot-status", "--host", $RobotHost, "--robot", $RobotId, "--roborio", "--state-dir", $StateDir)
+    if (-not [string]::IsNullOrEmpty($expectedStableForStatus)) {
+      $statusArgs += @("--package", $expectedStableForStatus)
+    }
+    $rRes = Invoke-NativeCapture "java" $statusArgs
     if ($rRes.ExitCode -eq 2 -or ($rRes.Output -match 'Generation\s*:\s*UNREACHABLE')) {
       $robotDiagStatus = "NOT_CONNECTED"
       $robotStatusLine = "Robot check blocked — Connect the robot (USB $RobotHost or robot Wi-Fi, Disabled) and retry."
@@ -1543,9 +1628,9 @@ try {
       $parsed = Parse-RobotStatusOutput $rRes.RawOutput $RobotId
       $robotDiagId = $parsed.RobotId
       $checkedAt = if (-not [string]::IsNullOrWhiteSpace($parsed.CheckedAt)) { $parsed.CheckedAt } else { (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ") }
-      if ($parsed.Ok -and ([string]::IsNullOrWhiteSpace($parsed.SetupVerdict) -or $parsed.SetupVerdict -eq "Robot setup verified")) {
+      if ($parsed.Ok -and ($parsed.VerificationMode -eq "APPROVED_BUNDLE_MATCH") -and ([string]::IsNullOrWhiteSpace($parsed.SetupVerdict) -or $parsed.SetupVerdict -eq "Robot setup verified")) {
         $robotDiagStatus = "CONNECTED_OK"
-        $robotStatusLine = "Robot setup verified (checked $checkedAt) — Robot setup verified is not permission to enable."
+        $robotStatusLine = "Robot setup verified (settings: $($parsed.EffectiveConfig); recovery: $($parsed.RecoveryCopy); checked $checkedAt) — Robot setup verified is not permission to enable."
         Add-CheckResult "robot_diag" "OPTIONAL" "PASS" "Attached Robot (Read-Only)" $parsed.Summary "" $false
       } elseif ($parsed.SetupVerdict -eq "Identity only") {
         $robotDiagStatus = "NEEDS_ATTENTION"
@@ -1582,7 +1667,7 @@ try {
   $setupRequestDispatched = $false
   if ($OpenSetup) {
     $setupRequestId = [Guid]::NewGuid().ToString("N")
-    $effectiveLaunchArgs = '{0} --open-setup --robot "{1}" --host "{2}" --setup-request-id "{3}" --attempt-id "{4}"' -f $effectiveLaunchArgs, $RobotId, $RobotHost, $setupRequestId, $attemptId
+    $effectiveLaunchArgs = '{0} --open-setup --robot "{1}" --host "{2}" --setup-request-id "{3}" --attempt-id "{4}"' -f $effectiveLaunchArgs, $RobotId, $RobotHost, $setupRequestId, $trayAttemptId
   }
   $explicitLaunchRetry = ((Should-RunCheck "fluxtray_launch") -or (Should-RunCheck "setup_wizard")) -and (-not (Should-RunCheck "fluxtray_jar"))
   if ((-not $CheckOnly) -and (-not $NoLaunch) -and (-not $trayStopBlocked) -and ((Should-RunCheck "fluxtray_jar") -or (Should-RunCheck "fluxtray_launch") -or (Should-RunCheck "setup_wizard"))) {
@@ -1598,7 +1683,7 @@ try {
       if ($OpenSetup) {
         try {
           $reqNowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-          $reqBody = "REQUEST_ID=$setupRequestId`nATTEMPT_ID=$attemptId`nROBOT_ID=$RobotId`nHOST=$RobotHost`nCREATED_EPOCH_MS=$reqNowMs`n"
+          $reqBody = "REQUEST_ID=$setupRequestId`nATTEMPT_ID=$trayAttemptId`nROBOT_ID=$RobotId`nHOST=$RobotHost`nCREATED_EPOCH_MS=$reqNowMs`n"
           Write-TextAtomic (Join-Path $StateDir "open-setup.request") $reqBody
           $setupRequestDispatched = $true
           $alreadyNote = "Already running; sent open-setup request ($setupRequestId)."
@@ -1662,9 +1747,14 @@ try {
       Add-CheckResult "setup_wizard" "REQUIRED" "FAIL" "Guided Setup Wizard" $wizardStatusLine "Fix laptop checks or FluxTray launch, then retry." $false
     } else {
       $ack = Wait-ForSetupWizardAck $StateDir $setupRequestId $WizardAckTimeoutSec
+      $wizardAckStatus = $ack.Status
       if ($ack.Matched -and $ack.Status -eq "OPENED") {
         $wizardStatusLine = "Opened (request acknowledged)"
         Add-CheckResult "setup_wizard" "REQUIRED" "PASS" "Guided Setup Wizard" "Wizard opened and acknowledged (request=$setupRequestId)." "" $false
+      } elseif ($ack.Matched -and $ack.Status -eq "BUSY") {
+        $ackDetail = if (-not [string]::IsNullOrWhiteSpace($ack.Detail)) { $ack.Detail } else { "another setup is active" }
+        $wizardStatusLine = "Blocked — Guided setup wizard is busy ($ackDetail)."
+        Add-CheckResult "setup_wizard" "REQUIRED" "FAIL" "Guided Setup Wizard" $wizardStatusLine "Wait for the active setup in FluxTray to finish, then retry." $false
       } else {
         $ackDetail = if (-not [string]::IsNullOrWhiteSpace($ack.Detail)) { $ack.Detail } else { "no acknowledgement received" }
         $wizardStatusLine = "Blocked — Wizard did not confirm opening ($($ack.Status): $ackDetail)."
@@ -1796,6 +1886,13 @@ try {
 
   $script:attemptFinished = $true
   Record-AttemptPhase "finish" $script:attemptSummary
+  if (-not [string]::IsNullOrEmpty($parentAttemptId)) {
+    $linkOutcome = if ($OpenSetup) {
+      if ($wizardAckStatus -eq "OPENED") { "WIZARD_OPENED" } elseif ($wizardAckStatus -eq "BUSY") { "WIZARD_BUSY" } elseif ($CheckOnly -or $NoLaunch) { "WIZARD_SKIPPED" } else { "WIZARD_BLOCKED" }
+    } elseif ($exitCode -eq 0) { "CHILD_SUCCESS" } else { "CHILD_FAILED" }
+    $linkDetail = if ($OpenSetup -and (-not [string]::IsNullOrWhiteSpace($wizardStatusLine))) { $wizardStatusLine } else { $script:attemptSummary }
+    Append-LinkedParentOutcome "wizard-open" $linkOutcome $script:attemptNextAction $linkDetail
+  }
 } catch {
   $script:attemptResult = "FAILED"
   $script:attemptExitCode = "1"
@@ -1841,6 +1938,7 @@ try {
   } catch { }
   $script:attemptFinished = $true
   Record-AttemptPhase "failed" $script:attemptSummary
+  Append-LinkedParentOutcome "wizard-failed" "FAILED" $script:attemptNextAction $script:attemptSummary
   Write-Host "ERROR: $($script:attemptSummary)" -ForegroundColor Red
 } finally {
   if (-not $script:attemptFinished) {
@@ -1848,6 +1946,7 @@ try {
     $script:attemptExitCode = "INTERRUPTED"
     $script:attemptSummary = "Interrupted before setup finished."
     Record-AttemptPhase "interrupted" $script:attemptSummary
+    Append-LinkedParentOutcome "wizard-interrupted" "INTERRUPTED" "Re-run Start Practice to verify status." $script:attemptSummary
   }
 }
 

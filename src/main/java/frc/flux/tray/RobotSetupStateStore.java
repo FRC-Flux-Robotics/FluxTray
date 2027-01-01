@@ -304,6 +304,28 @@ public final class RobotSetupStateStore {
     }
   }
 
+  public static SetupAck resolveOpenSetupAck(
+      String requestId, String attemptId, boolean busy, boolean opened, long pid, long nowMs) {
+    if (busy) {
+      return new SetupAck(
+          requestId,
+          attemptId,
+          "BUSY",
+          pid,
+          nowMs,
+          "Guided Initialize Robot is busy with an active setup; wait for it to finish and retry.");
+    }
+    return new SetupAck(
+        requestId,
+        attemptId,
+        opened ? "OPENED" : "FAILED",
+        pid,
+        nowMs,
+        opened
+            ? "Guided Initialize Robot window is open (read-only until confirmed)."
+            : "Guided Initialize Robot window did not become visible.");
+  }
+
   public static void writeSetupAck(Path stateDir, SetupAck ack) {
     if (stateDir == null || ack == null || ack.requestId().isBlank()) {
       return;

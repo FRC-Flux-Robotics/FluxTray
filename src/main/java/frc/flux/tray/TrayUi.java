@@ -528,11 +528,15 @@ public final class TrayUi {
                   (req != null && !req.host().isBlank()) ? req.host() : initialSetupHost;
               try {
                 RobotSetupDialog existing = setupDialogRef.get();
-                RobotSetupDialog target;
+                boolean busy = false;
+                boolean opened = false;
                 if (existing != null && existing.isOpen()) {
-                  existing.setActiveRequest(reqRobot, reqHost, attId);
-                  existing.showAndPauseAutoDeploy();
-                  target = existing;
+                  if (existing.isBusy() || !existing.setActiveRequest(reqRobot, reqHost, attId)) {
+                    busy = true;
+                  } else {
+                    existing.showAndPauseAutoDeploy();
+                    opened = existing.isOpen();
+                  }
                 } else {
                   Path defaultStable = findDefaultStablePackage(defaultBrowseDir, hubDir);
                   RobotSetupDialog created =
@@ -549,22 +553,18 @@ public final class TrayUi {
                           controller::recordUserAlert);
                   setupDialogRef.set(created);
                   created.showAndPauseAutoDeploy();
-                  target = created;
+                  opened = created.isOpen();
                 }
                 if (!reqId.isBlank()) {
-                  boolean opened = target.isOpen();
                   RobotSetupStateStore.writeSetupAck(
                       stateDir,
-                      new RobotSetupStateStore.SetupAck(
+                      RobotSetupStateStore.resolveOpenSetupAck(
                           reqId,
                           attId,
-                          opened ? "OPENED" : "FAILED",
+                          busy,
+                          opened,
                           ProcessHandle.current().pid(),
-                          clockMs.getAsLong(),
-                          opened
-                              ? "Guided Initialize Robot window is open (read-only until"
-                                  + " confirmed)."
-                              : "Guided Initialize Robot window did not become visible."));
+                          clockMs.getAsLong()));
                 }
               } catch (RuntimeException ex) {
                 if (!reqId.isBlank()) {

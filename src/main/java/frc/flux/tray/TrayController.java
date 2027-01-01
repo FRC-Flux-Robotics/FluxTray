@@ -2328,6 +2328,14 @@ public final class TrayController implements Closeable {
                 + attempt.saveStatus().warning()
                 + "). No controller changes were made.";
         emit.accept("ERROR: " + msg);
+        if (!cleanParent.isEmpty()) {
+          attemptJournal.recordLinkedOutcome(
+              cleanParent,
+              "initialize-blocked",
+              "RECORD_UNWRITABLE",
+              "Free disk space or fix write permissions on FluxTray state dir.",
+              msg);
+        }
         recordUserAlert("ERROR", "Initialize Robot Blocked", msg);
         session =
             new RobotSetupStateStore.SetupSession(
@@ -2378,20 +2386,31 @@ public final class TrayController implements Closeable {
                   RobotSetupStateStore.SessionStatus.BLOCKED_WRONG_TARGET,
                   probe.explanation(),
                   autoDeployPaused.get(),
-                  autoDeployWasPausedBefore);
+                  autoDeployWasPausedBefore,
+                  attempt.effectiveAttemptId());
           String reasonCode =
               probe.verdict() == RobotSetupStateStore.TargetMatchVerdict.BLOCKED_OTHER_LAPTOP
                   ? "OVERWRITE_GUARD"
                   : probe.verdict().name();
+          String next = "Resolve the reported target/safety issue and click Check Target again.";
+          attempt.setNextAction(next);
           attempt.finish(AttemptJournal.AttemptResult.HELD, reasonCode, probe.explanation());
+          if (!cleanParent.isEmpty()) {
+            attemptJournal.recordLinkedOutcome(
+                cleanParent, "initialize-blocked", reasonCode, next, probe.explanation());
+          }
           recordUserAlert("WARN", "Initialize Robot Blocked", probe.explanation());
           return session;
         }
         if (probe.requiresInteractiveSsh() && !skipSshKey) {
           String msg =
-              "Passwordless SSH is not configured yet on "
+              "Passwordless SSH is not verified yet on "
                   + probe.host()
-                  + ". Click 'Open SSH Password Console (Mentor)...' to install the key.";
+                  + ". Run the separate mentor SSH prerequisite ('"
+                  + TrayLabels.BTN_OPEN_SSH_CONSOLE
+                  + "'), then click 'Check Target' again before initializing.";
+          String next =
+              "Complete the separate mentor SSH prerequisite, then click Check Target again.";
           emit.accept(msg);
           session =
               setupStore.startOrResume(
@@ -2402,8 +2421,14 @@ public final class TrayController implements Closeable {
                   RobotSetupStateStore.SessionStatus.PAUSED_CANCELLED,
                   msg,
                   autoDeployPaused.get(),
-                  autoDeployWasPausedBefore);
-          attempt.finish(AttemptJournal.AttemptResult.HELD, "NEEDS_SSH_CONSOLE", msg);
+                  autoDeployWasPausedBefore,
+                  attempt.effectiveAttemptId());
+          attempt.setNextAction(next);
+          attempt.finish(AttemptJournal.AttemptResult.HELD, "NEEDS_SSH_ACCESS", msg);
+          if (!cleanParent.isEmpty()) {
+            attemptJournal.recordLinkedOutcome(
+                cleanParent, "initialize-needs-ssh", "NEEDS_SSH_ACCESS", next, msg);
+          }
           return session;
         }
 
@@ -2570,15 +2595,27 @@ public final class TrayController implements Closeable {
         if (fullVerified && mode == RobotSetupStateStore.SetupMode.FULL_STABLE) {
           keepTargetHost = true;
           missingHeartbeatDetected = false;
+          String effectiveCfg = RobotSetupStateStore.readEffectiveConfigSummary(robot);
+          PackageDeployer.RecoveryCopyStatus recoveryCopy =
+              PackageDeployer.inspectRecoveryCopy(robot);
+          String serialPart = res.hardwareSerial().isBlank() ? "UNKNOWN" : res.hardwareSerial();
           String doneMsg =
-              "Robot setup verified: "
-                  + seededVer
-                  + ", recovery copy, and fresh DISABLED heartbeat for "
+              "Robot setup verified for "
                   + res.robotId()
+                  + " (serial="
+                  + serialPart
+                  + ", build="
+                  + seededVer
+                  + ", settings="
+                  + effectiveCfg
+                  + ", recovery="
+                  + recoveryCopy.state()
+                  + ": "
+                  + recoveryCopy.summary()
                   + (res.installedOrRestarted()
                       ? ""
-                      : " (already up to date — no reinstall or restart)")
-                  + " [checked "
+                      : "; already up to date — no reinstall or restart")
+                  + ") [checked "
                   + checkedIso
                   + "]. "
                   + RobotSetupStateStore.ENABLE_NOTICE;
@@ -2591,7 +2628,11 @@ public final class TrayController implements Closeable {
                   res.robotId(),
                   res.hardwareSerial(),
                   seededVer);
-          applyDrivingVerification(true, "unknown", "STABLE", null);
+          String verifiedCfgSha =
+              (res.seededStableStamp() != null && !res.seededStableStamp().configSha().isBlank())
+                  ? res.seededStableStamp().configSha()
+                  : "unknown";
+          applyDrivingVerification(true, verifiedCfgSha, "STABLE", null);
           attempt.setNextAction(RobotSetupStateStore.ENABLE_NOTICE);
           attempt.finish(AttemptJournal.AttemptResult.SUCCESS, "0", doneMsg);
           if (!cleanParent.isEmpty()) {
@@ -2602,6 +2643,9 @@ public final class TrayController implements Closeable {
                 RobotSetupStateStore.ENABLE_NOTICE,
                 doneMsg);
           }
+          emit.accept("Effective config : " + effectiveCfg);
+          emit.accept(
+              "Recovery copy    : " + recoveryCopy.state() + " (" + recoveryCopy.summary() + ")");
           emit.accept(doneMsg);
           recordUserAlert("INFO", "Robot setup verified", doneMsg);
         } else if (fullVerified) {
@@ -2696,6 +2740,30 @@ public final class TrayController implements Closeable {
           emit.accept(blockedMsg);
           recordUserAlert("WARN", "Robot check blocked", blockedMsg);
         }
+        return session;
+      } catch (RobotBootstrapper.SshAccessRequiredException sshEx) {
+        String msg = "Robot check blocked — " + sanitizeSetupError(sshEx);
+        String next =
+            "Complete the separate mentor SSH prerequisite, then click Check Target again.";
+        emit.accept("ERROR: " + msg);
+        session =
+            setupStore.startOrResume(
+                robotId != null ? robotId.trim() : "",
+                host != null ? host.trim() : "",
+                robot.controllerPlatform(),
+                pkgStr,
+                RobotSetupStateStore.SessionStatus.PAUSED_CANCELLED,
+                msg,
+                autoDeployPaused.get(),
+                autoDeployWasPausedBefore,
+                attempt.effectiveAttemptId());
+        attempt.setNextAction(next);
+        attempt.finish(AttemptJournal.AttemptResult.HELD, "NEEDS_SSH_ACCESS", msg);
+        if (!cleanParent.isEmpty()) {
+          attemptJournal.recordLinkedOutcome(
+              cleanParent, "initialize-needs-ssh", "NEEDS_SSH_ACCESS", next, msg);
+        }
+        recordUserAlert("WARN", "Initialize Robot — SSH Prerequisite Required", msg);
         return session;
       } catch (PackageDeployer.BackupFailedException bfe) {
         String msg = sanitizeSetupError(bfe);

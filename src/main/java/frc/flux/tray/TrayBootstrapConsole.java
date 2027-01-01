@@ -348,6 +348,64 @@ final class TrayBootstrapConsole {
             attemptId,
             identityOnly,
             allowSerialReplacement);
+    return launchArgsInWindowsConsole(javaExe, args);
+  }
+
+  /** Builds validated args for the separate mentor-only {@code --install-ssh-key} prerequisite. */
+  static List<String> buildInstallSshKeyArgs(
+      Path jarPath, String host, String platform, Path stateDir, String attemptId) {
+    Objects.requireNonNull(jarPath, "jarPath must not be null");
+    List<String> args = new ArrayList<>();
+    args.add("-jar");
+    args.add(jarPath.toAbsolutePath().toString());
+    args.add("--install-ssh-key");
+    if (host != null && !host.isBlank()) {
+      String trimmedHost = host.trim();
+      if (!SAFE_HOST_PATTERN.matcher(trimmedHost).matches()) {
+        throw new IllegalArgumentException("Invalid robot host: '" + trimmedHost + "'");
+      }
+      args.add("--host");
+      args.add(trimmedHost);
+    }
+    args.add("systemcore-2027".equalsIgnoreCase(platform) ? "--systemcore" : "--roborio");
+    if (stateDir != null && !stateDir.toString().isBlank()) {
+      args.add("--state-dir");
+      args.add(stateDir.toAbsolutePath().toString());
+    }
+    if (attemptId != null && !attemptId.isBlank()) {
+      if (!AttemptJournal.isSafeAttemptId(attemptId)) {
+        throw new IllegalArgumentException("Invalid attempt ID: '" + attemptId + "'");
+      }
+      args.add("--attempt-id");
+      args.add(attemptId.trim());
+    }
+    return List.copyOf(args);
+  }
+
+  static String formatInstallSshKeyCommand(
+      Path javaExe, Path jarPath, String host, String platform, Path stateDir, String attemptId) {
+    List<String> args = buildInstallSshKeyArgs(jarPath, host, platform, stateDir, attemptId);
+    StringBuilder sb = new StringBuilder();
+    sb.append(quoteForDisplay(javaExe.toString()));
+    for (String arg : args) {
+      sb.append(' ').append(quoteForDisplay(arg));
+    }
+    return sb.toString();
+  }
+
+  static Process launchInstallSshKeyInWindowsConsole(
+      Path jarPath, String host, String platform, Path stateDir, String attemptId)
+      throws IOException {
+    if (!isWindows()) {
+      throw new UnsupportedOperationException("Visible console launch is only wired for Windows.");
+    }
+    Path javaExe = UpdateSwapLauncher.resolveJavaExecutable(false);
+    return launchArgsInWindowsConsole(
+        javaExe, buildInstallSshKeyArgs(jarPath, host, platform, stateDir, attemptId));
+  }
+
+  private static Process launchArgsInWindowsConsole(Path javaExe, List<String> args)
+      throws IOException {
     Path tempDir = Files.createTempDirectory("fluxtray-init-");
     Path runScript = tempDir.resolve("run-bootstrap.cmd");
     Path launchScript = tempDir.resolve("launch-bootstrap.cmd");

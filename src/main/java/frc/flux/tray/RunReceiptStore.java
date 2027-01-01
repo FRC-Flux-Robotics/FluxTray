@@ -404,22 +404,28 @@ public final class RunReceiptStore {
   }
 
   public RunReceipt save(RunReceipt receipt) {
-    Objects.requireNonNull(receipt, "receipt must not be null");
     try {
-      writer.createDirectories(receiptsRoot);
-      writer.writeStringAtomic(
-          receiptsRoot.resolve(receipt.receiptId() + ".json"), formatJson(receipt), true);
-      cachedReceipts = null;
-      pruneOldCompletedQuietly();
+      return saveStrict(receipt);
     } catch (IOException ex) {
       System.err.println(
           "FluxTray ERROR: "
               + LocalFileSupport.REPORT_NOT_SAVED
               + " (receipt "
-              + receipt.receiptId()
+              + (receipt != null ? receipt.receiptId() : "null")
               + "): "
               + ex.getMessage());
+      return receipt;
     }
+  }
+
+  /** Persists {@code receipt} atomically with fsync, throwing {@link IOException} on failure. */
+  public RunReceipt saveStrict(RunReceipt receipt) throws IOException {
+    Objects.requireNonNull(receipt, "receipt must not be null");
+    writer.createDirectories(receiptsRoot);
+    Path target = receiptsRoot.resolve(receipt.receiptId() + ".json");
+    writer.writeStringAtomic(target, formatJson(receipt), true);
+    cachedReceipts = null;
+    pruneOldCompletedQuietly();
     return receipt;
   }
 
@@ -569,6 +575,23 @@ public final class RunReceiptStore {
   /** Marks a queued local-outbox archive as copied to the team folder (not mentor confirmed). */
   public Optional<RunReceipt> markCopiedToTeamFolder(
       String receiptId, String zipFileName, String detail) {
+    try {
+      return markCopiedToTeamFolderStrict(receiptId, zipFileName, detail);
+    } catch (IOException ex) {
+      System.err.println(
+          "FluxTray ERROR: "
+              + LocalFileSupport.REPORT_NOT_SAVED
+              + " (receipt update "
+              + receiptId
+              + "): "
+              + ex.getMessage());
+      return Optional.empty();
+    }
+  }
+
+  /** Strict variant of {@link #markCopiedToTeamFolder} that throws if persistence fails. */
+  public Optional<RunReceipt> markCopiedToTeamFolderStrict(
+      String receiptId, String zipFileName, String detail) throws IOException {
     Optional<RunReceipt> existing = findById(receiptId);
     if (existing.isEmpty()) {
       return Optional.empty();
@@ -593,7 +616,7 @@ public final class RunReceiptStore {
                 ? "Retry when robot is powered on, connected, Disabled, and off FMS."
                 : "Retry anytime on this laptop (robot power not needed).");
     return Optional.of(
-        save(
+        saveStrict(
             new RunReceipt(
                 r.receiptId(),
                 r.runId(),
@@ -964,7 +987,16 @@ public final class RunReceiptStore {
       return commit(false);
     }
 
+    /** Persists a successful receipt atomically, throwing {@link IOException} if writing fails. */
+    public RunReceipt commitSuccessStrict() throws IOException {
+      return store.saveStrict(buildReceipt(false));
+    }
+
     private RunReceipt commit(boolean failed) {
+      return store.save(buildReceipt(failed));
+    }
+
+    private RunReceipt buildReceipt(boolean failed) {
       boolean needsRobot =
           isProblemOrPending(robotLogs.state())
               || isProblemOrPending(snapshot.state())
@@ -1010,7 +1042,7 @@ public final class RunReceiptStore {
               inferMatchLabel(runId, kind),
               "",
               "");
-      return store.save(receipt);
+      return receipt;
     }
 
     private static boolean isProblem(ArtifactState st) {

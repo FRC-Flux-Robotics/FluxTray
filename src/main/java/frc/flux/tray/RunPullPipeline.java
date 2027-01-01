@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.LongSupplier;
@@ -271,6 +272,11 @@ public final class RunPullPipeline {
         lockout.beginTransferLeaseOrThrow("pullRun:" + options.runId());
     Path tempStageRoot = null;
     RunReceiptStore rStore = this.receiptStore;
+    if (allowOutboxFallback && rStore == null) {
+      throw new IOException(
+          "Backup blocked — No receipt store configured; cannot guarantee a durable backup"
+              + " receipt.");
+    }
     RunReceiptStore.ReceiptDraft draft =
         rStore != null
             ? rStore.startDraft(
@@ -479,7 +485,7 @@ public final class RunPullPipeline {
           Files.createDirectories(logsOutboxDir);
           finalZip = publishCompletedZip(tempZip, logsOutboxDir, zipName, false);
           zipVerifier.verify(finalZip, expectedSha, writtenEntries);
-          writeOutboxMetaQuietly(
+          writeOutboxMetaStrict(
               finalZip,
               expectedSha,
               draft != null ? draft.receiptId() : "",
@@ -491,6 +497,8 @@ public final class RunPullPipeline {
           if (finalZip != null) {
             try {
               Files.deleteIfExists(finalZip);
+              Files.deleteIfExists(
+                  finalZip.resolveSibling(finalZip.getFileName().toString() + ".meta.json"));
             } catch (IOException delEx) {
               outboxEx.addSuppressed(delEx);
             }
@@ -524,8 +532,28 @@ public final class RunPullPipeline {
               RunReceiptStore.ArtifactState.VERIFIED,
               "Copied to team folder (SHA-256 matched locally; not yet mentor confirmed)");
         }
-        draft.commitSuccess();
-        receiptCommitted = true;
+        if (allowOutboxFallback) {
+          try {
+            draft.commitSuccessStrict();
+            receiptCommitted = true;
+          } catch (IOException recEx) {
+            receiptCommitted = true;
+            try {
+              Files.deleteIfExists(finalZip);
+              if (savedToOutbox) {
+                Files.deleteIfExists(
+                    finalZip.resolveSibling(finalZip.getFileName().toString() + ".meta.json"));
+              }
+            } catch (IOException delEx) {
+              recEx.addSuppressed(delEx);
+            }
+            throw new IOException(
+                "Could not persist durable backup receipt: " + recEx.getMessage(), recEx);
+          }
+        } else {
+          draft.commitSuccess();
+          receiptCommitted = true;
+        }
       }
 
       if (options.optionalUsbMirrorDir() != null) {
@@ -640,6 +668,27 @@ public final class RunPullPipeline {
             }
           }
           if (!alreadyPresent) {
+            String stem = name.endsWith(".zip") ? name.substring(0, name.length() - 4) : name;
+            long srcSize = Files.size(zip);
+            try (Stream<Path> ds = Files.list(targetLogsDir)) {
+              for (Path cand : ds.filter(Files::isRegularFile).toList()) {
+                String cn = cand.getFileName().toString();
+                if (!cn.equals(name)
+                    && cn.startsWith(stem + "_")
+                    && cn.endsWith(".zip")
+                    && Files.size(cand) == srcSize) {
+                  try {
+                    zipVerifier.verify(cand, expectedSha, null);
+                    publishedName = cn;
+                    alreadyPresent = true;
+                    break;
+                  } catch (IOException ignored) {
+                  }
+                }
+              }
+            }
+          }
+          if (!alreadyPresent) {
             Path tmpCopy = logsOutboxDir.resolve(".flush-" + UUID.randomUUID() + ".zip.tmp");
             Path published = null;
             try {
@@ -663,15 +712,28 @@ public final class RunPullPipeline {
               }
             }
           }
-          Files.deleteIfExists(zip);
-          Files.deleteIfExists(metaFile);
           RunReceiptStore rStore = this.receiptStore;
-          if (rStore != null && !receiptId.isBlank()) {
-            rStore.markCopiedToTeamFolder(
-                receiptId,
-                publishedName,
-                "Copied to team folder (SHA-256 matched locally; not yet mentor confirmed)");
+          if (!receiptId.isBlank()) {
+            if (rStore == null) {
+              throw new IOException(
+                  "Backup receipt store is unavailable for receipt "
+                      + receiptId
+                      + "; retaining outbox entry for retry without duplicating ZIP.");
+            }
+            Optional<RunReceiptStore.RunReceipt> updated =
+                rStore.markCopiedToTeamFolderStrict(
+                    receiptId,
+                    publishedName,
+                    "Copied to team folder (SHA-256 matched locally; not yet mentor confirmed)");
+            if (updated.isEmpty()) {
+              throw new IOException(
+                  "Backup receipt "
+                      + receiptId
+                      + " not found; retaining outbox entry for retry without duplicating ZIP.");
+            }
           }
+          Files.deleteIfExists(metaFile);
+          Files.deleteIfExists(zip);
           copied++;
           notes.add(
               alreadyPresent
@@ -707,38 +769,36 @@ public final class RunPullPipeline {
     }
   }
 
-  private static void writeOutboxMetaQuietly(
+  private static void writeOutboxMetaStrict(
       Path zipFile,
       String sha256,
       String receiptId,
       String runId,
       String attemptId,
-      long createdAtEpochMs) {
-    try {
-      String json =
-          "{\n"
-              + "  \"zipFileName\": "
-              + FluxJson.quote(zipFile.getFileName().toString())
-              + ",\n"
-              + "  \"sha256\": "
-              + FluxJson.quote(sha256)
-              + ",\n"
-              + "  \"receiptId\": "
-              + FluxJson.quote(receiptId != null ? receiptId : "")
-              + ",\n"
-              + "  \"runId\": "
-              + FluxJson.quote(runId != null ? runId : "")
-              + ",\n"
-              + "  \"attemptId\": "
-              + FluxJson.quote(attemptId != null ? attemptId : "")
-              + ",\n"
-              + "  \"createdAtEpochMs\": "
-              + createdAtEpochMs
-              + "\n}\n";
-      LocalFileSupport.writeStringAtomic(
-          zipFile.resolveSibling(zipFile.getFileName().toString() + ".meta.json"), json, true);
-    } catch (IOException ignored) {
-    }
+      long createdAtEpochMs)
+      throws IOException {
+    String json =
+        "{\n"
+            + "  \"zipFileName\": "
+            + FluxJson.quote(zipFile.getFileName().toString())
+            + ",\n"
+            + "  \"sha256\": "
+            + FluxJson.quote(sha256)
+            + ",\n"
+            + "  \"receiptId\": "
+            + FluxJson.quote(receiptId != null ? receiptId : "")
+            + ",\n"
+            + "  \"runId\": "
+            + FluxJson.quote(runId != null ? runId : "")
+            + ",\n"
+            + "  \"attemptId\": "
+            + FluxJson.quote(attemptId != null ? attemptId : "")
+            + ",\n"
+            + "  \"createdAtEpochMs\": "
+            + createdAtEpochMs
+            + "\n}\n";
+    LocalFileSupport.writeStringAtomic(
+        zipFile.resolveSibling(zipFile.getFileName().toString() + ".meta.json"), json, true);
   }
 
   /** Outcome of a targeted missing-artifact retry for one saved receipt ({@code TRAY-UX-10}). */

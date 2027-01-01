@@ -470,16 +470,32 @@ if %POST_TRIES% GEQ 3 goto :cleanup_exit
 goto :post_prompt_again
 
 :run_open_setup
+if "%ATTEMPT_WRITABLE%"=="0" (
+  echo ERROR: Report not saved - cannot write local attempt record to "%STATE_DIR%\attempts".
+  echo Guided setup wizard blocked -- Free disk space or fix write permissions on "%STATE_DIR%", then retry.
+  set "PS_RC=1"
+  goto :eof
+)
+set "WIZ_ATT_ID=win-wiz-%ATT_TS%-%RANDOM%%RANDOM%"
+set "WIZ_ATT_DIR=%STATE_DIR%\attempts\%WIZ_ATT_ID%"
+mkdir "%WIZ_ATT_DIR%" >nul 2>&1
+call :record_attempt_at "%WIZ_ATT_DIR%" "%WIZ_ATT_ID%" "%ATTEMPT_ID%" "IN_PROGRESS" "wizard-start" "" "Launching guided Initialize Robot wizard." "Wait for wizard acknowledgement."
+if not exist "%WIZ_ATT_DIR%\attempt.json" (
+  echo ERROR: Report not saved - cannot write child wizard attempt under "%STATE_DIR%\attempts".
+  echo Guided setup wizard blocked -- Free disk space or fix write permissions on "%STATE_DIR%", then retry.
+  set "PS_RC=1"
+  goto :eof
+)
 if defined OPT_LAPTOP_ID (
-  "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -OnlyChecks "java,fluxtray_jar" -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -StateDir "%STATE_DIR%" -LaptopId "%OPT_LAPTOP_ID%" -OpenSetup -SkipRobotCheck -WizardStatusFile "%WIZ_FILE%" <nul
+  "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -OnlyChecks "java,fluxtray_jar,setup_wizard" -BundleDir "%BUNDLE_DIR%" -AttemptId "%WIZ_ATT_ID%" -ParentAttemptId "%ATTEMPT_ID%" -StateDir "%STATE_DIR%" -LaptopId "%OPT_LAPTOP_ID%" -OpenSetup -SkipRobotCheck -WizardStatusFile "%WIZ_FILE%" <nul
 ) else (
-  "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -OnlyChecks "java,fluxtray_jar" -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -StateDir "%STATE_DIR%" -OpenSetup -SkipRobotCheck -WizardStatusFile "%WIZ_FILE%" <nul
+  "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -OnlyChecks "java,fluxtray_jar,setup_wizard" -BundleDir "%BUNDLE_DIR%" -AttemptId "%WIZ_ATT_ID%" -ParentAttemptId "%ATTEMPT_ID%" -StateDir "%STATE_DIR%" -OpenSetup -SkipRobotCheck -WizardStatusFile "%WIZ_FILE%" <nul
 )
 set "INIT_RC=%ERRORLEVEL%"
-if "%ATTEMPT_WRITABLE%"=="1" (
-  findstr /C:"\"result\": \"IN_PROGRESS\"" "%ATTEMPT_DIR%\attempt.json" >nul 2>&1
-  if not errorlevel 1 call :finalize_stale_attempt "%INIT_RC%"
-)
+findstr /C:"\"result\": \"IN_PROGRESS\"" "%WIZ_ATT_DIR%\attempt.json" >nul 2>&1
+if not errorlevel 1 call :finalize_stale_child "%INIT_RC%"
+findstr /C:"%WIZ_ATT_ID%" "%ATTEMPT_DIR%\events.log" >nul 2>&1
+if errorlevel 1 call :append_parent_wizard_fallback "%INIT_RC%"
 set "LAST_WIZ="
 if exist "%WIZ_FILE%" set /p LAST_WIZ=<"%WIZ_FILE%"
 if defined LAST_WIZ (
@@ -529,51 +545,83 @@ if "%ATTEMPT_WRITABLE%"=="1" set "LAST_REPORT=%ATTEMPT_DIR%\report.txt"
 goto :eof
 
 :record_attempt
-set "W_RES=%~1"
-set "W_PHASE=%~2"
-set "W_RC=%~3"
-set "W_SUM=%~4"
-set "W_NEXT=%~5"
+call :record_attempt_at "%ATTEMPT_DIR%" "%ATTEMPT_ID%" "" "%~1" "%~2" "%~3" "%~4" "%~5"
+goto :eof
+
+:record_attempt_at
+set "W_DIR=%~1"
+set "W_ID=%~2"
+set "W_PARENT=%~3"
+set "W_RES=%~4"
+set "W_PHASE=%~5"
+set "W_RC=%~6"
+set "W_SUM=%~7"
+set "W_NEXT=%~8"
 set "W_NOW=%DATE% %TIME%"
 set "W_NOW=%W_NOW:\=-%"
 set "W_NOW=%W_NOW:"=%"
-if not exist "%ATTEMPT_DIR%\" goto :eof
-2>nul > "%ATTEMPT_DIR%\attempt.json" echo {
-2>nul >> "%ATTEMPT_DIR%\attempt.json" echo   "attemptId": "%ATTEMPT_ID%",
-2>nul >> "%ATTEMPT_DIR%\attempt.json" echo   "kind": "LAPTOP_SETUP",
-2>nul >> "%ATTEMPT_DIR%\attempt.json" echo   "result": "%W_RES%",
-2>nul >> "%ATTEMPT_DIR%\attempt.json" echo   "startedAtEpochMs": 0,
-2>nul >> "%ATTEMPT_DIR%\attempt.json" echo   "startedAtIso": "%ATT_STARTED_ISO%",
-2>nul >> "%ATTEMPT_DIR%\attempt.json" echo   "updatedAtEpochMs": 0,
-2>nul >> "%ATTEMPT_DIR%\attempt.json" echo   "finishedAtEpochMs": 0,
-2>nul >> "%ATTEMPT_DIR%\attempt.json" echo   "pid": 0,
-2>nul >> "%ATTEMPT_DIR%\attempt.json" echo   "processStartEpochMs": 0,
-2>nul >> "%ATTEMPT_DIR%\attempt.json" echo   "intendedRobot": "CHASSIS_3",
-2>nul >> "%ATTEMPT_DIR%\attempt.json" echo   "observedRobot": "",
-2>nul >> "%ATTEMPT_DIR%\attempt.json" echo   "platform": "windows",
-2>nul >> "%ATTEMPT_DIR%\attempt.json" echo   "appVersion": "check-laptop.cmd",
-2>nul >> "%ATTEMPT_DIR%\attempt.json" echo   "targetVersion": "",
-2>nul >> "%ATTEMPT_DIR%\attempt.json" echo   "observedVersion": "",
-2>nul >> "%ATTEMPT_DIR%\attempt.json" echo   "lastPhase": "%W_PHASE%",
-2>nul >> "%ATTEMPT_DIR%\attempt.json" echo   "lastVerifiedChange": "",
-2>nul >> "%ATTEMPT_DIR%\attempt.json" echo   "nextAction": "%W_NEXT%",
-2>nul >> "%ATTEMPT_DIR%\attempt.json" echo   "exitCode": "%W_RC%",
-2>nul >> "%ATTEMPT_DIR%\attempt.json" echo   "summary": "%W_SUM%"
-2>nul >> "%ATTEMPT_DIR%\attempt.json" echo }
-2>nul >> "%ATTEMPT_DIR%\events.log" echo %W_NOW% [PHASE] %W_PHASE%: %W_SUM%
-2>nul > "%ATTEMPT_DIR%\report.txt" echo FLUX 10413 - FluxTray Attempt Report
-2>nul >> "%ATTEMPT_DIR%\report.txt" echo ====================================
-2>nul >> "%ATTEMPT_DIR%\report.txt" echo Attempt ID           : %ATTEMPT_ID%
-2>nul >> "%ATTEMPT_DIR%\report.txt" echo Operation            : LAPTOP_SETUP
-2>nul >> "%ATTEMPT_DIR%\report.txt" echo Result               : %W_RES%
-2>nul >> "%ATTEMPT_DIR%\report.txt" echo Phase                : %W_PHASE%
-2>nul >> "%ATTEMPT_DIR%\report.txt" echo Started              : %ATT_STARTED_ISO%
-2>nul >> "%ATTEMPT_DIR%\report.txt" echo Updated              : %W_NOW%
-2>nul >> "%ATTEMPT_DIR%\report.txt" echo Intended Robot       : CHASSIS_3
-2>nul >> "%ATTEMPT_DIR%\report.txt" echo Summary              : %W_SUM%
-2>nul >> "%ATTEMPT_DIR%\report.txt" echo Next Action          : %W_NEXT%
-2>nul >> "%ATTEMPT_DIR%\report.txt" echo.
-2>nul >> "%ATTEMPT_DIR%\report.txt" echo Readable without Java or Google Drive.
+if not exist "%W_DIR%\" goto :eof
+2>nul > "%W_DIR%\attempt.json" echo {
+2>nul >> "%W_DIR%\attempt.json" echo   "attemptId": "%W_ID%",
+2>nul >> "%W_DIR%\attempt.json" echo   "parentAttemptId": "%W_PARENT%",
+2>nul >> "%W_DIR%\attempt.json" echo   "kind": "LAPTOP_SETUP",
+2>nul >> "%W_DIR%\attempt.json" echo   "result": "%W_RES%",
+2>nul >> "%W_DIR%\attempt.json" echo   "startedAtEpochMs": 0,
+2>nul >> "%W_DIR%\attempt.json" echo   "startedAtIso": "%ATT_STARTED_ISO%",
+2>nul >> "%W_DIR%\attempt.json" echo   "updatedAtEpochMs": 0,
+2>nul >> "%W_DIR%\attempt.json" echo   "finishedAtEpochMs": 0,
+2>nul >> "%W_DIR%\attempt.json" echo   "pid": 0,
+2>nul >> "%W_DIR%\attempt.json" echo   "processStartEpochMs": 0,
+2>nul >> "%W_DIR%\attempt.json" echo   "intendedRobot": "CHASSIS_3",
+2>nul >> "%W_DIR%\attempt.json" echo   "observedRobot": "",
+2>nul >> "%W_DIR%\attempt.json" echo   "platform": "windows",
+2>nul >> "%W_DIR%\attempt.json" echo   "appVersion": "check-laptop.cmd",
+2>nul >> "%W_DIR%\attempt.json" echo   "targetVersion": "",
+2>nul >> "%W_DIR%\attempt.json" echo   "observedVersion": "",
+2>nul >> "%W_DIR%\attempt.json" echo   "lastPhase": "%W_PHASE%",
+2>nul >> "%W_DIR%\attempt.json" echo   "lastVerifiedChange": "",
+2>nul >> "%W_DIR%\attempt.json" echo   "nextAction": "%W_NEXT%",
+2>nul >> "%W_DIR%\attempt.json" echo   "exitCode": "%W_RC%",
+2>nul >> "%W_DIR%\attempt.json" echo   "summary": "%W_SUM%"
+2>nul >> "%W_DIR%\attempt.json" echo }
+2>nul >> "%W_DIR%\events.log" echo %W_NOW% [PHASE] %W_PHASE%: %W_SUM%
+2>nul > "%W_DIR%\report.txt" echo FLUX 10413 - FluxTray Attempt Report
+2>nul >> "%W_DIR%\report.txt" echo ====================================
+2>nul >> "%W_DIR%\report.txt" echo Attempt ID           : %W_ID%
+if not "%W_PARENT%"=="" 2>nul >> "%W_DIR%\report.txt" echo Parent Attempt ID    : %W_PARENT%
+2>nul >> "%W_DIR%\report.txt" echo Operation            : LAPTOP_SETUP
+2>nul >> "%W_DIR%\report.txt" echo Result               : %W_RES%
+2>nul >> "%W_DIR%\report.txt" echo Phase                : %W_PHASE%
+2>nul >> "%W_DIR%\report.txt" echo Started              : %ATT_STARTED_ISO%
+2>nul >> "%W_DIR%\report.txt" echo Updated              : %W_NOW%
+2>nul >> "%W_DIR%\report.txt" echo Intended Robot       : CHASSIS_3
+2>nul >> "%W_DIR%\report.txt" echo Summary              : %W_SUM%
+2>nul >> "%W_DIR%\report.txt" echo Next Action          : %W_NEXT%
+2>nul >> "%W_DIR%\report.txt" echo.
+2>nul >> "%W_DIR%\report.txt" echo Readable without Java or Google Drive.
+goto :eof
+
+:finalize_stale_child
+set "STALE_RC=%~1"
+if "%STALE_RC%"=="0" (
+  call :record_attempt_at "%WIZ_ATT_DIR%" "%WIZ_ATT_ID%" "%ATTEMPT_ID%" "SUCCESS" "wizard-exit" "0" "Wizard helper exited with code 0." "Continue in FluxTray."
+) else (
+  call :record_attempt_at "%WIZ_ATT_DIR%" "%WIZ_ATT_ID%" "%ATTEMPT_ID%" "FAILED" "wizard-exit" "%STALE_RC%" "Wizard helper exited unexpectedly." "Open the child wizard report or retry."
+)
+goto :eof
+
+:append_parent_wizard_fallback
+set "FB_RC=%~1"
+set "FB_NOW=%DATE% %TIME%"
+if "%FB_RC%"=="0" (
+  2>nul >> "%ATTEMPT_DIR%\events.log" echo %FB_NOW% [PHASE] wizard-open child=%WIZ_ATT_ID%: Helper exited 0.
+  2>nul >> "%ATTEMPT_DIR%\report.txt" echo.
+  2>nul >> "%ATTEMPT_DIR%\report.txt" echo Linked Wizard Open   : child=%WIZ_ATT_ID% exit=0
+) else (
+  2>nul >> "%ATTEMPT_DIR%\events.log" echo %FB_NOW% [PHASE] wizard-open child=%WIZ_ATT_ID%: Helper exited with code %FB_RC%.
+  2>nul >> "%ATTEMPT_DIR%\report.txt" echo.
+  2>nul >> "%ATTEMPT_DIR%\report.txt" echo Linked Wizard Open   : FAILED child=%WIZ_ATT_ID% exit=%FB_RC%
+)
 goto :eof
 
 :finalize_stale_attempt

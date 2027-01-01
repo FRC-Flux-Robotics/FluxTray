@@ -366,22 +366,35 @@ final class RobotSetupDialog {
     dialog.setLocationRelativeTo(null);
   }
 
-  void setActiveRequest(String robotId, String host, String attemptId) {
+  boolean isBusy() {
+    return setupRunning;
+  }
+
+  /** Applies a new wizard request when idle; returns {@code false} if a setup is already active. */
+  boolean setActiveRequest(String robotId, String host, String attemptId) {
     if (setupRunning) {
-      return;
+      return false;
     }
+    boolean targetChanged = false;
     if (AttemptJournal.isSafeAttemptId(attemptId)) {
       this.activeAttemptId = attemptId.trim();
     }
     if (robotId != null && !robotId.isBlank()) {
       String norm = robotId.trim().toUpperCase(java.util.Locale.ROOT);
-      if (FluxContracts.KNOWN_ROBOT_IDS.contains(norm)) {
+      if (FluxContracts.KNOWN_ROBOT_IDS.contains(norm)
+          && !norm.equals(robotBox.getSelectedItem())) {
         robotBox.setSelectedItem(norm);
+        targetChanged = true;
       }
     }
-    if (host != null && !host.isBlank()) {
+    if (host != null && !host.isBlank() && !host.trim().equals(hostField.getText().trim())) {
       hostField.setText(host.trim());
+      targetChanged = true;
     }
+    if (targetChanged) {
+      invalidateProbe();
+    }
+    return true;
   }
 
   boolean isOpen() {
@@ -543,68 +556,33 @@ final class RobotSetupDialog {
   }
 
   private void onOpenConsole() {
-    String robotId = (String) robotBox.getSelectedItem();
     String host = hostField.getText().trim();
-    Optional<Path> pkgOpt = parsePackagePathOrWarn();
-    if (pkgOpt == null) {
-      return;
-    }
-    Path pkg = pkgOpt.orElse(null);
     Path displayJar = runningJarPath != null ? runningJarPath : Path.of("FluxTray.jar");
     Path javaExe = UpdateSwapLauncher.resolveJavaExecutable(false);
-    boolean identityOnly = identityOnlyCheck.isSelected();
-    boolean allowReplacement = allowReplacementCheck.isSelected();
-    String expectedSerial =
-        (lastProbe != null && !lastProbe.hardwareSerial().isBlank())
-            ? lastProbe.hardwareSerial()
-            : null;
     try {
       if (TrayBootstrapConsole.isWindows() && runningJarPath != null) {
-        TrayBootstrapConsole.launchInWindowsConsole(
-            runningJarPath,
-            robotId,
-            host,
-            controller.robotPlatform(),
-            pkg,
-            stateDir,
-            controller.hubDir(),
-            controller.logsDir(),
-            controller.dsLogDir(),
-            expectedSerial,
-            activeAttemptId,
-            identityOnly,
-            allowReplacement);
+        TrayBootstrapConsole.launchInstallSshKeyInWindowsConsole(
+            runningJarPath, host, controller.robotPlatform(), stateDir, activeAttemptId);
         notify.notify(
             "INFO",
-            "Initialize Robot",
-            "Opened mentor SSH console for "
-                + robotId
-                + " ("
+            "Initialize Robot — Mentor SSH Prerequisite",
+            "Opened mentor SSH access console for "
                 + host
-                + "). Click 'Refresh Saved Progress' when finished.");
+                + " (installs key only; no identity/package changes). Click 'Check Target' again"
+                + " when finished.");
         return;
       }
       String cmd =
-          TrayBootstrapConsole.formatDisplayCommand(
-              javaExe,
-              displayJar,
-              robotId,
-              host,
-              controller.robotPlatform(),
-              pkg,
-              stateDir,
-              controller.hubDir(),
-              controller.logsDir(),
-              controller.dsLogDir(),
-              expectedSerial,
-              activeAttemptId,
-              identityOnly,
-              allowReplacement);
+          TrayBootstrapConsole.formatInstallSshKeyCommand(
+              javaExe, displayJar, host, controller.robotPlatform(), stateDir, activeAttemptId);
       TrayDialogs.showCopyableText(
-          "Initialize Robot — Mentor SSH Console",
-          "Run this command in a terminal so SSH can prompt for the initial password:\n\n"
+          "Initialize Robot — Mentor SSH Prerequisite",
+          "Run this mentor-only command in a terminal so SSH can prompt for the initial password"
+              + " (installs the SSH key only; no robot identity, package, or backup changes run"
+              + " here):\n\n"
               + cmd
-              + "\n\nThen click 'Refresh Saved Progress' (auto-deploy remains paused).\n");
+              + "\n\nThen click 'Check Target' again so target, serial, Disabled/off-field, and"
+              + " backup checks run before any setup write (auto-deploy remains paused).\n");
     } catch (Exception ex) {
       notify.notify("ERROR", "Initialize Robot Failed", ex.getMessage());
     }
