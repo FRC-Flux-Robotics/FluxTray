@@ -3275,6 +3275,410 @@ final class TraySetupAndLaptopTest {
     verifyCandidateReviewConsolidatedFixes(temp, cfg, cfgSha, stableZip, clock, noKeys);
   }
 
+  static void testSessionNotesWizardProgressAndBatchedL1L2() throws Exception {
+    Path temp = createTempDir("fluxtray-ux-speed-");
+    // 1) PhaseProgressTracker: byte ETA gating, over-estimate indeterminate switch, median persist.
+    {
+      AtomicLong clk = new AtomicLong(10_000L);
+      Path state = temp.resolve("state-prog");
+      PhaseProgressTracker t = new PhaseProgressTracker(state, clk::get);
+      assertEquals(null, t.snapshot(), "Idle tracker returns null snapshot");
+      t.beginPhase("backup", "Backing up robot logs", 2, 6, 10_000_000L, 0L);
+      clk.set(11_000L); // < 2s gate
+      t.updateBytes(2_000_000L, 10_000_000L, null);
+      PhaseProgressTracker.ProgressSnapshot early = t.snapshot();
+      assertEquals(-1L, early.estimatedRemainingMs(), "No byte ETA before 2 s");
+      assertTrue(early.formatTimingLine().contains("estimating"), "Early line says estimating");
+      assertEquals(20, early.percent(), "20% of bytes done");
+      clk.set(13_000L); // 3s elapsed
+      t.updateBytes(9_999_999L, 10_000_000L, null);
+      PhaseProgressTracker.ProgressSnapshot near = t.snapshot();
+      assertEquals(99, near.percent(), "Incomplete byte phase caps at 99%");
+      assertTrue(near.estimatedRemainingMs() >= 0L, "ETA emitted once >= 2 s elapsed");
+      t.updateBytes(10_000_000L, 10_000_000L, null);
+      assertEquals(100, t.snapshot().percent(), "100% at exact byte completion");
+      assertEquals(0L, t.snapshot().estimatedRemainingMs(), "0 ms left at completion");
+
+      t.beginPhase("restart", "Waiting for robot restart", 5, 6, 0L, 60_000L);
+      clk.set(33_000L); // 20s into 40s default
+      PhaseProgressTracker.ProgressSnapshot mid = t.snapshot();
+      assertTrue(!mid.indeterminate() && !mid.overEstimate(), "Determinate within 40s estimate");
+      assertEquals(20_000L, mid.estimatedRemainingMs(), "20s left on 40s restart estimate");
+      assertTrue(mid.percent() > 0 && mid.percent() <= 95, "Capped at 95% while time-estimated");
+      assertTrue(mid.overallPercent() > 60 && mid.overallPercent() < 90, "Overall step percent");
+      clk.set(61_000L); // 48s elapsed (> 40s estimate)
+      PhaseProgressTracker.ProgressSnapshot over = t.snapshot();
+      assertTrue(over.indeterminate() && over.overEstimate(), "Switches indeterminate past 40s");
+      assertEquals(-1, over.percent(), "Indeterminate percent is -1");
+      assertTrue(
+          over.formatTimingLine().contains("Still waiting (48 / 60 s max)..."),
+          "Honest over-estimate text: " + over.formatTimingLine());
+
+      t.recordDuration("probe", 9_000L);
+      t.recordDuration("probe", 1_000L);
+      t.recordDuration("probe", 2_500L);
+      assertEquals(2_500L, t.medianDurationOrDefaultMs("probe"), "Rolling median of 3 samples");
+      PhaseProgressTracker reloaded = new PhaseProgressTracker(state, clk::get);
+      assertEquals(
+          2_500L,
+          reloaded.medianDurationOrDefaultMs("probe"),
+          "Rolling median persists to phase-timings.json");
+    }
+
+    // 2) RobotSetupDialog static contracts, focus lockout, plain robot state vs heartbeat.
+    {
+      assertTrue(!RobotSetupDialog.shouldRequestFocusOnOpen(true), "No focus steal while driving");
+      assertTrue(RobotSetupDialog.shouldRequestFocusOnOpen(false), "Focus requested when Disabled");
+      TargetProbeResult match =
+          new TargetProbeResult(
+              "CHASSIS_3",
+              "172.22.11.2",
+              "roborio-2026",
+              true,
+              "CHASSIS_3",
+              "CHASSIS_3",
+              "DISABLED (CHASSIS_3)",
+              false,
+              false,
+              "roborio-2026",
+              "025CDDCC",
+              "STABLE",
+              "STABLE_v1.zip",
+              "ok",
+              true,
+              "",
+              TargetMatchVerdict.MATCH,
+              "Matches CHASSIS_3.");
+      assertEquals("Disabled (safe)", match.plainRobotState(), "Plain robot state");
+      assertEquals("Live", match.plainHeartbeatState(), "Plain heartbeat state");
+      String summary = match.formatPlainSummary();
+      assertTrue(
+          summary.contains("Robot state           : Disabled (safe)")
+              && summary.contains("Heartbeat             : Live")
+              && !summary.contains("Heartbeat             : DISABLED"),
+          "Summary splits robot state and heartbeat:\n" + summary);
+      assertEquals(
+          "Match — ready to install", RobotSetupDialog.formatBadgeText(match), "Match badge");
+      assertTrue(
+          RobotSetupDialog.buildInstallActionSummary(match, false).contains("STABLE_v1.zip"),
+          "Install summary names package");
+      TargetProbeResult already =
+          new TargetProbeResult(
+              "CHASSIS_3",
+              "172.22.11.2",
+              "roborio-2026",
+              true,
+              "CHASSIS_3",
+              "CHASSIS_3",
+              "DISABLED (CHASSIS_3)",
+              false,
+              false,
+              "roborio-2026",
+              "025CDDCC",
+              "STABLE",
+              "STABLE_v1.zip",
+              "ok",
+              true,
+              "",
+              TargetMatchVerdict.MATCH,
+              "Already matches.",
+              1L,
+              "STABLE",
+              "READABLE",
+              true);
+      assertTrue(
+          RobotSetupDialog.formatBadgeText(already).contains("Already up to date"),
+          "Already up to date badge");
+      String dlgSrc =
+          Files.readString(
+              Path.of("src/main/java/frc/flux/tray/RobotSetupDialog.java"), StandardCharsets.UTF_8);
+      assertTrue(
+          dlgSrc.contains("new JFrame(")
+              && dlgSrc.contains("new CardLayout()")
+              && !dlgSrc.contains("new JDialog(")
+              && dlgSrc.contains("shouldRequestFocusOnOpen(")
+              && dlgSrc.contains(
+                  "consoleBtn.setVisible(currentStep == 2 && !setupRunning && needsConsole)"),
+          "RobotSetupDialog uses JFrame + CardLayout + focus helper + conditional console button");
+    }
+
+    // 3) CLI --quick / --verify parsing and mutual exclusion.
+    {
+      assertTrue(
+          FluxTrayCli.parse(new String[] {"--robot-status", "--quick"}).hasFlag("--quick"),
+          "Parses --quick");
+      assertTrue(
+          FluxTrayCli.parse(new String[] {"--robot-status", "--verify"}).hasFlag("--verify"),
+          "Parses --verify");
+      boolean rejected = false;
+      try {
+        FluxTrayCli.parse(new String[] {"--robot-status", "--quick", "--verify"});
+      } catch (FluxTrayCli.CliUsageException expected) {
+        rejected = true;
+      }
+      assertTrue(rejected, "Combining --quick and --verify must throw CliUsageException");
+    }
+
+    // 4) RemoteStatusProbe real /bin/sh execution + nonce/truncation guards.
+    {
+      Path fakeHome = temp.resolve("sh-home");
+      Files.createDirectories(fakeHome.resolve("deploy/configs"));
+      Files.createDirectories(fakeHome.resolve("jars/prev_stable_deploy/configs"));
+      Files.createDirectories(fakeHome.resolve("logs"));
+      Files.writeString(fakeHome.resolve("robot-identity.txt"), "CHASSIS_3\n");
+      Files.writeString(fakeHome.resolve("robotCommand"), "java -jar /home/lvuser/app.jar\n");
+      Files.writeString(fakeHome.resolve("jars/prev_stable.jar"), "JAR");
+      Files.writeString(
+          fakeHome.resolve("jars/prev_stable_deploy/configs/parameters.csv"), "k,v\n");
+      // Embed fake markers with wrong nonce inside log file to verify nonce isolation.
+      Files.writeString(
+          fakeHome.resolve("FRC_UserProgram.log"),
+          "@@FLUX_END_0000000000000000@@\n@@FLUX_SEC_0000000000000000:SERIAL@@\nboot ok\n");
+      Path hbFile = temp.resolve("hb-state");
+      Files.writeString(
+          hbFile,
+          "STATE=DISABLED\nENABLED=false\nFMS=false\nROBOT_ID=CHASSIS_3\nEPOCH_MS=1798820000000\n");
+      String nonce = "a1b2c3d4e5f60718";
+      String script =
+          RemoteStatusProbe.buildMetadataScript(fakeHome.toString(), hbFile.toString(), nonce);
+      assertTrue(script.length() < 8_192, "Batched probe fits cleanly under Win32 argv limit");
+      SshRobotTransport ssh = new SshRobotTransport(List.of("127.0.0.1"), false);
+      SshRobotTransport.ProcessResult pr =
+          ssh.runLocalProcess(List.of("/bin/sh", "-c", script), null, Duration.ofSeconds(10));
+      assertEquals(
+          0, pr.exitCode(), "Batched metadata probe exits 0 under /bin/sh: " + pr.stderr());
+      var secs =
+          RemoteStatusProbe.parseSections(pr.stdout(), RemoteStatusProbe.META_HEADER_PREFIX, nonce)
+              .orElseThrow();
+      RemoteStatusProbe.MetadataSnapshot decoded = RemoteStatusProbe.decodeMetadata(secs);
+      assertEquals("CHASSIS_3", decoded.identityRaw().trim(), "Decoded identity");
+      assertEquals("app.jar", decoded.activeJarPath(), "Decoded active JAR");
+      assertTrue(
+          decoded.prevStableJarExists() && decoded.prevStableParamsReadable(), "Prev stable");
+      assertTrue(decoded.logScan().isOk() && decoded.logScan().lines().isEmpty(), "Log scan ok");
+
+      boolean truncThrew = false;
+      try {
+        RemoteStatusProbe.parseSections(
+            RemoteStatusProbe.META_HEADER_PREFIX + nonce + "\n@@FLUX_SEC_" + nonce + ":ARCH@@\n",
+            RemoteStatusProbe.META_HEADER_PREFIX,
+            nonce);
+      } catch (IOException expected) {
+        truncThrew = expected.getMessage().contains("Truncated");
+      }
+      assertTrue(truncThrew, "Truncated batch output must fail closed");
+
+      boolean nonceThrew = false;
+      try {
+        RemoteStatusProbe.parseSections(
+            RemoteStatusProbe.META_HEADER_PREFIX + "ffffffffffffffff\n",
+            RemoteStatusProbe.META_HEADER_PREFIX,
+            nonce);
+      } catch (IOException expected) {
+        nonceThrew = expected.getMessage().contains("nonce mismatch");
+      }
+      assertTrue(nonceThrew, "Wrong batch nonce must fail closed");
+
+      assertTrue(
+          RemoteStatusProbe.parseSections(
+                  "HEARTBEAT_PRESENT=1\n", RemoteStatusProbe.META_HEADER_PREFIX, nonce)
+              .isEmpty(),
+          "Unrecognized mock output returns Optional.empty for safe fallback");
+    }
+
+    // 5) L1 quick vs L2 verify SSH call counts, QUICK_STAMP_MATCH vs APPROVED_BUNDLE_MATCH, tamper.
+    {
+      long nowMs = 1_798_820_000_000L;
+      AtomicLong clk = new AtomicLong(nowMs);
+      Path cfg = createSampleFluxFigConfigs(temp.resolve("cfg-l12"), "Drivetrain", 60.0);
+      String cfgSha = configShaOf(cfg);
+      Path stableJar = writeMinimalJar(temp.resolve("st-l12.jar"), "L12_STABLE");
+      Path stableZip =
+          PackageDeployer.createFluxPkgZip(
+              temp.resolve("STABLE_v1_roborio-2026_fluxpkg.zip"),
+              new PackageManifest(
+                  "STABLE_v1", "roborio-2026", "STABLE", "6a318b5a", false, cfgSha, "ct"),
+              stableJar,
+              cfg);
+      MockRobotServer srv = new MockRobotServer(temp.resolve("rio-l12"), "roborio-2026");
+      srv.setClock(clk::get);
+      srv.setHardwareSerial("025CDDCC");
+      srv.setRobotIdentityFile("CHASSIS_3");
+      srv.setRobotStateFile(false, false, "CHASSIS_3", nowMs);
+      srv.setSimulateRebootOnRestart(true);
+      RobotSafetyLockout lo = new RobotSafetyLockout();
+      AtomicInteger execCount = new AtomicInteger(0);
+      RobotTransport counting =
+          new DelegatingRobotTransport(srv) {
+            @Override
+            public ExecResult exec(String remoteCommand, byte[] stdin, Duration timeout)
+                throws IOException {
+              execCount.incrementAndGet();
+              return super.exec(remoteCommand, stdin, timeout);
+            }
+          };
+      RobotFileOps ops = new RobotFileOps(counting, lo, clk::get, false);
+      PackageDeployer dep = new PackageDeployer(lo, "ct", clk::get);
+      dep.setStablePromoteVerifyTiming(400L, 15L);
+      RobotBootstrapper.LocalKeyInstaller noKeys =
+          new RobotBootstrapper.LocalKeyInstaller() {
+            @Override
+            public String ensureLocalEd25519PublicKey(Path p) {
+              return "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestL12 ct";
+            }
+
+            @Override
+            public void installKeyInteractively(String h, String u, String d, String k) {}
+          };
+      new RobotBootstrapper(noKeys, 400L, 15L)
+          .bootstrap("CHASSIS_3", ops, dep, temp.resolve("id"), true, stableZip, false, l -> {});
+      Files.writeString(srv.rootDir().resolve("FRC_UserProgram.log"), "boot ok\n");
+
+      PrintStream origOut = System.out;
+      execCount.set(0);
+      ByteArrayOutputStream qBuf = new ByteArrayOutputStream();
+      try {
+        System.setOut(new PrintStream(qBuf, true, StandardCharsets.UTF_8));
+        assertEquals(0, FluxTrayMain.printRobotStatus(ops, "CHASSIS_3", stableZip, true), "L1 rc");
+      } finally {
+        System.setOut(origOut);
+      }
+      String qOut = qBuf.toString(StandardCharsets.UTF_8);
+      assertEquals(1, execCount.get(), "L1 --quick uses exactly 1 batched exec call");
+      assertTrue(
+          qOut.contains("Verification Mode : QUICK_STAMP_MATCH")
+              && !qOut.contains("APPROVED_BUNDLE_MATCH"),
+          "L1 emits QUICK_STAMP_MATCH, never APPROVED_BUNDLE_MATCH:\n" + qOut);
+
+      execCount.set(0);
+      ByteArrayOutputStream vBuf = new ByteArrayOutputStream();
+      try {
+        System.setOut(new PrintStream(vBuf, true, StandardCharsets.UTF_8));
+        assertEquals(0, FluxTrayMain.printRobotStatus(ops, "CHASSIS_3", stableZip, false), "L2 rc");
+      } finally {
+        System.setOut(origOut);
+      }
+      String vOut = vBuf.toString(StandardCharsets.UTF_8);
+      assertEquals(2, execCount.get(), "L2 full verify uses 2 batched exec calls (meta + hashes)");
+      assertTrue(
+          vOut.contains("Verification Mode : APPROVED_BUNDLE_MATCH")
+              && vOut.contains("Setup Verdict     : Robot setup verified"),
+          "L2 emits APPROVED_BUNDLE_MATCH:\n" + vOut);
+
+      // Tamper active JAR while keeping deploy-stamp intact: L2 catches mismatch, L1 stays honest.
+      Path liveJar = srv.rootDir().resolve("Flux-RoboRIO-2027.jar");
+      byte[] origJar = Files.readAllBytes(liveJar);
+      Files.write(liveJar, "TAMPERED_BYTES".getBytes(StandardCharsets.UTF_8));
+      ByteArrayOutputStream tBuf = new ByteArrayOutputStream();
+      try {
+        System.setOut(new PrintStream(tBuf, true, StandardCharsets.UTF_8));
+        FluxTrayMain.printRobotStatus(ops, "CHASSIS_3", stableZip, false);
+      } finally {
+        System.setOut(origOut);
+      }
+      assertTrue(
+          tBuf.toString(StandardCharsets.UTF_8).contains("APPROVED_BUNDLE_MISMATCH"),
+          "L2 full verify rejects tampered active JAR:\n" + tBuf);
+      Files.write(liveJar, origJar);
+
+      // Tamper last_stable_config_sha.txt: L1 quick rejects it too.
+      Path cfgShaFile = srv.rootDir().resolve(ConfigSwitcher.LAST_STABLE_CONFIG_SHA_FILE);
+      Files.writeString(cfgShaFile, "00000000\n");
+      ByteArrayOutputStream qBad = new ByteArrayOutputStream();
+      try {
+        System.setOut(new PrintStream(qBad, true, StandardCharsets.UTF_8));
+        FluxTrayMain.printRobotStatus(ops, "CHASSIS_3", stableZip, true);
+      } finally {
+        System.setOut(origOut);
+      }
+      assertTrue(
+          qBad.toString(StandardCharsets.UTF_8).contains("APPROVED_BUNDLE_MISMATCH"),
+          "L1 quick rejects mismatched last_stable_config_sha.txt:\n" + qBad);
+      Files.writeString(cfgShaFile, cfgSha + "\n");
+
+      // probeTarget uses batched calls when Disabled and stops at 1 heartbeat call when ENABLED.
+      execCount.set(0);
+      TargetProbeResult pRes =
+          RobotSetupStateStore.probeTarget(
+              "CHASSIS_3",
+              "172.22.11.2",
+              ops,
+              stableZip,
+              lo,
+              SetupMode.FULL_STABLE,
+              "ct",
+              false,
+              false,
+              null);
+      assertTrue(pRes.alreadyVerifiedStable(), "probeTarget detects already-verified STABLE");
+      assertTrue(execCount.get() <= 4, "probeTarget batched exec count <= 4, got " + execCount);
+      srv.setRobotStateFile(true, false, "CHASSIS_3", nowMs);
+      execCount.set(0);
+      TargetProbeResult pEn =
+          RobotSetupStateStore.probeTarget(
+              "CHASSIS_3",
+              "172.22.11.2",
+              ops,
+              stableZip,
+              lo,
+              SetupMode.FULL_STABLE,
+              "ct",
+              false,
+              false,
+              null);
+      assertEquals(TargetMatchVerdict.BLOCKED_DRIVING, pEn.verdict(), "ENABLED blocked");
+      assertEquals(1, execCount.get(), "ENABLED probe stops after 1 heartbeat read");
+      // captureHashes handles null/blank/traversal activeJarPath without throwing IAE.
+      assertTrue(
+          RemoteStatusProbe.captureHashes(ops, null).orElseThrow().activeJarSha() == null
+              && RemoteStatusProbe.captureHashes(ops, "../evil.jar").orElseThrow().activeJarSha()
+                  == null,
+          "captureHashes safely skips invalid activeJarPath");
+    }
+
+    // 6) Static .cmd & .ps1 contracts for L1/L2, caching, timing, Tuner X, and UTF-8 BOM.
+    {
+      String cmd = Files.readString(Path.of("scripts/check-laptop.cmd"), StandardCharsets.UTF_8);
+      assertTrue(
+          cmd.contains("--quick")
+              && cmd.contains("--verify")
+              && cmd.contains("[V] Full Verify and Repair")
+              && !cmd.contains("-BundleVerified")
+              && cmd.contains("run-start:")
+              && cmd.contains("Opened 'FLUX 10413 - Initialize Robot' window"),
+          "check-laptop.cmd includes L1/L2 switches, [V], no unauthenticated bypass, run-start,"
+              + " and wizard echo");
+      byte[] ps1Bytes = Files.readAllBytes(Path.of("scripts/setup-ct-laptop.ps1"));
+      assertTrue(
+          ps1Bytes.length >= 3
+              && (ps1Bytes[0] & 0xFF) == 0xEF
+              && (ps1Bytes[1] & 0xFF) == 0xBB
+              && (ps1Bytes[2] & 0xFF) == 0xBF,
+          "setup-ct-laptop.ps1 keeps UTF-8 BOM");
+      String ps1 = new String(ps1Bytes, StandardCharsets.UTF_8);
+      assertTrue(
+          ps1.contains("[switch]$Quick")
+              && ps1.contains("[switch]$Verify")
+              && !ps1.contains("[switch]$BundleVerified")
+              && ps1.contains("staged-bundle.json")
+              && ps1.contains("function Read-StagedBundleCache(")
+              && ps1.contains("function Write-StagedBundleCache(")
+              && ps1.contains("function Test-FileMatchesExpectedHash(")
+              && ps1.contains("QUICK_STAMP_MATCH")
+              && ps1.contains("$isQuickMode -and $parsed.Ok")
+              && ps1.contains("Script Duration")
+              && ps1.contains("Write-Progress")
+              && ps1.contains("settings=$obsEffectiveCfg")
+              && !ps1.contains("cfg=$obsEffectiveCfg")
+              && ps1.contains("Developer Source Repo (Optional)")
+              && ps1.contains("*CrossTheRoad*")
+              && ps1.contains("*CTRE*Tuner*")
+              && ps1.contains("-AllUsers"),
+          "setup-ct-laptop.ps1 includes L1/L2 cache, single-hash helper, timing, progress, and"
+              + " fixes");
+    }
+  }
+
   private static void verifyCandidateReviewConsolidatedFixes(
       Path temp,
       Path cfg,

@@ -459,7 +459,9 @@ final class TrayMenuActionsTest {
             "RunReceiptStore.java",
             "PostRestartVerifier.java",
             "DriveWatcher.java",
-            "DriveWatcherApplyStep.java")) {
+            "DriveWatcherApplyStep.java",
+            "PhaseProgressTracker.java",
+            "RemoteStatusProbe.java")) {
       Path file = Path.of("src/main/java/frc/flux/tray/" + name);
       String text = Files.readString(file, StandardCharsets.UTF_8);
       assertTrue(

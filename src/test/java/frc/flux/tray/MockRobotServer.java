@@ -318,6 +318,12 @@ public final class MockRobotServer implements RobotTransport {
     if (cmd.equals("echo OK")) {
       return new ExecResult(0, "OK\n", "");
     }
+    if (cmd.contains(RemoteStatusProbe.META_HEADER_PREFIX)) {
+      return handleBatchMetadataProbe(cmd);
+    }
+    if (cmd.contains(RemoteStatusProbe.HASH_HEADER_PREFIX)) {
+      return handleBatchHashProbe(cmd);
+    }
     if (cmd.contains("HEARTBEAT_PRESENT=")) {
       return handleHeartbeatProbe(cmd);
     }
@@ -735,6 +741,157 @@ public final class MockRobotServer implements RobotTransport {
             + pid
             + "\nUP=mock-up\n";
     return new ExecResult(0, out, "");
+  }
+
+  private ExecResult handleBatchMetadataProbe(String cmd) throws IOException {
+    String nonce = extractSingleQuotedAfter(cmd, RemoteStatusProbe.META_HEADER_PREFIX + "%s\\n' ");
+    String hbPath = FluxContracts.ROBOT_STATE_HEARTBEAT_REMOTE_PATH;
+    int hbIdx = cmd.indexOf("HEARTBEAT@@\\n'; ");
+    if (hbIdx >= 0) {
+      int ifIdx = cmd.indexOf("&& if [ -f ", hbIdx);
+      if (ifIdx >= 0) {
+        hbPath = extractSingleQuotedAfter(cmd.substring(ifIdx), "&& if [ -f ");
+      }
+    }
+    StringBuilder out = new StringBuilder(1024);
+    out.append(RemoteStatusProbe.META_HEADER_PREFIX).append(nonce).append('\n');
+    appendBatchSection(out, nonce, "ARCH", exec("uname -m", null, null).stdout());
+    appendBatchSection(
+        out,
+        nonce,
+        "IDENTITY",
+        readFileTextOrEmpty(remoteHomeDir + "/" + FluxContracts.ROBOT_IDENTITY_FILENAME));
+    appendBatchSection(out, nonce, "SERIAL", hardwareSerial + "\n");
+    appendBatchSection(
+        out,
+        nonce,
+        "HEARTBEAT",
+        handleHeartbeatProbe("if [ -f " + RobotFileOps.shQuote(hbPath) + " ]").stdout());
+    appendBatchSection(
+        out, nonce, "ROBOT_CMD", readFileTextOrEmpty(remoteHomeDir + "/robotCommand"));
+    appendBatchSection(
+        out,
+        nonce,
+        "DEPLOY_STAMP",
+        readFileTextOrEmpty(remoteHomeDir + "/deploy/" + FluxContracts.DEPLOY_STAMP_FILENAME));
+    appendBatchSection(
+        out,
+        nonce,
+        "ACTIVE_PROFILE",
+        readFileTextOrEmpty(
+            remoteHomeDir + "/deploy/configs/" + frc.lib.fluxfig.FluxFig.ACTIVE_PROFILE_FILE));
+    appendBatchSection(
+        out,
+        nonce,
+        "PREV_JAR_EXISTS",
+        Files.isRegularFile(resolvePath(remoteHomeDir + "/jars/prev_stable.jar"))
+            ? "EXISTS\n"
+            : "");
+    appendBatchSection(
+        out,
+        nonce,
+        "PREV_DIR_EXISTS",
+        Files.isDirectory(resolvePath(remoteHomeDir + "/jars/prev_stable_deploy"))
+            ? "EXISTS\n"
+            : "");
+    appendBatchSection(
+        out,
+        nonce,
+        "PREV_STAMP",
+        readFileTextOrEmpty(
+            remoteHomeDir + "/jars/prev_stable_deploy/" + FluxContracts.DEPLOY_STAMP_FILENAME));
+    String prevParams =
+        readFileTextOrEmpty(remoteHomeDir + "/jars/prev_stable_deploy/configs/parameters.csv");
+    appendBatchSection(
+        out,
+        nonce,
+        "PREV_PARAMS",
+        prevParams.length() > 4096 ? prevParams.substring(0, 4096) : prevParams);
+    appendBatchSection(
+        out,
+        nonce,
+        "LAST_STABLE_CFG_SHA",
+        readFileTextOrEmpty(remoteHomeDir + "/" + ConfigSwitcher.LAST_STABLE_CONFIG_SHA_FILE));
+    appendBatchSection(
+        out,
+        nonce,
+        "RUN_META_INT",
+        exec(
+                RobotFileOps.buildReadFileWithMtimeCommand(
+                    remoteHomeDir + "/logs/" + FluxContracts.RUN_META_FILENAME),
+                null,
+                null)
+            .stdout());
+    appendBatchSection(
+        out,
+        nonce,
+        "RUN_META_USB",
+        exec(
+                RobotFileOps.buildReadFileWithMtimeCommand(
+                    "/U/logs/" + FluxContracts.RUN_META_FILENAME),
+                null,
+                null)
+            .stdout());
+    appendBatchSection(out, nonce, "DIAG", handleDiagnostics().stdout());
+    appendBatchSection(
+        out,
+        nonce,
+        "LOG_SCAN",
+        exec(RobotFileOps.buildRecentLogErrorsCommand(remoteHomeDir, 5), null, null).stdout());
+    out.append('\n').append(RemoteStatusProbe.endMarker(nonce)).append('\n');
+    return new ExecResult(0, out.toString(), "");
+  }
+
+  private ExecResult handleBatchHashProbe(String cmd) throws IOException {
+    String nonce = extractSingleQuotedAfter(cmd, RemoteStatusProbe.HASH_HEADER_PREFIX + "%s\\n' ");
+    String activeShaOut = "";
+    if (cmd.contains("ACTIVE_JAR_SHA@@\\n'; if [ -f ")) {
+      String activeJar = extractSingleQuotedAfter(cmd, "ACTIVE_JAR_SHA@@\\n'; if [ -f ");
+      activeShaOut = exec("sha256sum " + RobotFileOps.shQuote(activeJar), null, null).stdout();
+    }
+    StringBuilder out = new StringBuilder(512);
+    out.append(RemoteStatusProbe.HASH_HEADER_PREFIX).append(nonce).append('\n');
+    appendBatchSection(out, nonce, "ACTIVE_JAR_SHA", activeShaOut);
+    appendBatchSection(
+        out,
+        nonce,
+        "DEPLOY_MANIFEST",
+        exec(RobotFileOps.buildDirectoryManifestCommand(remoteHomeDir + "/deploy"), null, null)
+            .stdout());
+    appendBatchSection(
+        out,
+        nonce,
+        "PREV_JAR_SHA",
+        exec(
+                "sha256sum " + RobotFileOps.shQuote(remoteHomeDir + "/jars/prev_stable.jar"),
+                null,
+                null)
+            .stdout());
+    appendBatchSection(
+        out,
+        nonce,
+        "PREV_DEPLOY_MANIFEST",
+        exec(
+                RobotFileOps.buildDirectoryManifestCommand(
+                    remoteHomeDir + "/jars/prev_stable_deploy"),
+                null,
+                null)
+            .stdout());
+    out.append('\n').append(RemoteStatusProbe.endMarker(nonce)).append('\n');
+    return new ExecResult(0, out.toString(), "");
+  }
+
+  private String readFileTextOrEmpty(String remoteFullPath) throws IOException {
+    Path file = resolvePath(remoteFullPath);
+    return Files.isRegularFile(file) ? Files.readString(file, StandardCharsets.UTF_8) : "";
+  }
+
+  private static void appendBatchSection(
+      StringBuilder out, String nonce, String name, String body) {
+    out.append('\n').append(RemoteStatusProbe.sectionMarker(nonce, name)).append('\n');
+    if (body != null && !body.isEmpty()) {
+      out.append(body);
+    }
   }
 
   private static String extractSingleQuotedAfter(String cmd, String marker) throws IOException {

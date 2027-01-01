@@ -5,6 +5,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
+import java.util.function.LongConsumer;
 
 /**
  * Pure low-level transport port to a robot controller (SSH to physical roboRIO/SystemCore or an
@@ -58,6 +59,9 @@ public interface RobotTransport {
 
   /** Forcibly terminates any in-flight transport subprocesses or I/O streams. */
   default void abortActiveOperations() {}
+
+  /** Registers an optional byte-count callback updated during streaming {@code put}/{@code get}. */
+  default void setTransferByteListener(LongConsumer listener) {}
 
   /** Executes a remote POSIX shell command with optional binary stdin and timeout. */
   ExecResult exec(String remoteCommand, byte[] stdin, Duration timeout) throws IOException;

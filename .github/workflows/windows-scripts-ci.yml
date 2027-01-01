@@ -168,6 +168,19 @@ jobs:
           [System.IO.File]::WriteAllText((Join-Path $b2 'bundle-manifest.sha256'), "$h2p  setup-ct-laptop.ps1`n$h2z  STABLE_v2027.1.0_roborio-2026_fluxpkg.zip`n", $utf8NoBom)
           $resB = Resolve-LatestBundle '' $bHub
           if (-not $resB.Valid -or $resB.Version -ne 'v2027.1.10-bbb') { throw "Expected valid v2027.1.10-bbb, got $($resB.Version) valid=$($resB.Valid) reason=$($resB.Reason)" }
+          if (-not $resB.Hashes -or $resB.Hashes['STABLE_v2027.1.0_roborio-2026_fluxpkg.zip'] -ne $h2z.ToUpperInvariant()) { throw "Expected manifest Hashes map from Resolve-LatestBundle" }
+          if (-not (Test-FileMatchesExpectedHash (Join-Path $b2 'STABLE_v2027.1.0_roborio-2026_fluxpkg.zip') $h2z)) { throw "Test-FileMatchesExpectedHash failed on valid file" }
+          if (Test-FileMatchesExpectedHash (Join-Path $b2 'STABLE_v2027.1.0_roborio-2026_fluxpkg.zip') ('0' * 64)) { throw "Test-FileMatchesExpectedHash accepted wrong hash" }
+          $cacheFile = Join-Path $tmp 'staged-bundle.json'
+          $cObj = Read-StagedBundleCache $cacheFile
+          if ($cObj.selfTestOk) { throw "Empty cache should have selfTestOk=false" }
+          $cObj.jarSha256 = 'ABC'; $cObj.jarVersion = 'FluxTray 2027.1.4+candidate'; $cObj.selfTestOk = $true
+          Write-StagedBundleCache $cacheFile $cObj
+          $cBack = Read-StagedBundleCache $cacheFile
+          if ($cBack.jarSha256 -ne 'ABC' -or -not $cBack.selfTestOk -or $cBack.jarVersion -ne 'FluxTray 2027.1.4+candidate') { throw "Staged bundle cache round-trip failed" }
+          [System.IO.File]::WriteAllText($cacheFile, '{"jarSha256":"ABC","selfTestOk":true,"tunerCheckedMs":"not-a-number"}', $utf8NoBom)
+          $cBad = Read-StagedBundleCache $cacheFile
+          if ($cBad.selfTestOk -or $cBad.jarSha256 -ne '') { throw "Corrupt cache must reset completely, not return partial fields" }
           [System.IO.File]::WriteAllText((Join-Path $b2 'sync.part'), "x", $utf8NoBom)
           if ((Resolve-LatestBundle '' $bHub).Valid) { throw "Expected partial-sync bundle rejection" }
           Remove-Item -LiteralPath (Join-Path $b2 'sync.part') -Force
@@ -197,6 +210,10 @@ jobs:
           $okRaw = "Robot Identity    : CHASSIS_3`nHardware Serial   : 025CDDCC`nExpected Serial   : 025CDDCC (CHASSIS_3)`nSerial Match      : MATCH`nHeartbeat Live    : FRESH_DISABLED (jvmRunning=true, age=0s, pid=123)`nDeploy Stamp      : STABLE_v2027.1.0_roborio-2026 [STABLE] git=6a318b5a`nRun Metadata      : robot=CHASSIS_3 git=6a318b5a cfg=87ad3d87 ch=STABLE preset=default`nEffective Config  : channel=STABLE, preset=default, cfg=87ad3d87`nRecovery Copy     : READABLE (STABLE_v2027.1.0_roborio-2026 git=6a318b5a)`nChecked At        : 2026-12-31T23:00:00Z`nprev_stable.jar   : PRESENT`nRecent Log Errors : 0`nApproved Bundle   : STABLE_v2027.1.0_roborio-2026_fluxpkg.zip`nVerification Mode : APPROVED_BUNDLE_MATCH`nSetup Verdict     : Robot setup verified"
           $pOk = Parse-RobotStatusOutput $okRaw 'CHASSIS_3'
           if (-not $pOk.Ok) { throw "Expected healthy status OK, got: $($pOk.Issues -join '; ')" }
+          if (-not $pOk.Summary.Contains('settings=')) { throw "Expected settings= instead of duplicate cfg= in summary: $($pOk.Summary)" }
+          $quickRaw = $okRaw.Replace('Verification Mode : APPROVED_BUNDLE_MATCH', 'Verification Mode : QUICK_STAMP_MATCH').Replace('Setup Verdict     : Robot setup verified', 'Setup Verdict     : Robot setup verified (quick stamp check)')
+          $pQuick = Parse-RobotStatusOutput $quickRaw 'CHASSIS_3'
+          if (-not $pQuick.Ok -or -not $pQuick.QuickCheck -or $pQuick.ConsistencyOnly) { throw "Expected QUICK_STAMP_MATCH to parse Ok + QuickCheck" }
           $consRaw = $okRaw.Replace('Verification Mode : APPROVED_BUNDLE_MATCH', 'Verification Mode : CONSISTENCY_CHECK_ONLY')
           $pCons = Parse-RobotStatusOutput $consRaw 'CHASSIS_3'
           if ($pCons.Ok -or -not $pCons.ConsistencyOnly) { throw "Expected CONSISTENCY_CHECK_ONLY not to pass as Ok!" }

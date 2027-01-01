@@ -281,19 +281,26 @@ public final class PostRestartVerifier {
    */
   static String verifyBootRunMeta(
       RobotFileOps robot, Expectation exp, long preRestartRemoteEpochSec) throws IOException {
-    if (exp == null) {
+    if (!hasExpectation(exp)) {
       return null;
     }
-    boolean hasExpectation =
-        nonBlank(exp.gitSha())
+    return verifyBootRunMetaFromFile(readNewestRunMeta(robot), exp, preRestartRemoteEpochSec);
+  }
+
+  private static boolean hasExpectation(Expectation exp) {
+    return exp != null
+        && (nonBlank(exp.gitSha())
             || nonBlank(exp.configSha())
             || nonBlank(exp.channel())
             || nonBlank(exp.preset())
-            || (nonBlank(exp.robotId()) && FluxContracts.isKnownRobotId(exp.robotId()));
-    if (!hasExpectation) {
+            || (nonBlank(exp.robotId()) && FluxContracts.isKnownRobotId(exp.robotId())));
+  }
+
+  static String verifyBootRunMetaFromFile(
+      RobotFileOps.RemoteFileWithMtime rf, Expectation exp, long preRestartRemoteEpochSec) {
+    if (!hasExpectation(exp)) {
       return null;
     }
-    RobotFileOps.RemoteFileWithMtime rf = readNewestRunMeta(robot);
     if (!rf.exists() || rf.content() == null || rf.content().isBlank()) {
       return "robot boot metadata (logs/run-meta.json) is absent";
     }

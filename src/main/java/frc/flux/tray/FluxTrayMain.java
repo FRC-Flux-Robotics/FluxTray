@@ -1639,27 +1639,56 @@ public final class FluxTrayMain {
     RobotFileOps robot = buildRobotFileOps(cmd, lockout, clockMs);
     String pkgOpt = cmd.optionOrNull("--package");
     Path expectedPkg = (pkgOpt != null && !pkgOpt.isBlank()) ? Path.of(pkgOpt.trim()) : null;
-    return printRobotStatus(robot, cmd.optionOrNull("--robot"), expectedPkg);
+    return printRobotStatus(
+        robot, cmd.optionOrNull("--robot"), expectedPkg, cmd.hasFlag("--quick"));
   }
 
   static int printRobotStatus(RobotFileOps robot, String expectedRobot) throws IOException {
-    return printRobotStatus(robot, expectedRobot, null);
+    return printRobotStatus(robot, expectedRobot, null, false);
   }
 
   static int printRobotStatus(RobotFileOps robot, String expectedRobot, Path expectedPackageZip)
       throws IOException {
-    PackageDeployer.RobotCodeStatus status = PackageDeployer.inspectRobotCode(robot);
+    return printRobotStatus(robot, expectedRobot, expectedPackageZip, false);
+  }
+
+  static int printRobotStatus(
+      RobotFileOps robot, String expectedRobot, Path expectedPackageZip, boolean quick)
+      throws IOException {
+    if (!robot.isReachable()) {
+      PackageDeployer.RobotCodeStatus unreachable =
+          new PackageDeployer.RobotCodeStatus(
+              PackageDeployer.CodeGeneration.UNREACHABLE,
+              robot.controllerPlatform(),
+              "",
+              RobotFileOps.HeartbeatStatus.absent(),
+              null,
+              false,
+              RobotFileOps.RobotDiagnostics.empty());
+      printStatusRecord(unreachable);
+      return 2;
+    }
+    RemoteStatusProbe.MetadataSnapshot meta = RemoteStatusProbe.captureMetadata(robot).orElse(null);
+    PackageDeployer.RobotCodeStatus status =
+        meta != null
+            ? meta.toRobotCodeStatus(robot.controllerPlatform())
+            : PackageDeployer.inspectRobotCode(robot);
     printStatusRecord(status);
     if (status.generation() != PackageDeployer.CodeGeneration.UNREACHABLE) {
       String identity = "";
       String serial = "";
-      try {
-        identity = robot.detectRobotIdentity();
-      } catch (IOException ignored) {
-      }
-      try {
-        serial = robot.readHardwareSerial();
-      } catch (IOException ignored) {
+      if (meta != null) {
+        identity = meta.toIdentityResolution().robotId();
+        serial = meta.hardwareSerial();
+      } else {
+        try {
+          identity = robot.detectRobotIdentity();
+        } catch (IOException ignored) {
+        }
+        try {
+          serial = robot.readHardwareSerial();
+        } catch (IOException ignored) {
+        }
       }
       String rawExpected =
           (expectedRobot != null && !expectedRobot.isBlank())
@@ -1684,7 +1713,15 @@ public final class FluxTrayMain {
       System.out.println("Serial Match      : " + serialMatch);
       String hbTag = "UNKNOWN";
       try {
-        RobotHeartbeatGuard.HeartbeatSample sample = robot.readRobotStateHeartbeatSample();
+        RobotHeartbeatGuard.HeartbeatSample sample;
+        if (meta != null) {
+          if (!meta.heartbeatError().isEmpty()) {
+            throw new IOException(meta.heartbeatError());
+          }
+          sample = meta.heartbeatSample();
+        } else {
+          sample = robot.readRobotStateHeartbeatSample();
+        }
         RobotFileOps.HeartbeatStatus hb = sample != null ? sample.status() : null;
         long staleRefMs =
             (sample != null && sample.remoteEpochSec() > 0L)
@@ -1729,19 +1766,22 @@ public final class FluxTrayMain {
       String metaRobot = "UNKNOWN";
       String metaGit = "UNKNOWN";
       String metaCfg = "UNKNOWN";
+      RobotFileOps.RemoteFileWithMtime metaFile = null;
       try {
-        RobotFileOps.RemoteFileWithMtime metaFile = PostRestartVerifier.readNewestRunMeta(robot);
+        metaFile =
+            meta != null ? meta.newestRunMeta() : PostRestartVerifier.readNewestRunMeta(robot);
         if (metaFile.exists() && metaFile.content() != null && !metaFile.content().isBlank()) {
-          var meta = frc.lib.fluxfig.FluxJson.parseFlatObject(metaFile.content());
-          runMetaPresent = !meta.isEmpty();
-          metaRobot = frc.lib.fluxfig.FluxJson.optionalString(meta, "robotId", "UNKNOWN");
-          metaGit = frc.lib.fluxfig.FluxJson.optionalString(meta, "gitSha", "UNKNOWN");
+          var parsedMeta = frc.lib.fluxfig.FluxJson.parseFlatObject(metaFile.content());
+          runMetaPresent = !parsedMeta.isEmpty();
+          metaRobot = frc.lib.fluxfig.FluxJson.optionalString(parsedMeta, "robotId", "UNKNOWN");
+          metaGit = frc.lib.fluxfig.FluxJson.optionalString(parsedMeta, "gitSha", "UNKNOWN");
           metaCfg =
               frc.lib.fluxfig.FluxJson.optionalString(
-                  meta, FluxContracts.CONFIG_SHA256_KEY, "UNKNOWN");
-          String metaCh = frc.lib.fluxfig.FluxJson.optionalString(meta, "configChannel", "UNKNOWN");
+                  parsedMeta, FluxContracts.CONFIG_SHA256_KEY, "UNKNOWN");
+          String metaCh =
+              frc.lib.fluxfig.FluxJson.optionalString(parsedMeta, "configChannel", "UNKNOWN");
           String metaPreset =
-              frc.lib.fluxfig.FluxJson.optionalString(meta, "configPreset", "default");
+              frc.lib.fluxfig.FluxJson.optionalString(parsedMeta, "configPreset", "default");
           System.out.println(
               "Run Metadata      : robot="
                   + metaRobot
@@ -1759,24 +1799,53 @@ public final class FluxTrayMain {
       } catch (IOException | IllegalArgumentException ex) {
         System.out.println("Run Metadata      : UNKNOWN (unreadable)");
       }
-      String effectiveConfig = RobotSetupStateStore.readEffectiveConfigSummary(robot);
+      String effectiveConfig =
+          meta != null
+              ? RobotSetupStateStore.formatEffectiveConfigSummary(meta.activeProfileRaw(), metaFile)
+              : RobotSetupStateStore.readEffectiveConfigSummary(robot);
       FluxFig.ActiveProfileDirective activeDir = null;
       String directiveError = null;
       try {
-        String rawDir = robot.readRemoteText("deploy/configs/" + FluxFig.ACTIVE_PROFILE_FILE);
+        String rawDir =
+            meta != null
+                ? meta.activeProfileRaw()
+                : robot.readRemoteText("deploy/configs/" + FluxFig.ACTIVE_PROFILE_FILE);
         if (rawDir != null && !rawDir.isBlank()) {
           activeDir = FluxFig.parseActiveProfileDirective(rawDir);
         }
       } catch (IOException | IllegalArgumentException ex) {
         directiveError = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
       }
-      PackageDeployer.RecoveryCopyStatus recoveryCopy = PackageDeployer.inspectRecoveryCopy(robot);
+      RemoteStatusProbe.HashSnapshot hashes = null;
+      PackageDeployer.RecoveryCopyStatus recoveryCopy;
+      if (quick && meta != null) {
+        recoveryCopy = meta.toQuickRecoveryCopyStatus();
+      } else {
+        String hashErr = null;
+        if (meta != null) {
+          try {
+            hashes = RemoteStatusProbe.captureHashes(robot, meta.activeJarPath()).orElse(null);
+          } catch (IOException ex) {
+            hashErr = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
+          }
+        }
+        if (hashErr != null) {
+          recoveryCopy =
+              new PackageDeployer.RecoveryCopyStatus("UNKNOWN", "hash probe failed: " + hashErr);
+        } else {
+          recoveryCopy =
+              (meta != null && hashes != null)
+                  ? meta.toFullRecoveryCopyStatus(hashes)
+                  : PackageDeployer.inspectRecoveryCopy(robot);
+        }
+      }
       String checkedAt = Instant.ofEpochMilli(robot.clockMs().getAsLong()).toString();
       System.out.println("Effective Config  : " + effectiveConfig);
       System.out.println(
           "Recovery Copy     : " + recoveryCopy.state() + " (" + recoveryCopy.summary() + ")");
       System.out.println("Checked At        : " + checkedAt);
-      RobotFileOps.LogErrorScanResult scan = robot.readRecentRobotLogErrorsDetailed(5);
+      RobotFileOps.LogErrorScanResult scan =
+          meta != null ? meta.logScan() : robot.readRecentRobotLogErrorsDetailed(5);
       boolean hasFwMismatch = false;
       if (scan.isOk()) {
         System.out.println("Recent Log Errors : " + scan.lines().size());
@@ -1844,10 +1913,28 @@ public final class FluxTrayMain {
             } else if (!"CONSISTENCY_OK".equals(consistencyVerdict)) {
               verificationMode = "APPROVED_BUNDLE_CHECK_BLOCKED";
               verdict = consistencyVerdict;
+            } else if (quick && meta != null) {
+              Optional<PackageDeployer.DeployStamp> quickMatched =
+                  PackageDeployer.checkAlreadyVerifiedStableQuick(
+                      expectedPackageZip, robot, robotForSerial, meta);
+              if (quickMatched.isPresent()) {
+                verificationMode = "QUICK_STAMP_MATCH";
+                verdict = "Robot setup verified (quick stamp check)";
+              } else {
+                verificationMode = "APPROVED_BUNDLE_MISMATCH";
+                verdict =
+                    "Robot check blocked — Controller does not match selected approved bundle "
+                        + pkgFileName
+                        + " ("
+                        + manifest.packageName()
+                        + " git="
+                        + manifest.gitSha()
+                        + "); run guided Initialize Robot.";
+              }
             } else {
               Optional<PackageDeployer.DeployStamp> matched =
                   PackageDeployer.checkAlreadyVerifiedStable(
-                      expectedPackageZip, robot, robotForSerial);
+                      expectedPackageZip, robot, robotForSerial, meta, hashes);
               if (matched.isPresent()) {
                 verificationMode = "APPROVED_BUNDLE_MATCH";
                 verdict = "Robot setup verified";

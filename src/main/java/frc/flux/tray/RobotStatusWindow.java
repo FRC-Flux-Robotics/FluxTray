@@ -29,6 +29,7 @@ import javax.swing.JLabel;
 import javax.swing.JList;
 import javax.swing.JOptionPane;
 import javax.swing.JPanel;
+import javax.swing.JProgressBar;
 import javax.swing.JScrollPane;
 import javax.swing.JSplitPane;
 import javax.swing.JTabbedPane;
@@ -66,6 +67,9 @@ final class RobotStatusWindow {
   private final JLabel micLabel = new JLabel("Microphone: unknown");
   private final JButton checkMicBtn = new JButton(TrayLabels.BTN_CHECK_MIC);
   private final JLabel phaseLabel = new JLabel("Capture: IDLE");
+  private final JPanel progressRow = new JPanel(new BorderLayout(8, 0));
+  private final JProgressBar headerProgressBar = new JProgressBar(0, 100);
+  private final JLabel headerEtaLabel = new JLabel("");
   private final JLabel nextActionLabel = new JLabel("Next action: connect robot");
   private final JButton openSetupHeaderBtn = new JButton(TrayLabels.ITEM_INITIALIZE_ROBOT);
   private final JLabel journalWarnLabel = new JLabel("");
@@ -171,6 +175,16 @@ final class RobotStatusWindow {
     nextActionRow.add(openSetupHeaderBtn, BorderLayout.EAST);
     header.add(nextActionRow);
     header.add(journalWarnLabel);
+
+    headerProgressBar.setFocusable(false);
+    headerProgressBar.setStringPainted(true);
+    progressRow.setBorder(BorderFactory.createEmptyBorder(0, 12, 6, 12));
+    progressRow.add(headerProgressBar, BorderLayout.CENTER);
+    progressRow.add(headerEtaLabel, BorderLayout.EAST);
+    progressRow.setVisible(false);
+    JPanel northWrap = new JPanel(new BorderLayout());
+    northWrap.add(header, BorderLayout.CENTER);
+    northWrap.add(progressRow, BorderLayout.SOUTH);
 
     configureReadOnly(receiptArea);
     configureReadOnly(settingsArea);
@@ -366,7 +380,7 @@ final class RobotStatusWindow {
     footer.add(reportBtn);
     footer.add(restoreBtn);
 
-    frame.add(header, BorderLayout.NORTH);
+    frame.add(northWrap, BorderLayout.NORTH);
     frame.add(tabs, BorderLayout.CENTER);
     frame.add(footer, BorderLayout.SOUTH);
     frame.pack();
@@ -431,6 +445,24 @@ final class RobotStatusWindow {
       phaseText += " — " + snap.savingDetail();
     }
     phaseLabel.setText(phaseText);
+    PhaseProgressTracker.ProgressSnapshot prog = controller.currentProgress();
+    boolean showProg = snap.capturePhase() == TrayController.CapturePhase.SAVING && prog != null;
+    if (showProg) {
+      int pct = prog.overallPercent();
+      if (prog.indeterminate() || pct < 0) {
+        headerProgressBar.setIndeterminate(true);
+        headerProgressBar.setString(prog.formatStepLine());
+      } else {
+        headerProgressBar.setIndeterminate(false);
+        headerProgressBar.setValue(pct);
+        headerProgressBar.setString(pct + "% — " + prog.formatStepLine());
+      }
+      headerEtaLabel.setText(prog.formatTimingLine());
+    }
+    if (progressRow.isVisible() != showProg) {
+      progressRow.setVisible(showProg);
+      frame.revalidate();
+    }
     nextActionLabel.setText("Next action: " + computeNextAction(snap));
     openSetupHeaderBtn.setVisible(snap.missingHeartbeat() && onOpenSetup != null);
     AttemptJournal.SaveStatus js = snap.lastJournalSaveStatus();

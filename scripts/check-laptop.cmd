@@ -35,6 +35,8 @@ set "OPT_DEV=0"
 set "OPT_NOLAUNCH=0"
 set "OPT_SKIPROBOT=0"
 set "OPT_OPENSETUP=0"
+set "OPT_QUICK=0"
+set "OPT_VERIFY=0"
 set "OPT_LAPTOP_ID="
 set "BUNDLE_DIR="
 set "BATCH_MODE=0"
@@ -110,9 +112,11 @@ if exist "%VERIFY_OUT%" del /f /q "%VERIFY_OUT%" >nul 2>&1
 >> "%VERIFY_PS1%" echo   if ($rel.Contains('..') -or $rel.Contains('\') -or $rel.Contains('/') -or $rel.Contains(':')) { Write-Host ('Invalid path: ' + $rel); exit 3 }
 >> "%VERIFY_PS1%" echo   $fp = [System.IO.Path]::Combine($bDir, $rel)
 >> "%VERIFY_PS1%" echo   if (-not (Test-Path -LiteralPath $fp -PathType Leaf)) { Write-Host ('Missing file: ' + $rel); exit 3 }
->> "%VERIFY_PS1%" echo   $act = (Get-FileHash -LiteralPath $fp -Algorithm SHA256).Hash.ToUpperInvariant()
->> "%VERIFY_PS1%" echo   if ($act -ne $exp) { Write-Host ('Checksum mismatch: ' + $rel); exit 3 }
->> "%VERIFY_PS1%" echo   if ($rel -ieq 'setup-ct-laptop.ps1') { $hasSetup = $true }
+>> "%VERIFY_PS1%" echo   if ($rel -ieq 'setup-ct-laptop.ps1') {
+>> "%VERIFY_PS1%" echo     $act = (Get-FileHash -LiteralPath $fp -Algorithm SHA256).Hash.ToUpperInvariant()
+>> "%VERIFY_PS1%" echo     if ($act -ne $exp) { Write-Host ('Checksum mismatch: ' + $rel); exit 3 }
+>> "%VERIFY_PS1%" echo     $hasSetup = $true
+>> "%VERIFY_PS1%" echo   }
 >> "%VERIFY_PS1%" echo   $count++
 >> "%VERIFY_PS1%" echo }
 >> "%VERIFY_PS1%" echo if ($count -eq 0 -or (-not $hasSetup)) { Write-Host 'Bundle manifest missing setup-ct-laptop.ps1'; exit 3 }
@@ -200,11 +204,25 @@ if /i "%~1"=="--open-setup" (
   shift
   goto :parse_args
 )
+if /i "%~1"=="--quick" (
+  set "OPT_QUICK=1"
+  set "OPT_VERIFY=0"
+  set "BATCH_MODE=1"
+  shift
+  goto :parse_args
+)
+if /i "%~1"=="--verify" (
+  set "OPT_VERIFY=1"
+  set "OPT_QUICK=0"
+  set "BATCH_MODE=1"
+  shift
+  goto :parse_args
+)
 if /i "%~1"=="--laptop-id" goto :parse_laptop_id
 if /i "%~1"=="--retry" goto :parse_retry
 call :record_attempt "FAILED" "parse-args" "2" "Unknown launcher command-line option." "Run Start Practice without extra flags or check usage."
 echo ERROR: Unknown option: "%~1"
-echo Usage: check-laptop.cmd [--check] [--repair] [--developer] [--no-launch] [--skip-robot] [--open-setup] [--laptop-id id] [--retry id1,id2]
+echo Usage: check-laptop.cmd [--check] [--repair] [--developer] [--no-launch] [--skip-robot] [--open-setup] [--quick] [--verify] [--laptop-id id] [--retry id1,id2]
 call :print_attempt_pointer
 call :cleanup_files
 endlocal & exit /b 2
@@ -271,6 +289,20 @@ if "%OPT_OPENSETUP%"=="1" (
     set "EXTRA_FLAGS=-OpenSetup"
   )
 )
+if "%OPT_QUICK%"=="1" (
+  if defined EXTRA_FLAGS (
+    set "EXTRA_FLAGS=%EXTRA_FLAGS% -Quick"
+  ) else (
+    set "EXTRA_FLAGS=-Quick"
+  )
+)
+if "%OPT_VERIFY%"=="1" (
+  if defined EXTRA_FLAGS (
+    set "EXTRA_FLAGS=%EXTRA_FLAGS% -Verify"
+  ) else (
+    set "EXTRA_FLAGS=-Verify"
+  )
+)
 if "%BATCH_MODE%"=="1" goto :run_checks
 
 :menu
@@ -280,36 +312,53 @@ echo  FLUX 10413 - Start Practice / Check This Laptop
 echo  (No Java or robot source checkout required)
 echo ====================================================================
 echo.
-echo  [1] Start Practice - check/repair laptop and inspect robot (recommended)
+echo  [1] Start Practice - quick check/repair laptop and inspect robot (recommended)
 echo  [2] Check only (make no changes)
 echo  [3] Developer setup (also clone/update robot source repo)
 echo  [4] Full Initialize Robot - prepare laptop, inspect robot, open guided setup
+echo  [V] Full Verify and Repair - deep SHA-256 check of laptop and robot
 echo  [Q] Quit
 echo.
 set "PICK="
-set /p "PICK=Choose an option [1/2/3/4/Q] (default 1): "
+set /p "PICK=Choose an option [1/2/3/4/V/Q] (default 1): "
 if not defined PICK set "PICK=1"
 if /i "%PICK%"=="1" (
   set "OPT_CHECK=0"
-  set "EXTRA_FLAGS="
+  set "OPT_QUICK=1"
+  set "OPT_VERIFY=0"
+  set "EXTRA_FLAGS=-Quick"
   set "LAST_FAILED="
   goto :run_checks
 )
 if /i "%PICK%"=="2" (
   set "OPT_CHECK=1"
+  set "OPT_QUICK=0"
+  set "OPT_VERIFY=0"
   set "EXTRA_FLAGS=-CheckOnly"
   set "LAST_FAILED="
   goto :run_checks
 )
 if /i "%PICK%"=="3" (
   set "OPT_CHECK=0"
+  set "OPT_QUICK=0"
+  set "OPT_VERIFY=0"
   set "EXTRA_FLAGS=-IncludeSourceCheckout"
   set "LAST_FAILED="
   goto :run_checks
 )
 if /i "%PICK%"=="4" (
   set "OPT_CHECK=0"
+  set "OPT_QUICK=0"
+  set "OPT_VERIFY=0"
   set "EXTRA_FLAGS=-OpenSetup"
+  set "LAST_FAILED="
+  goto :run_checks
+)
+if /i "%PICK%"=="V" (
+  set "OPT_CHECK=0"
+  set "OPT_QUICK=0"
+  set "OPT_VERIFY=1"
+  set "EXTRA_FLAGS=-Verify"
   set "LAST_FAILED="
   goto :run_checks
 )
@@ -340,21 +389,26 @@ if exist "%SYNC_FILE%" del /f /q "%SYNC_FILE%" >nul 2>&1
 if exist "%ROBOT_FILE%" del /f /q "%ROBOT_FILE%" >nul 2>&1
 if exist "%WIZ_FILE%" del /f /q "%WIZ_FILE%" >nul 2>&1
 
+set "RUN_FLAGS=%EXTRA_FLAGS%"
+if "%ATTEMPT_WRITABLE%"=="1" (
+  2>nul >> "%ATTEMPT_DIR%\events.log" echo %DATE% %TIME% [PHASE] run-start: Starting setup helper after menu selection.
+)
+
 if defined OPT_LAPTOP_ID (
   if defined LAST_FAILED (
     echo.
     echo Retrying failed checks: %LAST_FAILED%
-    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -StateDir "%STATE_DIR%" -LaptopId "%OPT_LAPTOP_ID%" -OnlyChecks "%LAST_FAILED%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" <nul
+    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %RUN_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -StateDir "%STATE_DIR%" -LaptopId "%OPT_LAPTOP_ID%" -OnlyChecks "%LAST_FAILED%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" <nul
   ) else (
-    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -StateDir "%STATE_DIR%" -LaptopId "%OPT_LAPTOP_ID%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" <nul
+    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %RUN_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -StateDir "%STATE_DIR%" -LaptopId "%OPT_LAPTOP_ID%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" <nul
   )
 ) else (
   if defined LAST_FAILED (
     echo.
     echo Retrying failed checks: %LAST_FAILED%
-    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -StateDir "%STATE_DIR%" -OnlyChecks "%LAST_FAILED%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" <nul
+    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %RUN_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -StateDir "%STATE_DIR%" -OnlyChecks "%LAST_FAILED%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" <nul
   ) else (
-    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %EXTRA_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -StateDir "%STATE_DIR%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" <nul
+    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %RUN_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -StateDir "%STATE_DIR%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" <nul
   )
 )
 set "PS_RC=%ERRORLEVEL%"
@@ -486,10 +540,11 @@ if not exist "%WIZ_ATT_DIR%\attempt.json" (
   set "PS_RC=1"
   goto :eof
 )
+set "WIZ_FLAGS=-Quick"
 if defined OPT_LAPTOP_ID (
-  "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -OnlyChecks "java,fluxtray_jar,setup_wizard" -BundleDir "%BUNDLE_DIR%" -AttemptId "%WIZ_ATT_ID%" -ParentAttemptId "%ATTEMPT_ID%" -StateDir "%STATE_DIR%" -LaptopId "%OPT_LAPTOP_ID%" -OpenSetup -SkipRobotCheck -WizardStatusFile "%WIZ_FILE%" <nul
+  "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %WIZ_FLAGS% -OnlyChecks "java,fluxtray_jar,setup_wizard" -BundleDir "%BUNDLE_DIR%" -AttemptId "%WIZ_ATT_ID%" -ParentAttemptId "%ATTEMPT_ID%" -StateDir "%STATE_DIR%" -LaptopId "%OPT_LAPTOP_ID%" -OpenSetup -SkipRobotCheck -WizardStatusFile "%WIZ_FILE%" <nul
 ) else (
-  "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -OnlyChecks "java,fluxtray_jar,setup_wizard" -BundleDir "%BUNDLE_DIR%" -AttemptId "%WIZ_ATT_ID%" -ParentAttemptId "%ATTEMPT_ID%" -StateDir "%STATE_DIR%" -OpenSetup -SkipRobotCheck -WizardStatusFile "%WIZ_FILE%" <nul
+  "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %WIZ_FLAGS% -OnlyChecks "java,fluxtray_jar,setup_wizard" -BundleDir "%BUNDLE_DIR%" -AttemptId "%WIZ_ATT_ID%" -ParentAttemptId "%ATTEMPT_ID%" -StateDir "%STATE_DIR%" -OpenSetup -SkipRobotCheck -WizardStatusFile "%WIZ_FILE%" <nul
 )
 set "INIT_RC=%ERRORLEVEL%"
 findstr /C:"\"result\": \"IN_PROGRESS\"" "%WIZ_ATT_DIR%\attempt.json" >nul 2>&1 <nul
@@ -503,7 +558,9 @@ if defined LAST_WIZ (
   echo Guided setup wizard: !LAST_WIZ!
   endlocal
 )
-if not "%INIT_RC%"=="0" (
+if "%INIT_RC%"=="0" (
+  echo Opened 'FLUX 10413 - Initialize Robot' window ^(check taskbar or behind this window^).
+) else (
   set "PS_RC=%INIT_RC%"
   echo Guided setup wizard failed with exit code %INIT_RC%.
 )

@@ -72,12 +72,12 @@ java -jar dist/FluxTray.jar --promote-tuning path/to/code/configs --author alex 
 java -jar dist/FluxTray.jar --restore-stable
 java -jar dist/FluxTray.jar --rollback 1
 java -jar dist/FluxTray.jar --sync-pending C:\Users\DriverStation\FLUX-10413-Hub
-java -jar dist/FluxTray.jar --robot-status
+java -jar dist/FluxTray.jar --robot-status [--quick|--verify]
 java -jar dist/FluxTray.jar --bootstrap-roborio CHASSIS_3 --host 172.22.11.2 --package STABLE_v2027.1.0_roborio-2026_fluxpkg.zip
 ```
 
 ### Windows Driver Station Preflight (`scripts/setup-ct-laptop.ps1`)
-Run the idempotent PowerShell setup script on a fresh Windows Driver Station laptop to configure WPILib JDK 17 `PATH`, clone/warm `Flux-RoboRIO-2027`, stage `C:\Flux10413\FluxTray.jar` + the `STABLE` bundle, run `--self-test`, and register the Startup shortcut (without launching the tray prematurely):
-```powershell
-powershell -ExecutionPolicy Bypass -File "G:\My Drive\FLUX-10413-Hub\setup-ct-laptop.ps1"
+On a Windows Driver Station laptop, double-click **`G:\My Drive\FLUX-10413-Hub\Start-Practice.cmd`** (which checks `bundle-manifest.sha256` and SHA-256-verifies `bundles/vX.Y.Z-<sha>/setup-ct-laptop.ps1` before running; `setup-ct-laptop.ps1` then SHA-256-verifies each bundle file once before staging) — choose `[1]` for quick L1 start/repair, `[3]` (`--developer`) to also clone/warm `Flux-RoboRIO-2027`, `[4]` to open the guided 4-step Initialize Robot wizard, or `[V]` (`--verify`) for full L2 SHA-256 verification. *(Legacy root copies of `setup-ct-laptop.ps1`, `FluxTray.jar`, and `STABLE` ZIP remain only until `v2027.1.5` cutover.)*
+```cmd
+"G:\My Drive\FLUX-10413-Hub\Start-Practice.cmd" --developer
 ```

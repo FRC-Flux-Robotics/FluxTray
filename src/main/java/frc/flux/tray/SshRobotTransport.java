@@ -15,6 +15,7 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongConsumer;
 import java.util.function.Predicate;
 
 /**
@@ -78,6 +79,7 @@ public final class SshRobotTransport implements RobotTransport {
   private final ProcessRunner processRunner;
   private final Predicate<String> tcpProbe;
   private final Set<Process> activeProcesses = ConcurrentHashMap.newKeySet();
+  private volatile LongConsumer transferByteListener = null;
 
   public SshRobotTransport(String host, boolean isSystemCore) {
     this(
@@ -258,6 +260,11 @@ public final class SshRobotTransport implements RobotTransport {
     abortActiveProcesses();
   }
 
+  @Override
+  public void setTransferByteListener(LongConsumer listener) {
+    this.transferByteListener = listener;
+  }
+
   /**
    * Forcibly terminates a process and any descendants before killing the parent (avoids orphan pipe
    * holds).
@@ -419,8 +426,26 @@ public final class SshRobotTransport implements RobotTransport {
                   try (OutputStream out =
                       new BufferedOutputStream(
                           Files.newOutputStream(stdoutTargetFile), 64 * 1024)) {
-                    p.getInputStream().transferTo(out);
+                    byte[] buf = new byte[64 * 1024];
+                    long totalRead = 0L;
+                    long lastReported = 0L;
+                    int n;
+                    while ((n = p.getInputStream().read(buf)) >= 0) {
+                      if (n > 0) {
+                        out.write(buf, 0, n);
+                        totalRead += n;
+                        LongConsumer listener = transferByteListener;
+                        if (listener != null && totalRead - lastReported >= 131_072L) {
+                          lastReported = totalRead;
+                          listener.accept(totalRead);
+                        }
+                      }
+                    }
                     out.flush();
+                    LongConsumer listener = transferByteListener;
+                    if (listener != null && totalRead != lastReported) {
+                      listener.accept(totalRead);
+                    }
                   } catch (IOException ex) {
                     stdoutError[0] = ex;
                   }
@@ -452,12 +477,22 @@ public final class SshRobotTransport implements RobotTransport {
                 () -> {
                   try (OutputStream procIn = p.getOutputStream()) {
                     int offset = 0;
+                    int lastReported = 0;
                     while (offset < stdin.length && !Thread.currentThread().isInterrupted()) {
                       int chunk = Math.min(64 * 1024, stdin.length - offset);
                       procIn.write(stdin, offset, chunk);
                       offset += chunk;
+                      LongConsumer listener = transferByteListener;
+                      if (listener != null && offset - lastReported >= 131_072) {
+                        lastReported = offset;
+                        listener.accept(offset);
+                      }
                     }
                     procIn.flush();
+                    LongConsumer listener = transferByteListener;
+                    if (listener != null && offset != lastReported) {
+                      listener.accept(offset);
+                    }
                   } catch (IOException ignored) {
                   }
                 },

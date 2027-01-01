@@ -24,6 +24,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
 import java.util.function.LongSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -118,6 +120,7 @@ public final class RobotFileOps {
   private final RobotTransport transport;
   private final RobotHeartbeatGuard heartbeatGuard;
   private final Set<String> createdRemoteDirs = ConcurrentHashMap.newKeySet();
+  private volatile BiConsumer<Long, Long> transferProgressListener = null;
 
   public RobotFileOps(
       RobotTransport transport,
@@ -152,10 +155,14 @@ public final class RobotFileOps {
   }
 
   private RobotFileOps(
-      RobotTransport transport, RobotHeartbeatGuard heartbeatGuard, Set<String> createdRemoteDirs) {
+      RobotTransport transport,
+      RobotHeartbeatGuard heartbeatGuard,
+      Set<String> createdRemoteDirs,
+      BiConsumer<Long, Long> transferProgressListener) {
     this.transport = Objects.requireNonNull(transport, "transport must not be null");
     this.heartbeatGuard = Objects.requireNonNull(heartbeatGuard, "heartbeatGuard must not be null");
     this.createdRemoteDirs.addAll(createdRemoteDirs);
+    this.transferProgressListener = transferProgressListener;
   }
 
   /**
@@ -167,7 +174,16 @@ public final class RobotFileOps {
     if (heartbeatGuard.isRecoveryRestore()) {
       return this;
     }
-    return new RobotFileOps(transport, heartbeatGuard.withRecoveryRestore(), createdRemoteDirs);
+    return new RobotFileOps(
+        transport,
+        heartbeatGuard.withRecoveryRestore(),
+        createdRemoteDirs,
+        transferProgressListener);
+  }
+
+  /** Registers an optional {@code (bytesDone, bytesTotal)} progress callback for transfers. */
+  void setTransferProgressListener(BiConsumer<Long, Long> listener) {
+    this.transferProgressListener = listener;
   }
 
   public boolean isRecoveryRestore() {
@@ -308,11 +324,18 @@ public final class RobotFileOps {
   public IdentityResolution inspectRobotIdentity() throws IOException {
     String idFile = readRemoteText(FluxContracts.ROBOT_IDENTITY_FILENAME);
     String cleaned = idFile == null ? "" : idFile.replace("\uFEFF", "").replace("\0", "").trim();
+    if (!cleaned.isEmpty() && !FluxContracts.isKnownRobotId(cleaned)) {
+      return unknownIdError(cleaned, FluxContracts.ROBOT_IDENTITY_FILENAME);
+    }
+    return inspectRobotIdentityFromValues(idFile, readRobotStateHeartbeat());
+  }
+
+  static IdentityResolution inspectRobotIdentityFromValues(String idFile, HeartbeatStatus hb) {
+    String cleaned = idFile == null ? "" : idFile.replace("\uFEFF", "").replace("\0", "").trim();
     String fileRaw = cleaned.isEmpty() ? null : cleaned;
     if (fileRaw != null && !FluxContracts.isKnownRobotId(fileRaw)) {
       return unknownIdError(fileRaw, FluxContracts.ROBOT_IDENTITY_FILENAME);
     }
-    HeartbeatStatus hb = readRobotStateHeartbeat();
     String hbRaw =
         (hb != null && hb.valid() && !isUnknownRobotIdentity(hb.robotId()))
             ? hb.robotId().trim()
@@ -379,19 +402,29 @@ public final class RobotFileOps {
    */
   public record RemoteFileWithMtime(boolean exists, long mtimeEpochSec, String content) {}
 
+  static String buildReadFileWithMtimeCommand(String fullRemotePath) {
+    String q = shQuote(fullRemotePath);
+    return "if [ -f "
+        + q
+        + " ]; then _mt=$(stat -c %Y "
+        + q
+        + " 2>/dev/null || echo -1); printf 'FILE_PRESENT=1\\nFILE_MTIME_SEC=%s\\n' \"$_mt\";"
+        + " cat "
+        + q
+        + "; else printf 'FILE_PRESENT=0\\n'; fi";
+  }
+
   public RemoteFileWithMtime readRemoteFileWithMtime(String remoteRelativePath) throws IOException {
-    String full = resolveRemote(remoteRelativePath);
-    String q = shQuote(full);
-    String cmd =
-        "if [ -f "
-            + q
-            + " ]; then _mt=$(stat -c %Y "
-            + q
-            + " 2>/dev/null || echo -1); printf 'FILE_PRESENT=1\\nFILE_MTIME_SEC=%s\\n' \"$_mt\";"
-            + " cat "
-            + q
-            + "; else printf 'FILE_PRESENT=0\\n'; fi";
-    String out = runCheckedExec(cmd, null, COMMAND_TIMEOUT);
+    String out =
+        runCheckedExec(
+            buildReadFileWithMtimeCommand(resolveRemote(remoteRelativePath)),
+            null,
+            COMMAND_TIMEOUT);
+    return parseRemoteFileWithMtimeOutput(remoteRelativePath, out);
+  }
+
+  static RemoteFileWithMtime parseRemoteFileWithMtimeOutput(String remoteRelativePath, String out)
+      throws IOException {
     if (out == null || out.startsWith("FILE_PRESENT=0")) {
       return new RemoteFileWithMtime(false, -1L, "");
     }
@@ -462,7 +495,12 @@ public final class RobotFileOps {
   public String remoteDirectorySha256(String remoteRelativeDir) throws IOException {
     String full = resolveRemote(remoteRelativeDir);
     String out = runCheckedExec(buildDirectoryManifestCommand(full), null, COMMAND_TIMEOUT);
-    if (out.isEmpty()) {
+    return parseDirectoryManifestOutput(remoteRelativeDir, out);
+  }
+
+  static String parseDirectoryManifestOutput(String remoteRelativeDir, String out)
+      throws IOException {
+    if (out == null || out.isEmpty()) {
       return null;
     }
     List<String> lines = new ArrayList<>();
@@ -560,8 +598,29 @@ public final class RobotFileOps {
     String full = resolveRemote(remoteRelativePath);
     String staged = full + ".fluxtray.tmp";
     ensureRemoteParentDir(full);
-    checkExecResult(
-        transport.put(localFile, staged, buildInlineHeartbeatGuard(), TRANSFER_TIMEOUT));
+    long totalBytes = Files.size(localFile);
+    BiConsumer<Long, Long> listener = transferProgressListener;
+    AtomicBoolean transferActive = new AtomicBoolean(true);
+    if (listener != null && totalBytes > 0L) {
+      listener.accept(0L, totalBytes);
+      transport.setTransferByteListener(n -> {
+        if (transferActive.get()) {
+          listener.accept(n, totalBytes);
+        }
+      });
+    }
+    try {
+      checkExecResult(
+          transport.put(localFile, staged, buildInlineHeartbeatGuard(), TRANSFER_TIMEOUT));
+      if (listener != null && totalBytes > 0L) {
+        listener.accept(totalBytes, totalBytes);
+      }
+    } finally {
+      transferActive.set(false);
+      if (listener != null && totalBytes > 0L) {
+        transport.setTransferByteListener(null);
+      }
+    }
     assertRobotDisabledForTransfer("commitAtomic:" + remoteRelativePath);
     runCheckedExec(
         buildInlineHeartbeatGuard() + " && mv -f " + shQuote(staged) + " " + shQuote(full),
@@ -771,6 +830,15 @@ public final class RobotFileOps {
     if (entries == null || entries.isEmpty()) {
       return downloaded;
     }
+    long totalBytes = 0L;
+    for (RemoteLogEntry entry : entries) {
+      totalBytes += Math.max(0L, entry.sizeBytes());
+    }
+    long completedBytes = 0L;
+    BiConsumer<Long, Long> listener = transferProgressListener;
+    if (listener != null && totalBytes > 0L) {
+      listener.accept(0L, totalBytes);
+    }
     for (RemoteLogEntry entry : entries) {
       assertRobotDisabledForTransfer("downloadLog:" + entry.relativeKey());
       Path target = localDestinationDir.resolve(entry.relativeKey()).normalize();
@@ -779,6 +847,16 @@ public final class RobotFileOps {
       }
       Files.createDirectories(target.getParent());
       Path tempTarget = target.resolveSibling(target.getFileName().toString() + ".fluxtray.part");
+      final long baseBytes = completedBytes;
+      final long grandTotal = totalBytes;
+      AtomicBoolean fileActive = new AtomicBoolean(true);
+      if (listener != null && grandTotal > 0L) {
+        transport.setTransferByteListener(n -> {
+          if (fileActive.get()) {
+            listener.accept(baseBytes + n, grandTotal);
+          }
+        });
+      }
       try {
         checkExecResult(
             transport.get(
@@ -793,7 +871,15 @@ public final class RobotFileOps {
           Files.move(tempTarget, target, StandardCopyOption.REPLACE_EXISTING);
         }
       } finally {
+        fileActive.set(false);
+        if (listener != null && grandTotal > 0L) {
+          transport.setTransferByteListener(null);
+        }
         Files.deleteIfExists(tempTarget);
+      }
+      completedBytes += Math.max(0L, entry.sizeBytes());
+      if (listener != null && totalBytes > 0L) {
+        listener.accept(completedBytes, totalBytes);
       }
       if (entry.mtimeEpochSec() > 0L) {
         Files.setLastModifiedTime(
@@ -825,51 +911,57 @@ public final class RobotFileOps {
    * {@code FRC_UserProgram.log} without mutating the robot, distinguishing readable zero-error logs
    * ({@code OK}) from {@code MISSING}, {@code UNREADABLE}, or {@code ERROR}.
    */
-  public LogErrorScanResult readRecentRobotLogErrorsDetailed(int maxLines) {
+  static String buildRecentLogErrorsCommand(String remoteHomeDir, int maxLines) {
     int limit = Math.max(1, Math.min(200, maxLines));
-    String logPath = shQuote(transport.remoteHomeDir() + "/FRC_UserProgram.log");
-    String cmd =
-        "if [ ! -e "
-            + logPath
-            + " ]; then printf 'LOG_SCAN=MISSING\\n'; "
-            + "elif [ ! -r "
-            + logPath
-            + " ]; then printf 'LOG_SCAN=UNREADABLE\\n'; "
-            + "else printf 'LOG_SCAN=OK\\n'; tail -n 200 "
-            + logPath
-            + " 2>/dev/null | grep -E"
-            + " 'FirmwareVersNotCompatible|CanConfigFailures|failed to write heartbeat|Unhandled"
-            + " exception' | tail -n "
-            + limit
-            + " || true; fi";
+    String logPath = shQuote(remoteHomeDir + "/FRC_UserProgram.log");
+    return "if [ ! -e "
+        + logPath
+        + " ]; then printf 'LOG_SCAN=MISSING\\n'; "
+        + "elif [ ! -r "
+        + logPath
+        + " ]; then printf 'LOG_SCAN=UNREADABLE\\n'; "
+        + "else printf 'LOG_SCAN=OK\\n'; tail -n 200 "
+        + logPath
+        + " 2>/dev/null | grep -E"
+        + " 'FirmwareVersNotCompatible|CanConfigFailures|failed to write heartbeat|Unhandled"
+        + " exception' | tail -n "
+        + limit
+        + " || true; fi";
+  }
+
+  public LogErrorScanResult readRecentRobotLogErrorsDetailed(int maxLines) {
+    String cmd = buildRecentLogErrorsCommand(transport.remoteHomeDir(), maxLines);
     try {
-      String out = runCheckedExec(cmd, null, COMMAND_TIMEOUT);
-      if (out == null || out.isBlank()) {
-        return new LogErrorScanResult("ERROR", List.of(), "empty log-scan response");
-      }
-      String[] rawLines = out.split("\\R");
-      String header = rawLines[0].trim();
-      if ("LOG_SCAN=MISSING".equals(header)) {
-        return new LogErrorScanResult("MISSING", List.of(), "FRC_UserProgram.log not found");
-      }
-      if ("LOG_SCAN=UNREADABLE".equals(header)) {
-        return new LogErrorScanResult("UNREADABLE", List.of(), "FRC_UserProgram.log not readable");
-      }
-      if (!"LOG_SCAN=OK".equals(header)) {
-        return new LogErrorScanResult("ERROR", List.of(), "missing LOG_SCAN marker");
-      }
-      List<String> lines = new ArrayList<>();
-      for (int i = 1; i < rawLines.length; i++) {
-        String trimmed = rawLines[i].trim();
-        if (!trimmed.isEmpty()) {
-          lines.add(trimmed.length() > 180 ? trimmed.substring(0, 180) + "..." : trimmed);
-        }
-      }
-      return new LogErrorScanResult("OK", List.copyOf(lines), "");
+      return parseRecentLogErrorsOutput(runCheckedExec(cmd, null, COMMAND_TIMEOUT));
     } catch (IOException ex) {
       String msg = ex.getMessage() != null ? ex.getMessage().trim() : ex.getClass().getSimpleName();
       return new LogErrorScanResult("ERROR", List.of(), msg);
     }
+  }
+
+  static LogErrorScanResult parseRecentLogErrorsOutput(String out) {
+    if (out == null || out.isBlank()) {
+      return new LogErrorScanResult("ERROR", List.of(), "empty log-scan response");
+    }
+    String[] rawLines = out.split("\\R");
+    String header = rawLines[0].trim();
+    if ("LOG_SCAN=MISSING".equals(header)) {
+      return new LogErrorScanResult("MISSING", List.of(), "FRC_UserProgram.log not found");
+    }
+    if ("LOG_SCAN=UNREADABLE".equals(header)) {
+      return new LogErrorScanResult("UNREADABLE", List.of(), "FRC_UserProgram.log not readable");
+    }
+    if (!"LOG_SCAN=OK".equals(header)) {
+      return new LogErrorScanResult("ERROR", List.of(), "missing LOG_SCAN marker");
+    }
+    List<String> lines = new ArrayList<>();
+    for (int i = 1; i < rawLines.length; i++) {
+      String trimmed = rawLines[i].trim();
+      if (!trimmed.isEmpty()) {
+        lines.add(trimmed.length() > 180 ? trimmed.substring(0, 180) + "..." : trimmed);
+      }
+    }
+    return new LogErrorScanResult("OK", List.copyOf(lines), "");
   }
 
   /**
@@ -893,20 +985,27 @@ public final class RobotFileOps {
    * Reads the controller's hardware serial number (device-tree, {@code ni-rt.ini}, or U-Boot env),
    * returning normalized uppercase hex without {@code 0x}, or empty string when unavailable.
    */
+  static String buildReadHardwareSerialCommand() {
+    return "_sn=''; "
+        + "if [ -r /sys/firmware/devicetree/base/serial-number ]; then "
+        + "_sn=$(tr -d '\\0\\r\\n ' < /sys/firmware/devicetree/base/serial-number 2>/dev/null"
+        + " || true); fi; "
+        + "if [ -z \"$_sn\" ] && [ -r /etc/natinst/share/ni-rt.ini ]; then "
+        + "_sn=$(awk -F= '/^[[:space:]]*[Ss][Ee][Rr][Ii][Aa][Ll][Nn][Uu][Mm][[:space:]]*=/"
+        + "{gsub(/^[[:space:]]+|[[:space:]]+$/,\"\",$2); print $2; exit}' "
+        + "/etc/natinst/share/ni-rt.ini 2>/dev/null || true); fi; "
+        + "if [ -z \"$_sn\" ] && command -v fw_printenv >/dev/null 2>&1; then "
+        + "_sn=$(fw_printenv -n serial# 2>/dev/null || true); fi; "
+        + "printf '%s\\n' \"$_sn\"";
+  }
+
   public String readHardwareSerial() throws IOException {
-    String cmd =
-        "_sn=''; "
-            + "if [ -r /sys/firmware/devicetree/base/serial-number ]; then "
-            + "_sn=$(tr -d '\\0\\r\\n ' < /sys/firmware/devicetree/base/serial-number 2>/dev/null"
-            + " || true); fi; "
-            + "if [ -z \"$_sn\" ] && [ -r /etc/natinst/share/ni-rt.ini ]; then "
-            + "_sn=$(awk -F= '/^[[:space:]]*[Ss][Ee][Rr][Ii][Aa][Ll][Nn][Uu][Mm][[:space:]]*=/"
-            + "{gsub(/^[[:space:]]+|[[:space:]]+$/,\"\",$2); print $2; exit}' "
-            + "/etc/natinst/share/ni-rt.ini 2>/dev/null || true); fi; "
-            + "if [ -z \"$_sn\" ] && command -v fw_printenv >/dev/null 2>&1; then "
-            + "_sn=$(fw_printenv -n serial# 2>/dev/null || true); fi; "
-            + "printf '%s\\n' \"$_sn\"";
-    String raw = runCheckedExec(cmd, null, COMMAND_TIMEOUT).trim();
+    return parseHardwareSerialOutput(
+        runCheckedExec(buildReadHardwareSerialCommand(), null, COMMAND_TIMEOUT));
+  }
+
+  static String parseHardwareSerialOutput(String rawOut) {
+    String raw = rawOut != null ? rawOut.trim() : "";
     if (raw.isEmpty()) {
       return "";
     }
@@ -976,6 +1075,10 @@ public final class RobotFileOps {
         createdRemoteDirs.add(cacheKey);
       }
     }
+  }
+
+  String resolveRemotePath(String rel) {
+    return resolveRemote(rel);
   }
 
   private String resolveRemote(String rel) {

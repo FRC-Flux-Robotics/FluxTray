@@ -282,19 +282,24 @@ final class RobotHeartbeatGuard {
   }
 
   HeartbeatSample readSample() throws IOException {
-    String quotedHb = RobotFileOps.shQuote(heartbeatFilePath);
-    String cmd =
-        "printf 'REMOTE_EPOCH_SEC=%s\\n' \"$(date +%s)\" && "
-            + PROC_JAVA_INFO_SNIPPET
-            + "; printf 'ROBOT_JVM_RUNNING=%s\\nROBOT_JVM_PID=%s\\nROBOT_JVM_START=%s\\n'"
-            + " \"$_jvm\" \"$_jpid\" \"$_jstart\" && "
-            + "if [ -f "
-            + quotedHb
-            + " ]; then printf 'HEARTBEAT_PRESENT=1\\n'; cat "
-            + quotedHb
-            + "; "
-            + "else printf 'HEARTBEAT_PRESENT=0\\n'; fi";
-    String out = commandRunner.run(cmd);
+    return parseSampleOutput(commandRunner.run(buildReadSampleCommand(heartbeatFilePath)));
+  }
+
+  static String buildReadSampleCommand(String hbPath) {
+    String quotedHb = RobotFileOps.shQuote(hbPath);
+    return "printf 'REMOTE_EPOCH_SEC=%s\\n' \"$(date +%s)\" && "
+        + PROC_JAVA_INFO_SNIPPET
+        + "; printf 'ROBOT_JVM_RUNNING=%s\\nROBOT_JVM_PID=%s\\nROBOT_JVM_START=%s\\n'"
+        + " \"$_jvm\" \"$_jpid\" \"$_jstart\" && "
+        + "if [ -f "
+        + quotedHb
+        + " ]; then printf 'HEARTBEAT_PRESENT=1\\n'; cat "
+        + quotedHb
+        + "; "
+        + "else printf 'HEARTBEAT_PRESENT=0\\n'; fi";
+  }
+
+  static HeartbeatSample parseSampleOutput(String out) throws IOException {
     long remoteEpochSec = -1L;
     boolean sawHeartbeatMarker = false;
     boolean present = false;

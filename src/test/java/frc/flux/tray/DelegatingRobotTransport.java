@@ -5,6 +5,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.LongConsumer;
 import java.util.function.Supplier;
 
 /**
@@ -63,6 +64,11 @@ class DelegatingRobotTransport implements RobotTransport {
   @Override
   public void abortActiveOperations() {
     delegate().abortActiveOperations();
+  }
+
+  @Override
+  public void setTransferByteListener(LongConsumer listener) {
+    delegate().setTransferByteListener(listener);
   }
 
   @Override

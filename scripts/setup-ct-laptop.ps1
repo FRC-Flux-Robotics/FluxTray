@@ -34,10 +34,16 @@ param(
   [string]$AttemptId = "",
   [string]$ParentAttemptId = "",
   [string]$WizardStatusFile = "",
-  [int]$WizardAckTimeoutSec = 15
+  [int]$WizardAckTimeoutSec = 15,
+  [switch]$Quick,
+  [switch]$Verify
 )
 
 $ErrorActionPreference = "Stop"
+$isQuickMode = [bool]$Quick -and (-not [bool]$Verify)
+$isVerifyMode = [bool]$Verify
+$script:totalSections = 6
+$script:sectionIndex = 0
 $scriptRootDir = if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) { $PSScriptRoot } else { (Get-Location).Path }
 $warnings = New-Object System.Collections.Generic.List[string]
 $attemptEvents = New-Object System.Collections.Generic.List[string]
@@ -109,6 +115,7 @@ function Should-RunCheck([string]$CheckId) {
   if ($onlySet.Count -eq 0) { return $true }
   return $onlySet.Contains($CheckId.ToLowerInvariant())
 }
+$script:totalSections = if ($SkipRobotCheck -or (-not (Should-RunCheck "robot_diag"))) { 5 } else { 6 }
 
 function ConvertTo-SanitizedLine([string]$Text) {
   if ([string]::IsNullOrEmpty($Text)) { return "" }
@@ -175,6 +182,64 @@ function Test-SameFileHash([string]$PathA, [string]$PathB) {
   } catch {
     return $false
   }
+}
+
+function Test-FileMatchesExpectedHash([string]$FilePath, [string]$ExpectedUpperSha) {
+  if ([string]::IsNullOrWhiteSpace($FilePath) -or [string]::IsNullOrWhiteSpace($ExpectedUpperSha)) { return $false }
+  if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) { return $false }
+  try {
+    $actual = (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256 -ErrorAction Stop).Hash.ToUpperInvariant()
+    return [string]::Equals($actual, $ExpectedUpperSha.Trim(), [System.StringComparison]::OrdinalIgnoreCase)
+  } catch {
+    return $false
+  }
+}
+
+function Read-StagedBundleCache([string]$CachePath) {
+  $empty = @{
+    jarSha256      = ""
+    jarVersion     = ""
+    selfTestOk     = $false
+    tunerDetail    = ""
+    tunerCheckedMs = [long]0
+  }
+  if ([string]::IsNullOrWhiteSpace($CachePath) -or (-not (Test-Path -LiteralPath $CachePath -PathType Leaf))) {
+    return $empty
+  }
+  try {
+    $obj = (Get-Content -LiteralPath $CachePath -Raw -Encoding UTF8 -ErrorAction Stop) | ConvertFrom-Json -ErrorAction Stop
+    if ($null -eq $obj) { return $empty }
+    $parsed = @{
+      jarSha256      = ""
+      jarVersion     = ""
+      selfTestOk     = $false
+      tunerDetail    = ""
+      tunerCheckedMs = [long]0
+    }
+    if ($null -ne $obj.jarSha256) { $parsed.jarSha256 = [string]$obj.jarSha256 }
+    if ($null -ne $obj.jarVersion) { $parsed.jarVersion = [string]$obj.jarVersion }
+    if ($null -ne $obj.selfTestOk) { $parsed.selfTestOk = [bool]$obj.selfTestOk }
+    if ($null -ne $obj.tunerDetail) { $parsed.tunerDetail = [string]$obj.tunerDetail }
+    if ($null -ne $obj.tunerCheckedMs) { $parsed.tunerCheckedMs = [long]$obj.tunerCheckedMs }
+    return $parsed
+  } catch {
+    return $empty
+  }
+}
+
+function Write-StagedBundleCache([string]$CachePath, [hashtable]$Cache) {
+  if ([string]::IsNullOrWhiteSpace($CachePath) -or $null -eq $Cache) { return }
+  $selfFlag = if ([bool]$Cache.selfTestOk) { "true" } else { "false" }
+  $json = @"
+{
+  "jarSha256": "$(Escape-JsonString ([string]$Cache.jarSha256))",
+  "jarVersion": "$(Escape-JsonString ([string]$Cache.jarVersion))",
+  "selfTestOk": $selfFlag,
+  "tunerDetail": "$(Escape-JsonString ([string]$Cache.tunerDetail))",
+  "tunerCheckedMs": $([long]$Cache.tunerCheckedMs)
+}
+"@
+  try { Write-TextAtomic $CachePath $json } catch { }
 }
 
 function Select-StagedSourceFile([string]$HubPath, [string]$SiblingPath, [string]$DestPath, [string]$FileName) {
@@ -398,8 +463,13 @@ function Add-CheckResult([string]$Id, [string]$Tier, [string]$Status, [string]$L
 }
 
 function Write-Section([string]$Title) {
+  $script:sectionIndex++
+  $pct = [int][Math]::Min(100, [Math]::Round(($script:sectionIndex * 100.0) / $script:totalSections))
   Write-Host ""
-  Write-Host "== $Title ==" -ForegroundColor Cyan
+  Write-Host ("== [{0}/{1}] {2} ==" -f $script:sectionIndex, $script:totalSections, $Title) -ForegroundColor Cyan
+  try {
+    Write-Progress -Activity "FLUX 10413 - Start Practice" -Status $Title -PercentComplete $pct
+  } catch { }
   Record-AttemptPhase "section" $Title
 }
 
@@ -435,6 +505,9 @@ function Invoke-NativeChecked([string]$Exe, [string[]]$CommandArgs, [string]$Lab
 
 function Build-ShareableReportText([string]$ModeLabel, [int]$ReqFail, [int]$OptWarn) {
   $finIso = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+  $elapsedSec = ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $attemptStartedMs) / 1000.0
+  if ($elapsedSec -lt 0) { $elapsedSec = 0.0 }
+  $durText = [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, "{0:F1}s (excludes menu wait)", $elapsedSec)
   $lines = New-Object System.Collections.Generic.List[string]
   $lines.Add("FLUX 10413 - Shareable Laptop Check Report") | Out-Null
   $lines.Add("==========================================") | Out-Null
@@ -442,7 +515,9 @@ function Build-ShareableReportText([string]$ModeLabel, [int]$ReqFail, [int]$OptW
   $lines.Add("Attempt ID        : $attemptId") | Out-Null
   $lines.Add("Laptop ID         : $resolvedLaptopId") | Out-Null
   $lines.Add("Mode              : $ModeLabel") | Out-Null
+  $lines.Add("Started (UTC)     : $attemptStartedIso") | Out-Null
   $lines.Add("Timestamp (UTC)   : $finIso") | Out-Null
+  $lines.Add("Script Duration   : $durText") | Out-Null
   $lines.Add("Intended Robot    : $RobotId") | Out-Null
   $lines.Add("Overall Result    : $attemptResult (required failures: $ReqFail, optional warnings/failures: $OptWarn)") | Out-Null
   $lines.Add("PowerShell        : $($PSVersionTable.PSVersion)") | Out-Null
@@ -827,22 +902,23 @@ function Wait-ForSetupWizardAck([string]$StateDirPath, [string]$RequestId, [int]
   return [pscustomobject]@{ Matched = $false; Status = "TIMEOUT"; Detail = "Timed out after $sec s waiting for FluxTray wizard acknowledgement ($RequestId)." }
 }
 
-function Test-VerifiedBundle([string]$DirPath) {
+function Test-VerifiedBundle([string]$DirPath, [bool]$SkipUnusedStableHash = $false) {
   if ([string]::IsNullOrWhiteSpace($DirPath) -or (-not (Test-Path -LiteralPath $DirPath -PathType Container))) {
-    return [pscustomobject]@{ Valid = $false; Version = ""; Dir = $DirPath; Files = @{}; Reason = "Bundle directory missing." }
+    return [pscustomobject]@{ Valid = $false; Version = ""; Dir = $DirPath; Files = @{}; Hashes = @{}; Reason = "Bundle directory missing." }
   }
   $version = [System.IO.Path]::GetFileName($DirPath.TrimEnd("\", "/"))
   $markers = Get-ChildItem -LiteralPath $DirPath -File -ErrorAction SilentlyContinue | Where-Object {
     $_.Name -match '\.(part|tmp|gdownload|partial|crdownload|download)$'
   }
   if ($markers) {
-    return [pscustomobject]@{ Valid = $false; Version = $version; Dir = $DirPath; Files = @{}; Reason = "Partial sync marker present (Drive still syncing)." }
+    return [pscustomobject]@{ Valid = $false; Version = $version; Dir = $DirPath; Files = @{}; Hashes = @{}; Reason = "Partial sync marker present (Drive still syncing)." }
   }
   $manifestPath = [System.IO.Path]::Combine($DirPath, "bundle-manifest.sha256")
   if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
-    return [pscustomobject]@{ Valid = $false; Version = $version; Dir = $DirPath; Files = @{}; Reason = "Missing bundle-manifest.sha256." }
+    return [pscustomobject]@{ Valid = $false; Version = $version; Dir = $DirPath; Files = @{}; Hashes = @{}; Reason = "Missing bundle-manifest.sha256." }
   }
   $files = @{}
+  $hashes = @{}
   $missing = @()
   $mismatched = @()
   $rawLines = Get-Content -LiteralPath $manifestPath -Encoding UTF8 -ErrorAction Stop
@@ -850,40 +926,44 @@ function Test-VerifiedBundle([string]$DirPath) {
     $line = if ($null -eq $raw) { "" } else { $raw.Trim() }
     if ([string]::IsNullOrEmpty($line) -or $line.StartsWith("#")) { continue }
     if ($line -notmatch '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
-      return [pscustomobject]@{ Valid = $false; Version = $version; Dir = $DirPath; Files = @{}; Reason = "Malformed line in bundle-manifest.sha256." }
+      return [pscustomobject]@{ Valid = $false; Version = $version; Dir = $DirPath; Files = @{}; Hashes = @{}; Reason = "Malformed line in bundle-manifest.sha256." }
     }
     $expectedHash = $matches[1].ToUpperInvariant()
     $relName = $matches[2].Trim()
     if ($relName.Contains("..") -or $relName.Contains("\") -or $relName.Contains("/") -or $relName.Contains(":")) {
-      return [pscustomobject]@{ Valid = $false; Version = $version; Dir = $DirPath; Files = @{}; Reason = "Invalid file path in manifest: $relName." }
+      return [pscustomobject]@{ Valid = $false; Version = $version; Dir = $DirPath; Files = @{}; Hashes = @{}; Reason = "Invalid file path in manifest: $relName." }
     }
     $fullPath = [System.IO.Path]::Combine($DirPath, $relName)
     if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
       $missing += $relName
       continue
     }
-    $actualHash = (Get-FileHash -LiteralPath $fullPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToUpperInvariant()
-    if ($actualHash -ne $expectedHash) {
-      $mismatched += $relName
-      continue
+    $skipThis = $SkipUnusedStableHash -and ($relName -match '^STABLE_.*_fluxpkg\.zip$')
+    if (-not $skipThis) {
+      $actualHash = (Get-FileHash -LiteralPath $fullPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToUpperInvariant()
+      if ($actualHash -ne $expectedHash) {
+        $mismatched += $relName
+        continue
+      }
+      $files[$relName] = $fullPath
+      $hashes[$relName] = $expectedHash
     }
-    $files[$relName] = $fullPath
   }
   if ($files.Count -eq 0 -and $missing.Count -eq 0 -and $mismatched.Count -eq 0) {
-    return [pscustomobject]@{ Valid = $false; Version = $version; Dir = $DirPath; Files = @{}; Reason = "bundle-manifest.sha256 is empty." }
+    return [pscustomobject]@{ Valid = $false; Version = $version; Dir = $DirPath; Files = @{}; Hashes = @{}; Reason = "bundle-manifest.sha256 is empty." }
   }
   if ($missing.Count -gt 0 -or $mismatched.Count -gt 0) {
     $parts = @()
     if ($missing.Count -gt 0) { $parts += ("missing: " + ($missing -join ", ")) }
     if ($mismatched.Count -gt 0) { $parts += ("checksum mismatch: " + ($mismatched -join ", ")) }
-    return [pscustomobject]@{ Valid = $false; Version = $version; Dir = $DirPath; Files = $files; Reason = ($parts -join "; ") }
+    return [pscustomobject]@{ Valid = $false; Version = $version; Dir = $DirPath; Files = $files; Hashes = $hashes; Reason = ($parts -join "; ") }
   }
-  return [pscustomobject]@{ Valid = $true; Version = $version; Dir = $DirPath; Files = $files; Reason = "OK" }
+  return [pscustomobject]@{ Valid = $true; Version = $version; Dir = $DirPath; Files = $files; Hashes = $hashes; Reason = "OK" }
 }
 
-function Resolve-LatestBundle([string]$ExplicitBundleDir, [string]$HubPath) {
+function Resolve-LatestBundle([string]$ExplicitBundleDir, [string]$HubPath, [bool]$SkipUnusedStableHash = $false) {
   if (-not [string]::IsNullOrWhiteSpace($ExplicitBundleDir)) {
-    return Test-VerifiedBundle $ExplicitBundleDir
+    return Test-VerifiedBundle $ExplicitBundleDir $SkipUnusedStableHash
   }
   if ([string]::IsNullOrWhiteSpace($HubPath) -or (-not (Test-Path -LiteralPath $HubPath -PathType Container))) {
     return $null
@@ -903,7 +983,7 @@ function Resolve-LatestBundle([string]$ExplicitBundleDir, [string]$HubPath) {
   if ($dirs.Count -eq 0) {
     return $null
   }
-  return Test-VerifiedBundle $dirs[0].FullName
+  return Test-VerifiedBundle $dirs[0].FullName $false
 }
 
 function Remove-ObsoleteOwnedStagingFiles([string]$InstallDirPath, [string]$KeepStableName, [bool]$JarVerified, [bool]$RelaunchVerified = $false) {
@@ -958,7 +1038,7 @@ function Parse-RobotStatusOutput([string]$RawText, [string]$ExpectedRobotId) {
   $obsErrCnt = if ($obsErrRaw -match '^(\d+)$') { [int]$matches[1] } else { -1 }
   $hasFwMismatch = $text -match 'FirmwareVersNotCompatible'
   $hasSerialMismatch = $obsSerialMatch.StartsWith("MISMATCH")
-  $summaryLine = "id=$obsId, serial=$obsSerial ($obsSerialMatch), hb=$obsHbLive, stamp=$obsStamp, runMeta=$obsRunMeta, cfg=$obsEffectiveCfg, recovery=$obsRecovery, logErrors=$obsErrRaw; unchecked: battery, live config, all CAN firmware"
+  $summaryLine = "id=$obsId, serial=$obsSerial ($obsSerialMatch), hb=$obsHbLive, stamp=$obsStamp, runMeta=$obsRunMeta, settings=$obsEffectiveCfg, recovery=$obsRecovery, logErrors=$obsErrRaw; unchecked: battery, live config, all CAN firmware"
   $issues = @()
   if ($obsId -eq "UNKNOWN" -or (-not [string]::Equals($obsId, $ExpectedRobotId, [System.StringComparison]::OrdinalIgnoreCase))) {
     $issues += "expected $ExpectedRobotId"
@@ -1010,9 +1090,10 @@ function Parse-RobotStatusOutput([string]$RawText, [string]$ExpectedRobotId) {
     $issues += "$obsErrCnt recent log error(s)"
   }
   $consistencyOnly = ($obsVerMode -eq "CONSISTENCY_CHECK_ONLY")
+  $quickMatch = ($obsVerMode -eq "QUICK_STAMP_MATCH")
   if ($consistencyOnly) {
     $issues += "consistency check only (no approved STABLE bundle supplied)"
-  } elseif ($obsVerMode -ne "APPROVED_BUNDLE_MATCH") {
+  } elseif ((-not $quickMatch) -and ($obsVerMode -ne "APPROVED_BUNDLE_MATCH")) {
     $issues += "approved bundle check: $obsVerMode"
   }
   return [pscustomobject]@{
@@ -1026,6 +1107,7 @@ function Parse-RobotStatusOutput([string]$RawText, [string]$ExpectedRobotId) {
     ApprovedBundle    = $obsBundle
     VerificationMode  = $obsVerMode
     ConsistencyOnly   = [bool]$consistencyOnly
+    QuickCheck        = [bool]$quickMatch
     SetupVerdict      = $obsVerdict
     Summary           = $summaryLine
     Issues            = $issues
@@ -1046,7 +1128,20 @@ if (Test-Path -LiteralPath $lastVerifiedFile -PathType Leaf) {
   } catch { }
 }
 $resolvedLaptopId = Resolve-LaptopId $InstallDir $LaptopId ([bool]$CheckOnly)
-$modeLabel = if ($CheckOnly) { "Check only (no changes)" } elseif ($IncludeSourceCheckout) { "Developer setup (includes source checkout)" } else { "Routine check & repair (no source checkout)" }
+$stagedCachePath = Join-Path $StateDir "staged-bundle.json"
+$stagedCache = Read-StagedBundleCache $stagedCachePath
+$stagedCacheDirty = $false
+$modeLabel = if ($CheckOnly) {
+  "Check only (no changes)"
+} elseif ($IncludeSourceCheckout) {
+  "Developer setup (includes source checkout)"
+} elseif ($isVerifyMode) {
+  "Full verify & repair (L2 deep SHA-256)"
+} elseif ($isQuickMode) {
+  "Quick start & repair (L1 quick; SHA-256 verified)"
+} else {
+  "Routine check & repair (no source checkout)"
+}
 Reconcile-InterruptedSetupAttempts
 Record-AttemptPhase "start" "Laptop setup started for $RobotId ($modeLabel, laptop=$resolvedLaptopId)"
 if ((-not $CheckOnly) -and (-not $script:attemptSaved)) {
@@ -1066,7 +1161,7 @@ $wizardAckStatus = ""
 $exitCode = 1
 
 try {
-  Write-Host "FLUX 10413 Start Practice / Laptop Setup (rev 2026-12-31h)" -ForegroundColor Cyan
+  Write-Host "FLUX 10413 Start Practice / Laptop Setup (rev 2027-01-01a)" -ForegroundColor Cyan
   Write-Section "1. Required Tools (Java 17+, OpenSSH & Driver Station)"
 
   $wpilibJdkBin = "C:\Users\Public\wpilib\2026\jdk\bin"
@@ -1157,7 +1252,8 @@ try {
     }
   }
 
-  $activeBundle = Resolve-LatestBundle $BundleDir $HubDir
+  $skipUnusedStable = ($isQuickMode) -and (-not (Should-RunCheck "stable_package")) -and ($SkipRobotCheck -or (-not (Should-RunCheck "robot_diag")))
+  $activeBundle = Resolve-LatestBundle $BundleDir $HubDir $skipUnusedStable
   $bundleBlocked = $false
   if ($activeBundle) {
     if ($activeBundle.Valid) {
@@ -1177,11 +1273,15 @@ try {
   if (Should-RunCheck "fluxtray_jar") {
     $hubTray = [System.IO.Path]::Combine($HubDir, "FluxTray.jar")
     $localSiblingTray = Join-Path $scriptRootDir "FluxTray.jar"
+    $expectedJarSha = ""
     $srcTray = $null
     if ($bundleBlocked) {
       $srcTray = if (Test-Path -LiteralPath $dstTray) { $dstTray } else { $null }
     } elseif ($activeBundle -and $activeBundle.Valid -and $activeBundle.Files.ContainsKey("FluxTray.jar")) {
       $srcTray = $activeBundle.Files["FluxTray.jar"]
+      if ($activeBundle.Hashes -and $activeBundle.Hashes.ContainsKey("FluxTray.jar")) {
+        $expectedJarSha = [string]$activeBundle.Hashes["FluxTray.jar"]
+      }
     } else {
       $srcTray = Select-StagedSourceFile $hubTray $localSiblingTray $dstTray "FluxTray.jar"
     }
@@ -1192,7 +1292,11 @@ try {
     } else {
       $copyErr = ""
       $tmpTray = $dstTray + ".tmp"
-      if (-not $CheckOnly -and (-not $bundleBlocked) -and -not (Test-SameFilePath $srcTray $dstTray) -and -not (Test-SameFileHash $srcTray $dstTray)) {
+      $dstMatchesSrc = (Test-SameFilePath $srcTray $dstTray)
+      if (-not $dstMatchesSrc) {
+        $dstMatchesSrc = if (-not [string]::IsNullOrEmpty($expectedJarSha)) { Test-FileMatchesExpectedHash $dstTray $expectedJarSha } else { Test-SameFileHash $srcTray $dstTray }
+      }
+      if (-not $CheckOnly -and (-not $bundleBlocked) -and (-not $dstMatchesSrc)) {
         $stopRes = Stop-FluxTrayIfRunning $StateDir $dstTray
         if ($stopRes.Blocked) {
           $trayStopBlocked = $true
@@ -1205,7 +1309,8 @@ try {
           try {
             New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
             Copy-Item -LiteralPath $srcTray -Destination $tmpTray -Force
-            if (-not (Test-SameFileHash $srcTray $tmpTray)) {
+            $tmpOk = if (-not [string]::IsNullOrEmpty($expectedJarSha)) { Test-FileMatchesExpectedHash $tmpTray $expectedJarSha } else { Test-SameFileHash $srcTray $tmpTray }
+            if (-not $tmpOk) {
               throw "Copied FluxTray.jar SHA-256 did not match source."
             }
             if (Test-Path -LiteralPath $dstTray -PathType Container) {
@@ -1215,7 +1320,8 @@ try {
               Copy-Item -LiteralPath $dstTray -Destination $prevBackup -Force
             }
             Move-Item -LiteralPath $tmpTray -Destination $dstTray -Force
-            if (-not (Test-SameFileHash $srcTray $dstTray)) {
+            $dstOk = if (-not [string]::IsNullOrEmpty($expectedJarSha)) { Test-FileMatchesExpectedHash $dstTray $expectedJarSha } else { Test-SameFileHash $srcTray $dstTray }
+            if (-not $dstOk) {
               throw "Installed FluxTray.jar SHA-256 did not match source."
             }
             $replacedTray = $true
@@ -1247,25 +1353,43 @@ try {
         $trayStaged = Test-Path $dstTray
         Add-CheckResult "fluxtray_jar" "REQUIRED" "WARN" "FluxTray.jar" "Staged at $dstTray, but --self-test skipped because Java is missing." "Fix the Java check first, then retry failed checks to run FluxTray --self-test." $true
       } else {
-        $verRes = Invoke-NativeCapture "java" @("-jar", $dstTray, "--version")
-        $selfRes = Invoke-NativeCapture "java" @("-Djava.awt.headless=true", "-jar", $dstTray, "--self-test")
-        if ($verRes.ExitCode -eq 0 -and $selfRes.ExitCode -eq 0) {
+        $verifiedDstJarSha = $expectedJarSha
+        if ([string]::IsNullOrEmpty($verifiedDstJarSha) -and (Test-Path -LiteralPath $dstTray -PathType Leaf)) {
+          try { $verifiedDstJarSha = (Get-FileHash -LiteralPath $dstTray -Algorithm SHA256 -ErrorAction Stop).Hash.ToUpperInvariant() } catch { $verifiedDstJarSha = "" }
+        }
+        $selfTestCacheHit = $isQuickMode -and (-not $replacedTray) -and (-not [string]::IsNullOrEmpty($verifiedDstJarSha)) -and ($stagedCache.jarSha256 -ieq $verifiedDstJarSha) -and $stagedCache.selfTestOk -and (-not [string]::IsNullOrWhiteSpace($stagedCache.jarVersion))
+        if ($selfTestCacheHit) {
           $trayStaged = $true
-          Add-CheckResult "fluxtray_jar" "REQUIRED" "PASS" "FluxTray.jar" "$($verRes.Output) — self-test PASS ($dstTray)." "" $false
+          Add-CheckResult "fluxtray_jar" "REQUIRED" "PASS" "FluxTray.jar" "$($stagedCache.jarVersion) — SHA-256 OK, self-test cached ($dstTray)." "" $false
         } else {
-          $revertNote = ""
-          if ($replacedTray -and (Test-Path -LiteralPath $prevBackup -PathType Leaf)) {
-            try {
-              Copy-Item -LiteralPath $prevBackup -Destination $dstTray -Force
-              if (Test-SameFileHash $prevBackup $dstTray) {
-                Remove-Item -LiteralPath $prevBackup -Force -ErrorAction SilentlyContinue
-                $revertNote = " Reverted to previous local FluxTray.jar."
-              } else {
-                $revertNote = " Revert hash mismatch; kept FluxTray.jar.prev."
-              }
-            } catch { }
+          $verRes = Invoke-NativeCapture "java" @("-jar", $dstTray, "--version")
+          $selfRes = Invoke-NativeCapture "java" @("-Djava.awt.headless=true", "-jar", $dstTray, "--self-test")
+          if ($verRes.ExitCode -eq 0 -and $selfRes.ExitCode -eq 0) {
+            $trayStaged = $true
+            if (-not [string]::IsNullOrEmpty($verifiedDstJarSha)) {
+              $stagedCache.jarSha256 = $verifiedDstJarSha
+              $stagedCache.jarVersion = $verRes.Output
+              $stagedCache.selfTestOk = $true
+              $stagedCacheDirty = $true
+            }
+            Add-CheckResult "fluxtray_jar" "REQUIRED" "PASS" "FluxTray.jar" "$($verRes.Output) — self-test PASS ($dstTray)." "" $false
+          } else {
+            $stagedCache.selfTestOk = $false
+            $stagedCacheDirty = $true
+            $revertNote = ""
+            if ($replacedTray -and (Test-Path -LiteralPath $prevBackup -PathType Leaf)) {
+              try {
+                Copy-Item -LiteralPath $prevBackup -Destination $dstTray -Force
+                if (Test-SameFileHash $prevBackup $dstTray) {
+                  Remove-Item -LiteralPath $prevBackup -Force -ErrorAction SilentlyContinue
+                  $revertNote = " Reverted to previous local FluxTray.jar."
+                } else {
+                  $revertNote = " Revert hash mismatch; kept FluxTray.jar.prev."
+                }
+              } catch { }
+            }
+            Add-CheckResult "fluxtray_jar" "REQUIRED" "FAIL" "FluxTray.jar" "Self-test failed (version rc=$($verRes.ExitCode), self-test rc=$($selfRes.ExitCode)).$revertNote" "Re-copy a fresh FluxTray.jar from Drive or USB (file may be corrupted) and retry." $false
           }
-          Add-CheckResult "fluxtray_jar" "REQUIRED" "FAIL" "FluxTray.jar" "Self-test failed (version rc=$($verRes.ExitCode), self-test rc=$($selfRes.ExitCode)).$revertNote" "Re-copy a fresh FluxTray.jar from Drive or USB (file may be corrupted) and retry." $false
         }
       }
     }
@@ -1273,13 +1397,29 @@ try {
     if (-not $CheckOnly -and (-not $bundleBlocked)) {
       foreach ($helperName in @("setup-ct-laptop.ps1", "check-laptop.cmd")) {
         $hDst = Join-Path $InstallDir $helperName
+        $hExpSha = ""
         $hSrc = if ($activeBundle -and $activeBundle.Valid -and $activeBundle.Files.ContainsKey($helperName)) {
+          if ($activeBundle.Hashes -and $activeBundle.Hashes.ContainsKey($helperName)) {
+            $hExpSha = [string]$activeBundle.Hashes[$helperName]
+          }
           $activeBundle.Files[$helperName]
         } else {
           Select-StagedSourceFile ([System.IO.Path]::Combine($HubDir, $helperName)) (Join-Path $scriptRootDir $helperName) $hDst $helperName
         }
-        if ($hSrc -and -not (Test-SameFilePath $hSrc $hDst) -and -not (Test-SameFileHash $hSrc $hDst)) {
-          try { Copy-Item -LiteralPath $hSrc -Destination $hDst -Force } catch { }
+        if ($hSrc -and -not (Test-SameFilePath $hSrc $hDst)) {
+          $hSame = if (-not [string]::IsNullOrEmpty($hExpSha)) { Test-FileMatchesExpectedHash $hDst $hExpSha } else { Test-SameFileHash $hSrc $hDst }
+          if (-not $hSame) {
+            try {
+              $hTmp = $hDst + ".tmp"
+              Copy-Item -LiteralPath $hSrc -Destination $hTmp -Force
+              $hOk = if (-not [string]::IsNullOrEmpty($hExpSha)) { Test-FileMatchesExpectedHash $hTmp $hExpSha } else { Test-SameFileHash $hSrc $hTmp }
+              if ($hOk) {
+                Move-Item -LiteralPath $hTmp -Destination $hDst -Force
+              } else {
+                Remove-Item -LiteralPath $hTmp -Force -ErrorAction SilentlyContinue
+              }
+            } catch { }
+          }
         }
       }
     }
@@ -1363,60 +1503,85 @@ try {
   }
 
   if (Should-RunCheck "tuner_x") {
-    $tunerFoundLabel = $null
-    $tunerApp = Get-AppxPackage -ErrorAction SilentlyContinue |
-      Where-Object { $_.Name -like "*Phoenix*Tuner*" -or $_.Name -like "*TunerX*" -or $_.Name -like "*CTRE*Phoenix*" } |
-      Select-Object -First 1
-    if ($tunerApp) {
-      $tunerFoundLabel = "$($tunerApp.Name) $($tunerApp.Version)"
-    }
-    if (-not $tunerFoundLabel) {
-      $tunerExeCandidates = @(
-        (Join-Path $env:LOCALAPPDATA "Programs\Phoenix Tuner X\Phoenix Tuner X.exe"),
-        "C:\Program Files\CTR Electronics\Phoenix Tuner X\Phoenix Tuner X.exe",
-        "C:\Program Files (x86)\CTR Electronics\Phoenix Tuner X\Phoenix Tuner X.exe"
-      )
-      foreach ($cand in $tunerExeCandidates) {
-        if (Test-Path $cand) {
-          $tunerFoundLabel = $cand
-          break
-        }
-      }
-    }
-    if (-not $tunerFoundLabel) {
-      $regPaths = @(
-        "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*",
-        "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*",
-        "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
-      )
-      $tunerReg = Get-ItemProperty -Path $regPaths -ErrorAction SilentlyContinue |
-        Where-Object { $_.DisplayName -like "*Phoenix*Tuner*" -or $_.DisplayName -like "*Tuner X*" } |
+    $nowTunerMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $tunerAgeMs = $nowTunerMs - [long]$stagedCache.tunerCheckedMs
+    $tunerCacheHit = $isQuickMode -and ([long]$stagedCache.tunerCheckedMs -gt [long]0) -and ($tunerAgeMs -ge [long]0) -and ($tunerAgeMs -lt [long]86400000) -and (-not [string]::IsNullOrWhiteSpace($stagedCache.tunerDetail))
+    if ($tunerCacheHit) {
+      Add-CheckResult "tuner_x" "OPTIONAL" "PASS" "Phoenix Tuner X" "$($stagedCache.tunerDetail) [cached; run option [V] to refresh]" "" $false
+    } else {
+      $tunerFoundLabel = $null
+      $tunerApp = Get-AppxPackage -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -like "*Phoenix*Tuner*" -or $_.Name -like "*TunerX*" -or $_.Name -like "*CTRE*Phoenix*" -or $_.Name -like "*CrossTheRoad*" -or $_.Name -like "*CTRE*Tuner*" } |
         Select-Object -First 1
-      if ($tunerReg) {
-        $tunerFoundLabel = "$($tunerReg.DisplayName) $($tunerReg.DisplayVersion)".Trim()
-      }
-    }
-    if (-not $tunerFoundLabel) {
-      $startMenus = @(
-        (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"),
-        (Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs")
-      )
-      foreach ($sm in $startMenus) {
-        if (Test-Path $sm) {
-          $lnk = Get-ChildItem -Path $sm -Recurse -Filter "*Tuner*.lnk" -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -like "*Phoenix*" -or $_.Name -like "*Tuner X*" } |
+      if (-not $tunerApp) {
+        try {
+          $tunerApp = Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like "*Phoenix*Tuner*" -or $_.Name -like "*TunerX*" -or $_.Name -like "*CTRE*Phoenix*" -or $_.Name -like "*CrossTheRoad*" -or $_.Name -like "*CTRE*Tuner*" } |
             Select-Object -First 1
-          if ($lnk) {
-            $tunerFoundLabel = $lnk.FullName
+        } catch { }
+      }
+      if ($tunerApp) {
+        $tunerFoundLabel = "$($tunerApp.Name) $($tunerApp.Version)"
+      }
+      if (-not $tunerFoundLabel) {
+        $tunerExeCandidates = @(
+          (Join-Path $env:LOCALAPPDATA "Programs\Phoenix Tuner X\Phoenix Tuner X.exe"),
+          "C:\Program Files\CTR Electronics\Phoenix Tuner X\Phoenix Tuner X.exe",
+          "C:\Program Files (x86)\CTR Electronics\Phoenix Tuner X\Phoenix Tuner X.exe"
+        )
+        foreach ($cand in $tunerExeCandidates) {
+          if (Test-Path $cand) {
+            $tunerFoundLabel = $cand
             break
           }
         }
       }
-    }
-    if ($tunerFoundLabel) {
-      Add-CheckResult "tuner_x" "OPTIONAL" "PASS" "Phoenix Tuner X" "FOUND ($tunerFoundLabel)" "" $false
-    } else {
-      Add-CheckResult "tuner_x" "OPTIONAL" "WARN" "Phoenix Tuner X" "Not detected in Appx/Program Files/Registry/Start Menu." "Install Phoenix Tuner X from Microsoft Store if this laptop will run CAN/firmware diagnostics [MENTOR]." $false
+      if (-not $tunerFoundLabel) {
+        $regPaths = @(
+          "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*",
+          "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*",
+          "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
+        )
+        $tunerReg = Get-ItemProperty -Path $regPaths -ErrorAction SilentlyContinue |
+          Where-Object { $_.DisplayName -like "*Phoenix*Tuner*" -or $_.DisplayName -like "*Tuner X*" } |
+          Select-Object -First 1
+        if ($tunerReg) {
+          $tunerFoundLabel = "$($tunerReg.DisplayName) $($tunerReg.DisplayVersion)".Trim()
+        }
+      }
+      if (-not $tunerFoundLabel) {
+        $shortcutDirs = @(
+          (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"),
+          (Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs")
+        )
+        if (-not [string]::IsNullOrWhiteSpace($desktopDir)) {
+          $shortcutDirs += $desktopDir
+        }
+        foreach ($sm in $shortcutDirs) {
+          if (Test-Path $sm) {
+            $lnk = Get-ChildItem -Path $sm -Recurse -Filter "*Tuner*.lnk" -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -like "*Phoenix*" -or $_.Name -like "*Tuner X*" } |
+              Select-Object -First 1
+            if ($lnk) {
+              $tunerFoundLabel = $lnk.FullName
+              break
+            }
+          }
+        }
+      }
+      if ($tunerFoundLabel) {
+        $stagedCache.tunerDetail = "FOUND ($tunerFoundLabel)"
+        $stagedCache.tunerCheckedMs = $nowTunerMs
+        $stagedCacheDirty = $true
+        Add-CheckResult "tuner_x" "OPTIONAL" "PASS" "Phoenix Tuner X" "FOUND ($tunerFoundLabel)" "" $false
+      } else {
+        if ([long]$stagedCache.tunerCheckedMs -gt [long]0 -or (-not [string]::IsNullOrEmpty($stagedCache.tunerDetail))) {
+          $stagedCache.tunerDetail = ""
+          $stagedCache.tunerCheckedMs = [long]0
+          $stagedCacheDirty = $true
+        }
+        Add-CheckResult "tuner_x" "OPTIONAL" "WARN" "Phoenix Tuner X" "Not detected in Appx/Program Files/Registry/Start Menu/Desktop." "Install Phoenix Tuner X from Microsoft Store if this laptop will run CAN/firmware diagnostics [MENTOR]." $false
+      }
     }
   }
 
@@ -1445,18 +1610,33 @@ try {
       $dstStable = Join-Path $InstallDir $stableCandidate.Name
       $stableHubPath = if ($hubExists) { [System.IO.Path]::Combine($HubDir, $stableCandidate.Name) } else { "" }
       $stableSiblingPath = Join-Path $scriptRootDir $stableCandidate.Name
+      $expectedStableSha = ""
+      if ($bundleStableKey -and $activeBundle.Hashes -and $activeBundle.Hashes.ContainsKey($bundleStableKey)) {
+        $expectedStableSha = [string]$activeBundle.Hashes[$bundleStableKey]
+      }
       $chosenStable = if ($bundleStableKey) {
         $activeBundle.Files[$bundleStableKey]
       } else {
         Select-StagedSourceFile $stableHubPath $stableSiblingPath $dstStable $stableCandidate.Name
       }
-      if ($chosenStable -and (-not $CheckOnly) -and (-not $bundleBlocked) -and (-not (Test-SameFilePath $chosenStable $dstStable)) -and (-not (Test-SameFileHash $chosenStable $dstStable))) {
+      $stableAlreadyMatches = $false
+      if ($chosenStable) {
+        if (Test-SameFilePath $chosenStable $dstStable) {
+          $stableAlreadyMatches = $true
+        } elseif (-not [string]::IsNullOrEmpty($expectedStableSha)) {
+          $stableAlreadyMatches = Test-FileMatchesExpectedHash $dstStable $expectedStableSha
+        } else {
+          $stableAlreadyMatches = Test-SameFileHash $chosenStable $dstStable
+        }
+      }
+      if ($chosenStable -and (-not $CheckOnly) -and (-not $bundleBlocked) -and (-not $stableAlreadyMatches)) {
         $tmpStable = $dstStable + ".tmp"
         $prevStable = $dstStable + ".prev"
         try {
           New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
           Copy-Item -LiteralPath $chosenStable -Destination $tmpStable -Force
-          if (-not (Test-SameFileHash $chosenStable $tmpStable)) {
+          $tmpStOk = if (-not [string]::IsNullOrEmpty($expectedStableSha)) { Test-FileMatchesExpectedHash $tmpStable $expectedStableSha } else { Test-SameFileHash $chosenStable $tmpStable }
+          if (-not $tmpStOk) {
             throw "Copied $($stableCandidate.Name) SHA-256 did not match source."
           }
           if (Test-Path -LiteralPath $dstStable -PathType Container) {
@@ -1466,7 +1646,8 @@ try {
             Copy-Item -LiteralPath $dstStable -Destination $prevStable -Force
           }
           Move-Item -LiteralPath $tmpStable -Destination $dstStable -Force
-          if (-not (Test-SameFileHash $chosenStable $dstStable)) {
+          $dstStOk = if (-not [string]::IsNullOrEmpty($expectedStableSha)) { Test-FileMatchesExpectedHash $dstStable $expectedStableSha } else { Test-SameFileHash $chosenStable $dstStable }
+          if (-not $dstStOk) {
             throw "Installed $($stableCandidate.Name) SHA-256 did not match source."
           }
           if (Test-Path -LiteralPath $prevStable -PathType Leaf) {
@@ -1491,7 +1672,7 @@ try {
           $sStatus = if ($stableTier -eq "REQUIRED") { "FAIL" } else { "WARN" }
           Add-CheckResult "stable_package" $stableTier $sStatus "STABLE Robot Package" "Could not copy/verify $($stableCandidate.Name): $sErr (prior STABLE package preserved)." "Confirm write access to $InstallDir (if standard user, grant permission [ADMIN/MENTOR]) and retry." $false
         }
-      } elseif ($chosenStable -and (Test-Path -LiteralPath $dstStable) -and ((Test-SameFilePath $chosenStable $dstStable) -or (Test-SameFileHash $chosenStable $dstStable))) {
+      } elseif ($chosenStable -and (Test-Path -LiteralPath $dstStable) -and $stableAlreadyMatches) {
         $stagedStableName = $stableCandidate.Name
         Add-CheckResult "stable_package" $stableTier "PASS" "STABLE Robot Package" "Verified $($stableCandidate.Name) (SHA-256 matches)." "" $false
       } elseif ($CheckOnly -and (-not (Test-Path -LiteralPath $dstStable))) {
@@ -1538,9 +1719,11 @@ try {
 
   Write-Section "4. Developer Source Checkout (Opt-In: -IncludeSourceCheckout)"
   $gitTier = if ($IncludeSourceCheckout) { "REQUIRED" } else { "OPTIONAL" }
-  $gitCmd = Get-Command git -ErrorAction SilentlyContinue
+  $gitCmd = if ($IncludeSourceCheckout -or (-not $isQuickMode)) { Get-Command git -ErrorAction SilentlyContinue } else { $null }
   if (Should-RunCheck "git") {
-    if ($gitCmd) {
+    if ($isQuickMode -and (-not $IncludeSourceCheckout)) {
+      Add-CheckResult "git" "OPTIONAL" "SKIP" "Git for Windows" "Skipped in quick mode (use option [V] or [3] to check Git)." "" $false
+    } elseif ($gitCmd) {
       $gitVerRes = Invoke-NativeCapture "git" @("--version")
       Add-CheckResult "git" $gitTier "PASS" "Git for Windows" $gitVerRes.Output "" $false
     } elseif ($IncludeSourceCheckout) {
@@ -1553,7 +1736,7 @@ try {
   $repoDir = Join-Path $InstallDir "Flux-RoboRIO-2027"
   if (Should-RunCheck "source_repo") {
     if (-not $IncludeSourceCheckout) {
-      Add-CheckResult "source_repo" "OPTIONAL" "SKIP" "Robot Source Checkout" "Skipped — routine updates need no source checkout. Pass -IncludeSourceCheckout for developer setup." "" $false
+      Add-CheckResult "source_repo" "OPTIONAL" "SKIP" "Developer Source Repo (Optional)" "Not needed for routine practice — routine updates need no source checkout (use option [3] Developer setup to clone)." "" $false
     } elseif ($CheckOnly) {
       $hasGit = Test-Path (Join-Path $repoDir ".git")
       $srStatus = if ($hasGit) { "PASS" } else { "WARN" }
@@ -1618,6 +1801,9 @@ try {
       if ($localStable) { $expectedStableForStatus = $localStable.FullName }
     }
     $statusArgs = @("-Djava.awt.headless=true", "-jar", $dstTray, "--robot-status", "--host", $RobotHost, "--robot", $RobotId, "--roborio", "--state-dir", $StateDir)
+    if ($isQuickMode) {
+      $statusArgs += "--quick"
+    }
     if (-not [string]::IsNullOrEmpty($expectedStableForStatus)) {
       $statusArgs += @("--package", $expectedStableForStatus)
     }
@@ -1634,6 +1820,10 @@ try {
         $robotDiagStatus = "CONNECTED_OK"
         $robotStatusLine = "Robot setup verified (settings: $($parsed.EffectiveConfig); recovery: $($parsed.RecoveryCopy); checked $checkedAt) — Robot setup verified is not permission to enable."
         Add-CheckResult "robot_diag" "OPTIONAL" "PASS" "Attached Robot (Read-Only)" $parsed.Summary "" $false
+      } elseif ($isQuickMode -and $parsed.Ok -and ($parsed.VerificationMode -eq "QUICK_STAMP_MATCH")) {
+        $robotDiagStatus = "CONNECTED_OK"
+        $robotStatusLine = "Quick check verified (stamp match; run option [V] for full SHA-256 verify; settings: $($parsed.EffectiveConfig); recovery: $($parsed.RecoveryCopy); checked $checkedAt) — Robot setup verified is not permission to enable."
+        Add-CheckResult "robot_diag" "OPTIONAL" "PASS" "Attached Robot (Read-Only)" "$($parsed.Summary) [quick stamp match]" "" $false
       } elseif ($parsed.SetupVerdict -eq "Identity only") {
         $robotDiagStatus = "NEEDS_ATTENTION"
         $robotStatusLine = "Identity only (checked $checkedAt) — Run guided Initialize Robot with a clean STABLE package."
@@ -1822,6 +2012,10 @@ try {
     $exitCode = 1
   }
 
+  if ((-not $CheckOnly) -and $stagedCacheDirty -and (-not $bundleBlocked)) {
+    Write-StagedBundleCache $stagedCachePath $stagedCache
+  }
+
   Write-Section "Summary & Shareable Report"
   if ($laptopReqFail -eq 0) {
     Write-Host "Laptop checks passed" -ForegroundColor Green
@@ -1943,6 +2137,7 @@ try {
   Append-LinkedParentOutcome "wizard-failed" "FAILED" $script:attemptNextAction $script:attemptSummary
   Write-Host "ERROR: $($script:attemptSummary)" -ForegroundColor Red
 } finally {
+  try { Write-Progress -Activity "FLUX 10413 - Start Practice" -Completed } catch { }
   if (-not $script:attemptFinished) {
     $script:attemptResult = "INTERRUPTED"
     $script:attemptExitCode = "INTERRUPTED"

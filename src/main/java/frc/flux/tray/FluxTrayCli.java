@@ -81,7 +81,9 @@ public final class FluxTrayCli {
           "--open-setup",
           "--auto-update",
           "--no-auto-update",
-          "--supervised-auto-apply");
+          "--supervised-auto-apply",
+          "--quick",
+          "--verify");
 
   private static final Set<String> VALUE_FLAGS =
       Set.of(
@@ -220,6 +222,9 @@ public final class FluxTrayCli {
     if (flags.contains("--auto-update") && flags.contains("--no-auto-update")) {
       throw new CliUsageException("Cannot combine --auto-update and --no-auto-update.");
     }
+    if (flags.contains("--quick") && flags.contains("--verify")) {
+      throw new CliUsageException("Cannot combine --quick and --verify.");
+    }
 
     return new ParsedCommand(
         foundVerb,
@@ -265,7 +270,7 @@ public final class FluxTrayCli {
       java -jar dist/FluxTray.jar --sync-pending [<FLUX-10413-Hub-dir>] [--hub <dir>] [--logs-dir <dir>] [--state-dir <dir>] [--host <ip>] [--roborio|--systemcore] [--allow-missing-heartbeat]
       java -jar dist/FluxTray.jar --check-update [--update-repo <owner/repo>]
       java -jar dist/FluxTray.jar --self-update [--update-repo <owner/repo>]
-      java -jar dist/FluxTray.jar --robot-status [--host <ip>] [--robot <id>] [--package <stable.fluxpkg.zip>] [--state-dir <dir>] [--roborio|--systemcore]
+      java -jar dist/FluxTray.jar --robot-status [--host <ip>] [--robot <id>] [--package <stable.fluxpkg.zip>] [--quick|--verify] [--state-dir <dir>] [--roborio|--systemcore]
       java -jar dist/FluxTray.jar --install-ssh-key [--host <ip>] [--roborio|--systemcore] [--ssh-key <path>] [--state-dir <dir>] [--attempt-id <id>]
       java -jar dist/FluxTray.jar --bootstrap-roborio <ROBOT_ID> [--host <ip>] [--roborio|--systemcore] [--package <stable.fluxpkg.zip> | --identity-only] [--allow-serial-replacement] [--expected-serial <hex>] [--hub <dir>] [--logs-dir <dir>] [--ds-logs <dir>] [--state-dir <dir>] [--attempt-id <id>] [--ssh-key <path>] [--skip-ssh-key] [--force]
       java -jar dist/FluxTray.jar --version

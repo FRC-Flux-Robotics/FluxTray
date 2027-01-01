@@ -143,6 +143,7 @@ public final class TrayController implements Closeable {
   private final RunReceiptStore receiptStore;
   private final RobotSetupStateStore setupStore;
   private final LaptopUpdateStateStore laptopUpdateStore;
+  private final PhaseProgressTracker progressTracker;
   private final AlertGrouper alertGrouper = new AlertGrouper();
   private final AtomicBoolean micCheckQueued = new AtomicBoolean(false);
   private volatile boolean missingHeartbeatDetected = false;
@@ -251,6 +252,7 @@ public final class TrayController implements Closeable {
     this.receiptStore = new RunReceiptStore(pullPipeline.stateDir(), this.clockMs);
     this.setupStore = new RobotSetupStateStore(pullPipeline.stateDir(), this.clockMs);
     this.laptopUpdateStore = new LaptopUpdateStateStore(pullPipeline.stateDir(), this.clockMs);
+    this.progressTracker = new PhaseProgressTracker(pullPipeline.stateDir(), this.clockMs);
     this.pullPipeline.setReceiptStore(this.receiptStore);
     this.attemptJournal.setTerminalListener(rec -> {
       if (rec.result() != AttemptJournal.AttemptResult.SUCCESS
@@ -284,6 +286,11 @@ public final class TrayController implements Closeable {
 
   public LaptopUpdateStateStore laptopUpdateStore() {
     return laptopUpdateStore;
+  }
+
+  /** Returns the active transfer/setup progress snapshot, or {@code null} when idle. */
+  public PhaseProgressTracker.ProgressSnapshot currentProgress() {
+    return progressTracker.snapshot();
   }
 
   public boolean isMissingHeartbeatDetected() {
@@ -1937,6 +1944,9 @@ public final class TrayController implements Closeable {
     return actionExecutor.submit(() -> {
       setBusySyncing(true);
       savingDetail = "Pulling robot logs...";
+      progressTracker.beginPhase("pull", "Pulling robot logs", 1, 1, 0L, 0L);
+      robot.setTransferProgressListener(
+          (done, total) -> progressTracker.updateBytes(done, total, "Pulling robot logs"));
       AttemptJournal.AttemptHandle attempt =
           attemptJournal.startAttempt(
               AttemptJournal.AttemptKind.LOG_PULL,
@@ -1980,6 +1990,8 @@ public final class TrayController implements Closeable {
         attempt.finish(AttemptJournal.AttemptResult.FAILED, "ERROR", ex.getMessage());
         notify.notify("ERROR", "Pull Logs Failed", ex.getMessage());
       } finally {
+        robot.setTransferProgressListener(null);
+        progressTracker.finishCurrentPhase(false);
         savingDetail = "";
         setBusySyncing(false);
       }
@@ -1997,6 +2009,9 @@ public final class TrayController implements Closeable {
       RunReceiptStore.RunReceipt receipt = found.get();
       setBusySyncing(true);
       savingDetail = "Retrying missing files for " + receipt.runId() + "...";
+      progressTracker.beginPhase("pull", "Retrying missing files", 1, 1, 0L, 0L);
+      robot.setTransferProgressListener(
+          (done, total) -> progressTracker.updateBytes(done, total, "Retrying missing files"));
       AttemptJournal.AttemptHandle attempt =
           attemptJournal.startAttempt(
               AttemptJournal.AttemptKind.LOG_PULL,
@@ -2022,6 +2037,8 @@ public final class TrayController implements Closeable {
         recordUserAlert("ERROR", "Retry Missing Files Failed", msg);
         return new RunPullPipeline.RetryMissingResult(receipt, false, msg);
       } finally {
+        robot.setTransferProgressListener(null);
+        progressTracker.finishCurrentPhase(false);
         savingDetail = "";
         setBusySyncing(false);
       }
@@ -2059,6 +2076,7 @@ public final class TrayController implements Closeable {
     return actionExecutor.submit(() -> {
       setBusySyncing(true);
       savingDetail = "Checking robot target...";
+      progressTracker.beginPhase("probe", "Checking robot (read-only)", 1, 1, 0L, 15_000L);
       String prevHost = robot.activeHost();
       RobotSetupStateStore.TargetProbeResult result = null;
       try {
@@ -2132,6 +2150,7 @@ public final class TrayController implements Closeable {
         if (prevHost != null && !prevHost.isBlank()) {
           robot.preferHost(prevHost);
         }
+        progressTracker.finishCurrentPhase(result != null && result.reachable());
         savingDetail = "";
         setBusySyncing(false);
         if (onResult != null && result != null) {
@@ -2304,6 +2323,38 @@ public final class TrayController implements Closeable {
     return actionExecutor.submit(() -> {
       setBusySyncing(true);
       savingDetail = "Initializing robot...";
+      int totalSetupSteps = (stablePackageZip != null) ? 6 : 5;
+      progressTracker.beginPhase("probe", "Checking robot target", 1, totalSetupSteps, 0L, 15_000L);
+      robot.setTransferProgressListener(
+          (done, total) -> progressTracker.updateBytes(done, total, null));
+      deployer.setPhaseListener(phase -> {
+        switch (phase) {
+          case "upload" -> {
+            savingDetail = "Uploading robot package...";
+            progressTracker.beginPhase(
+                "upload", "Uploading STABLE package", 4, totalSetupSteps, 0L, 0L);
+          }
+          case "deploy_swap" -> {
+            savingDetail = "Installing robot settings...";
+            progressTracker.finishCurrentPhase(false);
+            progressTracker.beginPhase(
+                "deploy_swap", "Installing robot settings", 4, totalSetupSteps, 0L, 0L);
+          }
+          case "restart" -> {
+            savingDetail = "Restarting robot code...";
+            progressTracker.finishCurrentPhase(true);
+            progressTracker.beginPhase(
+                "restart", "Waiting for robot restart", 5, totalSetupSteps, 0L, 60_000L);
+          }
+          case "verify_recovery" -> {
+            savingDetail = "Saving and verifying recovery copy...";
+            progressTracker.finishCurrentPhase(true);
+            progressTracker.beginPhase(
+                "verify", "Verifying recovery copy", 6, totalSetupSteps, 0L, 30_000L);
+          }
+          default -> {}
+        }
+      });
       Consumer<String> emit = progressListener != null ? progressListener : line -> {};
       String prevHost = robot.activeHost();
       boolean keepTargetHost = false;
@@ -2501,6 +2552,9 @@ public final class TrayController implements Closeable {
 
         RobotBootstrapper.PreWriteAction preWriteBackup =
             recoveryOps -> {
+              savingDetail = "Backing up robot logs...";
+              progressTracker.beginPhase(
+                  "backup", "Backing up robot logs", 2, totalSetupSteps, 0L, 0L);
               emit.accept("Checking pending robot logs before writing or restarting...");
               attempt.recordPhase("backup-logs", "Checking pending logs before initialization");
               long nowMs = clockMs.getAsLong();
@@ -2569,16 +2623,29 @@ public final class TrayController implements Closeable {
                   attempt.recordOutput(line);
                   emit.accept(line);
                 },
-                (reached, detail) ->
-                    box[0] =
-                        setupStore.advanceVerifiedStep(
-                            box[0],
-                            reached,
-                            RobotSetupStateStore.SessionStatus.IN_PROGRESS,
-                            detail,
-                            probe.intendedRobotId(),
-                            "",
-                            ""));
+                (reached, detail) -> {
+                  box[0] =
+                      setupStore.advanceVerifiedStep(
+                          box[0],
+                          reached,
+                          RobotSetupStateStore.SessionStatus.IN_PROGRESS,
+                          detail,
+                          probe.intendedRobotId(),
+                          "",
+                          "");
+                  if (reached == RobotSetupStateStore.SetupStep.SSH_KEY_VERIFIED) {
+                    progressTracker.beginPhase(
+                        "identity", "Writing robot identity", 3, totalSetupSteps, 0L, 15_000L);
+                  } else if (reached == RobotSetupStateStore.SetupStep.IDENTITY_WRITTEN
+                      && stablePackageZip == null) {
+                    progressTracker.beginPhase(
+                        "restart", "Waiting for robot restart", 4, totalSetupSteps, 0L, 60_000L);
+                  } else if (reached == RobotSetupStateStore.SetupStep.RESTARTED) {
+                    progressTracker.finishCurrentPhase(true);
+                    progressTracker.beginPhase(
+                        "verify", "Verifying setup", totalSetupSteps, totalSetupSteps, 0L, 30_000L);
+                  }
+                });
         String seededVer =
             (res.stablePromoted() && res.seededStableStamp() != null)
                 ? res.seededStableStamp().packageName() + " git=" + res.seededStableStamp().gitSha()
@@ -2840,6 +2907,14 @@ public final class TrayController implements Closeable {
         if (!keepTargetHost && prevHost != null && !prevHost.isBlank()) {
           robot.preferHost(prevHost);
         }
+        robot.setTransferProgressListener(null);
+        deployer.setPhaseListener(null);
+        progressTracker.finishCurrentPhase(
+            session != null
+                && (session.status() == RobotSetupStateStore.SessionStatus.COMPLETE
+                    || session.status()
+                        == RobotSetupStateStore.SessionStatus.IDENTITY_ONLY_COMPLETE));
+        progressTracker.clear();
         savingDetail = "";
         setBusySyncing(false);
         if (onDone != null && session != null) {
@@ -2941,6 +3016,21 @@ public final class TrayController implements Closeable {
     return actionExecutor.submit(() -> {
       setBusySyncing(true);
       savingDetail = "Deploying " + fluxPkgZip.getFileName() + "...";
+      progressTracker.beginPhase("backup", "Backing up robot logs", 1, 4, 0L, 0L);
+      robot.setTransferProgressListener(
+          (done, total) -> progressTracker.updateBytes(done, total, null));
+      deployer.setPhaseListener(phase -> {
+        switch (phase) {
+          case "upload" -> progressTracker.beginPhase("upload", "Uploading package", 2, 4, 0L, 0L);
+          case "deploy_swap" ->
+              progressTracker.beginPhase("deploy_swap", "Installing settings", 2, 4, 0L, 0L);
+          case "restart" ->
+              progressTracker.beginPhase("restart", "Waiting for robot restart", 3, 4, 0L, 60_000L);
+          case "verify_recovery" ->
+              progressTracker.beginPhase("verify", "Verifying recovery copy", 4, 4, 0L, 30_000L);
+          default -> {}
+        }
+      });
       AttemptJournal.AttemptHandle attempt =
           attemptJournal.startAttempt(
               AttemptJournal.AttemptKind.ROBOT_DEPLOY,
@@ -3028,6 +3118,9 @@ public final class TrayController implements Closeable {
         attempt.finish(AttemptJournal.AttemptResult.FAILED, "ERROR", ex.getMessage());
         notify.notify("ERROR", "Deploy Package Failed", ex.getMessage());
       } finally {
+        robot.setTransferProgressListener(null);
+        deployer.setPhaseListener(null);
+        progressTracker.clear();
         savingDetail = "";
         setBusySyncing(false);
       }

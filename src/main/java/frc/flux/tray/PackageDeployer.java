@@ -18,6 +18,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.stream.Stream;
 
@@ -289,6 +290,7 @@ public final class PackageDeployer {
   private volatile long lastPreRestartClockMs = 0L;
   private volatile long stablePromoteTimeoutMs = DEFAULT_STABLE_PROMOTE_TIMEOUT_MS;
   private volatile long stablePromotePollMs = PostRestartVerifier.DEFAULT_POLL_INTERVAL_MS;
+  private volatile Consumer<String> phaseListener = null;
 
   public PackageDeployer(RobotSafetyLockout lockout, String laptopId, LongSupplier clockMs) {
     this.lockout = Objects.requireNonNull(lockout, "lockout must not be null");
@@ -298,6 +300,17 @@ public final class PackageDeployer {
 
   String laptopId() {
     return laptopId;
+  }
+
+  void setPhaseListener(Consumer<String> listener) {
+    this.phaseListener = listener;
+  }
+
+  private void emitPhase(String phase) {
+    Consumer<String> listener = this.phaseListener;
+    if (listener != null) {
+      listener.accept(phase);
+    }
   }
 
   /**
@@ -311,6 +324,14 @@ public final class PackageDeployer {
       return Optional.empty();
     }
     DeployStamp existing = DeployStamp.fromJson(robot.readRemoteText(REMOTE_DEPLOY_STAMP_PATH));
+    return checkDeployOwnership(existing, laptopId, forceOverwrite);
+  }
+
+  static Optional<String> checkDeployOwnership(
+      DeployStamp existing, String laptopId, boolean forceOverwrite) {
+    if (forceOverwrite || laptopId == null || laptopId.isBlank()) {
+      return Optional.empty();
+    }
     if (existing != null
         && !existing.deployedByLaptop().isEmpty()
         && !existing.deployedByLaptop().equalsIgnoreCase(laptopId)) {
@@ -449,6 +470,16 @@ public final class PackageDeployer {
    */
   static Optional<DeployStamp> checkAlreadyVerifiedStable(
       Path fluxPkgZip, RobotFileOps robot, String expectedRobotId) throws IOException {
+    return checkAlreadyVerifiedStable(fluxPkgZip, robot, expectedRobotId, null, null);
+  }
+
+  static Optional<DeployStamp> checkAlreadyVerifiedStable(
+      Path fluxPkgZip,
+      RobotFileOps robot,
+      String expectedRobotId,
+      RemoteStatusProbe.MetadataSnapshot preMeta,
+      RemoteStatusProbe.HashSnapshot preHashes)
+      throws IOException {
     if (fluxPkgZip == null || !Files.isRegularFile(fluxPkgZip)) {
       return Optional.empty();
     }
@@ -462,13 +493,25 @@ public final class PackageDeployer {
       if (!"STABLE".equalsIgnoreCase(manifest.channel()) || manifest.gitDirty()) {
         return Optional.empty();
       }
+      if (preMeta == null) {
+        preMeta = RemoteStatusProbe.captureMetadata(robot).orElse(null);
+      }
+      String remoteArch =
+          preMeta != null ? preMeta.architecture() : robot.readControllerArchitecture();
       try {
-        PackageArchiveValidator.validateRemoteArchitecture(
-            manifest.targetPlatform(), robot.readControllerArchitecture());
+        PackageArchiveValidator.validateRemoteArchitecture(manifest.targetPlatform(), remoteArch);
       } catch (PackageValidationException archMismatch) {
         return Optional.empty();
       }
-      RobotHeartbeatGuard.HeartbeatSample sample = robot.readRobotStateHeartbeatSample();
+      RobotHeartbeatGuard.HeartbeatSample sample;
+      if (preMeta != null) {
+        if (!preMeta.heartbeatError().isEmpty()) {
+          return Optional.empty();
+        }
+        sample = preMeta.heartbeatSample();
+      } else {
+        sample = robot.readRobotStateHeartbeatSample();
+      }
       long nowMs = robot.clockMs().getAsLong();
       if (new PostRestartVerifier.FreshnessTracker(null, 0L)
               .checkFreshDisabled(sample, nowMs, false)
@@ -481,15 +524,18 @@ public final class PackageDeployer {
           && (hb == null || !expectedRobotId.equalsIgnoreCase(hb.robotId()))) {
         return Optional.empty();
       }
-      String activeJarTarget = robot.resolveActiveJarRemotePath();
-      String incomingJarSha = DriveWatcher.sha256File(tempExtract.resolve(DEFAULT_JAR_NAME));
-      String liveJarSha = robot.remoteFileSha256(activeJarTarget);
-      if (liveJarSha == null || !liveJarSha.equalsIgnoreCase(incomingJarSha)) {
-        return Optional.empty();
-      }
-      String rawLiveStamp = robot.readRemoteText(REMOTE_DEPLOY_STAMP_PATH);
-      DeployStamp liveStamp = DeployStamp.fromJson(rawLiveStamp);
+      String activeJarTarget =
+          (preMeta != null && preMeta.activeJarPath() != null && !preMeta.activeJarPath().isBlank())
+              ? preMeta.activeJarPath()
+              : robot.resolveActiveJarRemotePath();
+      String rawLiveStamp =
+          preMeta != null
+              ? preMeta.deployStampRaw()
+              : robot.readRemoteText(REMOTE_DEPLOY_STAMP_PATH);
+      DeployStamp liveStamp =
+          preMeta != null ? preMeta.deployStamp() : DeployStamp.fromJson(rawLiveStamp);
       if (liveStamp == null
+          || rawLiveStamp == null
           || !"STABLE".equalsIgnoreCase(liveStamp.channel())
           || !manifest.packageName().equals(liveStamp.packageName())
           || !manifest.gitSha().equalsIgnoreCase(liveStamp.gitSha())
@@ -501,43 +547,17 @@ public final class PackageDeployer {
       Path pkgConfigsDir = deployDir.resolve("configs");
       boolean hasParams = Files.isRegularFile(pkgConfigsDir.resolve("parameters.csv"));
       String stableCfgSha = hasParams ? new FluxFig(pkgConfigsDir).getConfigSha256() : null;
-      String rawDirective = robot.readRemoteText("deploy/configs/" + FluxFig.ACTIVE_PROFILE_FILE);
-      boolean equivalentStableDirective = false;
-      if (rawDirective != null && !rawDirective.isBlank()) {
-        try {
-          FluxFig.ActiveProfileDirective dir = FluxFig.parseActiveProfileDirective(rawDirective);
-          String expectedDirSha =
-              (stableCfgSha != null && !stableCfgSha.isBlank())
-                  ? stableCfgSha
-                  : manifest.configSha();
-          boolean profileMatches =
-              expectedRobotId == null
-                  || !FluxContracts.isKnownRobotId(expectedRobotId)
-                  || (dir.profile() != null
-                      && expectedRobotId.equalsIgnoreCase(dir.profile().trim()));
-          boolean shaMatches =
-              dir.expectedConfigSha256() != null
-                  && !dir.expectedConfigSha256().isBlank()
-                  && expectedDirSha != null
-                  && !expectedDirSha.isBlank()
-                  && dir.expectedConfigSha256().trim().equalsIgnoreCase(expectedDirSha.trim());
-          if (dir.mode() != FluxFig.Mode.PRODUCTION
-              || !"STABLE".equalsIgnoreCase(dir.channel())
-              || (dir.preset() != null
-                  && !dir.preset().isBlank()
-                  && !"STABLE".equalsIgnoreCase(dir.preset()))
-              || !profileMatches
-              || !shaMatches) {
-            return Optional.empty();
-          }
-          equivalentStableDirective = true;
-        } catch (IllegalArgumentException badDir) {
-          return Optional.empty();
-        }
-      }
-      if (!detectPackageVsLiveConfigDiffs(pkgConfigsDir, robot).isEmpty()) {
+      String rawDirective =
+          preMeta != null
+              ? preMeta.activeProfileRaw()
+              : robot.readRemoteText("deploy/configs/" + FluxFig.ACTIVE_PROFILE_FILE);
+      Boolean dirMatch =
+          isEquivalentStableDirective(
+              rawDirective, expectedRobotId, stableCfgSha, manifest.configSha());
+      if (dirMatch == null) {
         return Optional.empty();
       }
+      boolean equivalentStableDirective = dirMatch;
       Files.writeString(
           deployDir.resolve(FluxContracts.DEPLOY_STAMP_FILENAME),
           rawLiveStamp,
@@ -550,30 +570,191 @@ public final class PackageDeployer {
         Files.writeString(directiveFile, rawDirective, StandardCharsets.UTF_8);
         liveExpectedDeploySha = RobotFileOps.localDirectorySha256(deployDir);
       }
-      String liveDeploySha = robot.remoteDirectorySha256("deploy");
+      String incomingJarSha = DriveWatcher.sha256File(tempExtract.resolve(DEFAULT_JAR_NAME));
+      RemoteStatusProbe.HashSnapshot hashes = preHashes;
+      if (hashes == null) {
+        hashes = RemoteStatusProbe.captureHashes(robot, activeJarTarget).orElse(null);
+      }
+      String liveJarSha =
+          hashes != null ? hashes.activeJarSha() : robot.remoteFileSha256(activeJarTarget);
+      if (liveJarSha == null || !liveJarSha.equalsIgnoreCase(incomingJarSha)) {
+        return Optional.empty();
+      }
+      String liveDeploySha =
+          hashes != null ? hashes.liveDeploySha() : robot.remoteDirectorySha256("deploy");
       if (liveDeploySha == null || !liveExpectedDeploySha.equalsIgnoreCase(liveDeploySha)) {
         return Optional.empty();
       }
-      if (PostRestartVerifier.verifyBootRunMeta(
-              robot, PostRestartVerifier.Expectation.forPackage(liveStamp, expectedRobotId), -1L)
-          != null) {
+      PostRestartVerifier.Expectation exp =
+          PostRestartVerifier.Expectation.forPackage(liveStamp, expectedRobotId);
+      String metaErr =
+          preMeta != null
+              ? PostRestartVerifier.verifyBootRunMetaFromFile(preMeta.newestRunMeta(), exp, -1L)
+              : PostRestartVerifier.verifyBootRunMeta(robot, exp, -1L);
+      if (metaErr != null) {
         return Optional.empty();
       }
-      if (verifyRecoveryCopy(
-              robot,
-              incomingJarSha,
-              baseDeploySha,
-              manifest.packageName(),
-              manifest.gitSha(),
-              manifest.configSha(),
-              stableCfgSha,
-              hasParams)
-          != null) {
+      String recErr;
+      if (preMeta != null && hashes != null) {
+        recErr =
+            verifyRecoveryCopyFromSnapshots(
+                preMeta,
+                hashes,
+                incomingJarSha,
+                baseDeploySha,
+                manifest.packageName(),
+                manifest.gitSha(),
+                manifest.configSha(),
+                stableCfgSha,
+                hasParams);
+      } else {
+        recErr =
+            verifyRecoveryCopy(
+                robot,
+                incomingJarSha,
+                baseDeploySha,
+                manifest.packageName(),
+                manifest.gitSha(),
+                manifest.configSha(),
+                stableCfgSha,
+                hasParams);
+      }
+      if (recErr != null) {
         return Optional.empty();
       }
       return Optional.of(liveStamp);
     } finally {
       PackageArchiveValidator.deleteRecursively(tempExtract);
+    }
+  }
+
+  /**
+   * L1 quick stamp-only match against a pre-fetched {@link RemoteStatusProbe.MetadataSnapshot}
+   * (zero remote JAR or {@code deploy/} SHA-256 calls). Callers must emit {@code QUICK_STAMP_MATCH}
+   * and never {@code APPROVED_BUNDLE_MATCH}.
+   */
+  static Optional<DeployStamp> checkAlreadyVerifiedStableQuick(
+      Path fluxPkgZip,
+      RobotFileOps robot,
+      String expectedRobotId,
+      RemoteStatusProbe.MetadataSnapshot meta)
+      throws IOException {
+    if (fluxPkgZip == null || !Files.isRegularFile(fluxPkgZip) || meta == null) {
+      return Optional.empty();
+    }
+    Path tempExtract = null;
+    try {
+      tempExtract = Files.createTempDirectory("fluxpkg-quick-");
+      PackageArchiveValidator.extractZip(fluxPkgZip, tempExtract);
+      PackageManifest manifest =
+          PackageArchiveValidator.validateExtractedPackage(
+              tempExtract, fluxPkgZip.getFileName().toString(), robot.controllerPlatform());
+      if (!"STABLE".equalsIgnoreCase(manifest.channel()) || manifest.gitDirty()) {
+        return Optional.empty();
+      }
+      try {
+        PackageArchiveValidator.validateRemoteArchitecture(
+            manifest.targetPlatform(), meta.architecture());
+      } catch (PackageValidationException archMismatch) {
+        return Optional.empty();
+      }
+      if (!meta.heartbeatError().isEmpty()) {
+        return Optional.empty();
+      }
+      RobotHeartbeatGuard.HeartbeatSample sample = meta.heartbeatSample();
+      if (new PostRestartVerifier.FreshnessTracker(null, 0L)
+              .checkFreshDisabled(sample, robot.clockMs().getAsLong(), false)
+          != null) {
+        return Optional.empty();
+      }
+      RobotFileOps.HeartbeatStatus hb = sample != null ? sample.status() : null;
+      if (expectedRobotId != null
+          && FluxContracts.isKnownRobotId(expectedRobotId)
+          && (hb == null || !expectedRobotId.equalsIgnoreCase(hb.robotId()))) {
+        return Optional.empty();
+      }
+      DeployStamp liveStamp = meta.deployStamp();
+      if (liveStamp == null
+          || !"STABLE".equalsIgnoreCase(liveStamp.channel())
+          || !manifest.packageName().equals(liveStamp.packageName())
+          || !manifest.gitSha().equalsIgnoreCase(liveStamp.gitSha())
+          || !manifest.configSha().equalsIgnoreCase(liveStamp.configSha())) {
+        return Optional.empty();
+      }
+      Path pkgConfigsDir = tempExtract.resolve("deploy").resolve("configs");
+      boolean hasParams = Files.isRegularFile(pkgConfigsDir.resolve("parameters.csv"));
+      String stableCfgSha = hasParams ? new FluxFig(pkgConfigsDir).getConfigSha256() : null;
+      if (isEquivalentStableDirective(
+              meta.activeProfileRaw(), expectedRobotId, stableCfgSha, manifest.configSha())
+          == null) {
+        return Optional.empty();
+      }
+      if (PostRestartVerifier.verifyBootRunMetaFromFile(
+              meta.newestRunMeta(),
+              PostRestartVerifier.Expectation.forPackage(liveStamp, expectedRobotId),
+              -1L)
+          != null) {
+        return Optional.empty();
+      }
+      DeployStamp prevStamp = meta.prevStableStamp();
+      if (!meta.prevStableJarExists()
+          || !meta.prevStableDirExists()
+          || prevStamp == null
+          || !"STABLE".equalsIgnoreCase(prevStamp.channel())
+          || !manifest.packageName().equals(prevStamp.packageName())
+          || !manifest.gitSha().equalsIgnoreCase(prevStamp.gitSha())
+          || !manifest.configSha().equalsIgnoreCase(prevStamp.configSha())) {
+        return Optional.empty();
+      }
+      if (hasParams && !meta.prevStableParamsReadable()) {
+        return Optional.empty();
+      }
+      if (stableCfgSha != null
+          && !stableCfgSha.isBlank()
+          && !stableCfgSha.equalsIgnoreCase(meta.lastStableConfigSha())) {
+        return Optional.empty();
+      }
+      return Optional.of(liveStamp);
+    } finally {
+      PackageArchiveValidator.deleteRecursively(tempExtract);
+    }
+  }
+
+  /**
+   * Returns {@code FALSE} when no directive exists, {@code TRUE} when it is an equivalent clean
+   * {@code PRODUCTION}/{@code STABLE} directive, or {@code null} when incompatible/malformed.
+   */
+  private static Boolean isEquivalentStableDirective(
+      String rawDirective, String expectedRobotId, String stableCfgSha, String manifestCfgSha) {
+    if (rawDirective == null || rawDirective.isBlank()) {
+      return Boolean.FALSE;
+    }
+    try {
+      FluxFig.ActiveProfileDirective dir = FluxFig.parseActiveProfileDirective(rawDirective);
+      String expectedDirSha =
+          (stableCfgSha != null && !stableCfgSha.isBlank()) ? stableCfgSha : manifestCfgSha;
+      boolean profileMatches =
+          expectedRobotId == null
+              || !FluxContracts.isKnownRobotId(expectedRobotId)
+              || (dir.profile() != null && expectedRobotId.equalsIgnoreCase(dir.profile().trim()));
+      boolean shaMatches =
+          dir.expectedConfigSha256() != null
+              && !dir.expectedConfigSha256().isBlank()
+              && expectedDirSha != null
+              && !expectedDirSha.isBlank()
+              && dir.expectedConfigSha256().trim().equalsIgnoreCase(expectedDirSha.trim());
+      if (dir.mode() != FluxFig.Mode.PRODUCTION
+          || !"STABLE".equalsIgnoreCase(dir.channel())
+          || (dir.preset() != null
+              && !dir.preset().isBlank()
+              && !"STABLE".equalsIgnoreCase(dir.preset()))
+          || !profileMatches
+          || !shaMatches) {
+        return null;
+      }
+      return Boolean.TRUE;
+    } catch (IllegalArgumentException badDir) {
+      return null;
     }
   }
 
@@ -784,6 +965,7 @@ public final class PackageDeployer {
 
       if (!progress.jarUploaded) {
         if (remoteActiveJarSha == null || !remoteActiveJarSha.equalsIgnoreCase(incomingJarSha)) {
+          emitPhase("upload");
           robot.uploadFileAtomic(jarPath, activeJarTarget);
           lastDeployModifiedController = true;
         }
@@ -830,6 +1012,7 @@ public final class PackageDeployer {
             StandardCharsets.UTF_8);
         progress.expectedDeploySha = RobotFileOps.localDirectorySha256(deployDir);
         try {
+          emitPhase("deploy_swap");
           robot.replaceRemoteDirectoryAtomic(deployDir, "deploy");
           progress.deploySwapped = true;
           lastDeploySwapped = true;
@@ -871,6 +1054,7 @@ public final class PackageDeployer {
       lastPreRestartClockMs = progress.preRestartClockMs;
 
       if (!progress.restarted) {
+        emitPhase("restart");
         robot.restartRobotCode();
         progress.restarted = true;
         lastDeployModifiedController = true;
@@ -892,6 +1076,7 @@ public final class PackageDeployer {
           lastDeployRestartWarning = warn;
           System.err.println("WARNING: " + warn);
         } else {
+          emitPhase("verify_recovery");
           if (!robot.copyRemoteDirectory("deploy", "jars/prev_stable_deploy")) {
             throw new IOException("Failed to snapshot deploy/ into jars/prev_stable_deploy.");
           }
@@ -1033,6 +1218,46 @@ public final class PackageDeployer {
         return "interrupted while confirming restart";
       }
     }
+  }
+
+  private static String verifyRecoveryCopyFromSnapshots(
+      RemoteStatusProbe.MetadataSnapshot meta,
+      RemoteStatusProbe.HashSnapshot hashes,
+      String expectedJarSha,
+      String expectedDeploySha,
+      String expectedPackageName,
+      String expectedGitSha,
+      String expectedConfigSha,
+      String expectedStableCfgSha,
+      boolean requireParametersCsv) {
+    List<String> errs = new ArrayList<>();
+    String prevJarSha = hashes.prevJarSha();
+    if (prevJarSha == null || !prevJarSha.equalsIgnoreCase(expectedJarSha)) {
+      errs.add("jars/prev_stable.jar missing or SHA-256 mismatch");
+    }
+    if (expectedDeploySha != null && !expectedDeploySha.isBlank()) {
+      String prevDeploySha = hashes.prevDeploySha();
+      if (prevDeploySha == null || !prevDeploySha.equalsIgnoreCase(expectedDeploySha)) {
+        errs.add("jars/prev_stable_deploy SHA-256 mismatch");
+      }
+    }
+    DeployStamp prevStamp = meta.prevStableStamp();
+    if (prevStamp == null
+        || !expectedPackageName.equals(prevStamp.packageName())
+        || !expectedGitSha.equalsIgnoreCase(prevStamp.gitSha())
+        || !expectedConfigSha.equalsIgnoreCase(prevStamp.configSha())
+        || !"STABLE".equalsIgnoreCase(prevStamp.channel())) {
+      errs.add("jars/prev_stable_deploy/deploy-stamp.json missing or mismatch");
+    }
+    if (requireParametersCsv && !meta.prevStableParamsReadable()) {
+      errs.add("jars/prev_stable_deploy/configs/parameters.csv missing");
+    }
+    if (expectedStableCfgSha != null
+        && !expectedStableCfgSha.isBlank()
+        && !expectedStableCfgSha.equalsIgnoreCase(meta.lastStableConfigSha())) {
+      errs.add(ConfigSwitcher.LAST_STABLE_CONFIG_SHA_FILE + " mismatch");
+    }
+    return errs.isEmpty() ? null : String.join("; ", errs);
   }
 
   /**

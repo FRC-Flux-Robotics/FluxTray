@@ -356,9 +356,23 @@ public final class RobotSetupStateStore {
 
   /** Read-only summary of effective config/preset from {@code active-profile.txt} and run-meta. */
   static String readEffectiveConfigSummary(RobotFileOps robot) {
+    String rawDir;
+    try {
+      rawDir = robot.readRemoteText("deploy/configs/" + FluxFig.ACTIVE_PROFILE_FILE);
+    } catch (IOException ex) {
+      return "UNKNOWN (active-profile unreadable: " + sanitize(ex.getMessage()) + ")";
+    }
+    RobotFileOps.RemoteFileWithMtime rf = null;
+    try {
+      rf = PostRestartVerifier.readNewestRunMeta(robot);
+    } catch (IOException ignored) {
+    }
+    return formatEffectiveConfigSummary(rawDir, rf);
+  }
+
+  static String formatEffectiveConfigSummary(String rawDir, RobotFileOps.RemoteFileWithMtime rf) {
     String directivePart = "";
     try {
-      String rawDir = robot.readRemoteText("deploy/configs/" + FluxFig.ACTIVE_PROFILE_FILE);
       if (rawDir != null && !rawDir.isBlank()) {
         FluxFig.ActiveProfileDirective dir = FluxFig.parseActiveProfileDirective(rawDir);
         String preset =
@@ -376,14 +390,13 @@ public final class RobotSetupStateStore {
                     ? ""
                     : ", cfg=" + dir.expectedConfigSha256());
       }
-    } catch (IOException | IllegalArgumentException ex) {
+    } catch (IllegalArgumentException ex) {
       return "UNKNOWN (active-profile unreadable: " + sanitize(ex.getMessage()) + ")";
     }
     String metaPart = "";
     try {
-      RobotFileOps.RemoteFileWithMtime rf = PostRestartVerifier.readNewestRunMeta(robot);
-      if (rf.exists() && rf.content() != null && !rf.content().isBlank()) {
-        Map<String, String> meta = FluxJson.parseFlatObject(rf.content());
+      if (rf != null && rf.exists() && rf.content() != null && !rf.content().isBlank()) {
+        java.util.Map<String, String> meta = FluxJson.parseFlatObject(rf.content());
         String ch = FluxJson.optionalString(meta, "configChannel", "");
         String pr = FluxJson.optionalString(meta, "configPreset", "");
         String cfg = FluxJson.optionalString(meta, FluxContracts.CONFIG_SHA256_KEY, "");
@@ -398,7 +411,7 @@ public final class RobotSetupStateStore {
                   + (cfg.isBlank() ? "" : ", cfg=" + cfg);
         }
       }
-    } catch (IOException | IllegalArgumentException ignored) {
+    } catch (IllegalArgumentException ignored) {
     }
     if (!directivePart.isEmpty() && !metaPart.isEmpty()) {
       return directivePart + " [boot run-meta: " + metaPart + "]";
@@ -500,6 +513,36 @@ public final class RobotSetupStateStore {
       return verdict == TargetMatchVerdict.UNREACHABLE_NEEDS_SSH;
     }
 
+    /** Plain-English robot mode so {@code DISABLED} is not mistaken for a broken heartbeat. */
+    public String plainRobotState() {
+      String hb = safe(heartbeatSummary);
+      if (hb.startsWith("FMS")) {
+        return "Field-connected (FMS — locked)";
+      }
+      if (hb.startsWith("ENABLED")) {
+        return "Enabled (locked — disable first)";
+      }
+      if (hb.startsWith("DISABLED")) {
+        return "Disabled (safe)";
+      }
+      return "Unknown";
+    }
+
+    /** Plain-English heartbeat liveness label separate from robot enable mode. */
+    public String plainHeartbeatState() {
+      String hb = safe(heartbeatSummary);
+      if (hb.startsWith("DISABLED") || hb.startsWith("ENABLED") || hb.startsWith("FMS")) {
+        return "Live";
+      }
+      if (hb.startsWith("Corrupt")) {
+        return "Corrupt";
+      }
+      if (hb.startsWith("Missing")) {
+        return "Absent";
+      }
+      return hb.isBlank() ? "Unknown" : hb;
+    }
+
     public String formatPlainSummary() {
       StringBuilder sb = new StringBuilder(384);
       sb.append("Physical label picked : ").append(intendedRobotId).append('\n');
@@ -517,7 +560,8 @@ public final class RobotSetupStateStore {
       sb.append("Detected platform     : ")
           .append(detectedPlatform.isBlank() ? "Not read" : detectedPlatform)
           .append('\n');
-      sb.append("Heartbeat             : ").append(heartbeatSummary).append('\n');
+      sb.append("Robot state           : ").append(plainRobotState()).append('\n');
+      sb.append("Heartbeat             : ").append(plainHeartbeatState()).append('\n');
       if (!hardwareSerial.isBlank()) {
         sb.append("Hardware serial       : ").append(hardwareSerial).append('\n');
       } else if (reachable) {
@@ -1126,23 +1170,40 @@ public final class RobotSetupStateStore {
                 + " reads allowed.");
       }
 
-      RobotCodeStatus status = PackageDeployer.inspectRobotCode(recovery);
+      RemoteStatusProbe.MetadataSnapshot meta =
+          RemoteStatusProbe.captureMetadata(recovery).orElse(null);
+      RobotCodeStatus status =
+          meta != null
+              ? meta.toRobotCodeStatus(recovery.controllerPlatform())
+              : PackageDeployer.inspectRobotCode(recovery);
       String detectedPlatform = status != null ? safe(status.platform()) : "";
       String codeSummary =
           (status != null && status.generation() != CodeGeneration.UNREACHABLE)
               ? sanitize(status.summary())
               : "";
-      IdentityResolution idRes = recovery.inspectRobotIdentity();
+      IdentityResolution idRes =
+          meta != null ? meta.toIdentityResolution() : recovery.inspectRobotIdentity();
       String idFileRaw = "";
-      try {
-        String raw = recovery.readRemoteText(FluxContracts.ROBOT_IDENTITY_FILENAME);
-        idFileRaw = raw != null ? raw.replace("\uFEFF", "").replace("\0", "").trim() : "";
-      } catch (IOException ignored) {
+      if (meta != null) {
+        idFileRaw =
+            meta.identityRaw() != null
+                ? meta.identityRaw().replace("\uFEFF", "").replace("\0", "").trim()
+                : "";
+      } else {
+        try {
+          String raw = recovery.readRemoteText(FluxContracts.ROBOT_IDENTITY_FILENAME);
+          idFileRaw = raw != null ? raw.replace("\uFEFF", "").replace("\0", "").trim() : "";
+        } catch (IOException ignored) {
+        }
       }
       String serial = "";
-      try {
-        serial = safe(recovery.readHardwareSerial());
-      } catch (IOException ignored) {
+      if (meta != null) {
+        serial = safe(meta.hardwareSerial());
+      } else {
+        try {
+          serial = safe(recovery.readHardwareSerial());
+        } catch (IOException ignored) {
+        }
       }
       String detectedId =
           (idRes != null && !RobotFileOps.isUnknownRobotIdentity(idRes.robotId()))
@@ -1246,8 +1307,11 @@ public final class RobotSetupStateStore {
             serialErr);
       }
       Optional<String> ownerErr =
-          PackageDeployer.checkDeployOwnership(
-              recovery, expectedLaptopId, forceOverwriteOtherLaptop);
+          meta != null
+              ? PackageDeployer.checkDeployOwnership(
+                  meta.deployStamp(), expectedLaptopId, forceOverwriteOtherLaptop)
+              : PackageDeployer.checkDeployOwnership(
+                  recovery, expectedLaptopId, forceOverwriteOtherLaptop);
       if (ownerErr.isPresent()) {
         return new TargetProbeResult(
             intended,
@@ -1269,16 +1333,36 @@ public final class RobotSetupStateStore {
             TargetMatchVerdict.BLOCKED_OTHER_LAPTOP,
             ownerErr.get());
       }
-      String effectiveConfig = readEffectiveConfigSummary(recovery);
+      String effectiveConfig =
+          meta != null
+              ? formatEffectiveConfigSummary(meta.activeProfileRaw(), meta.newestRunMeta())
+              : readEffectiveConfigSummary(recovery);
+      RemoteStatusProbe.HashSnapshot hashes = null;
+      String hashErr = null;
+      if (meta != null) {
+        try {
+          hashes = RemoteStatusProbe.captureHashes(recovery, meta.activeJarPath()).orElse(null);
+        } catch (IOException ex) {
+          hashErr = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
+        }
+      }
       PackageDeployer.RecoveryCopyStatus recoveryCopy =
-          PackageDeployer.inspectRecoveryCopy(recovery);
+          hashErr != null
+              ? new PackageDeployer.RecoveryCopyStatus("UNKNOWN", "hash probe failed: " + hashErr)
+              : ((meta != null && hashes != null)
+                  ? meta.toFullRecoveryCopyStatus(hashes)
+                  : PackageDeployer.inspectRecoveryCopy(recovery));
       String recoverySummary = recoveryCopy.state() + " — " + recoveryCopy.summary();
       long checkedAtMs = recovery.clockMs().getAsLong();
       boolean alreadyVerified = false;
-      if (mode == SetupMode.FULL_STABLE && stablePackageZip != null && !detectedId.isBlank()) {
+      if (hashErr == null
+          && mode == SetupMode.FULL_STABLE
+          && stablePackageZip != null
+          && !detectedId.isBlank()) {
         try {
           alreadyVerified =
-              PackageDeployer.checkAlreadyVerifiedStable(stablePackageZip, recovery, intended)
+              PackageDeployer.checkAlreadyVerifiedStable(
+                      stablePackageZip, recovery, intended, meta, hashes)
                   .isPresent();
         } catch (IOException | RuntimeException ignored) {
           alreadyVerified = false;
