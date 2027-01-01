@@ -102,7 +102,10 @@ public final class TrayController implements Closeable {
       MultiMicAudioRecorder.MicLevelResult lastMicCheck,
       boolean missingHeartbeat,
       RobotSetupStateStore.SetupSession setupSession,
-      LaptopUpdateStateStore.LaptopUpdateView laptopUpdate) {}
+      LaptopUpdateStateStore.LaptopUpdateView laptopUpdate,
+      Path hubDir,
+      DriveWatcher.WatcherDiagnostics driveDiagnostics,
+      String drivePollStatusNote) {}
 
   /** Observer notified whenever tray status or preferred controller host changes. */
   @FunctionalInterface
@@ -155,6 +158,7 @@ public final class TrayController implements Closeable {
   private volatile Path teamReportsDir;
   private volatile Path codeDirForReports;
   private volatile String lastDrivePollErrorMsg = null;
+  private volatile String lastDrivePollStatusNote = "";
   private volatile String savingDetail = "";
   private volatile String knownRobotName = "unknown";
   private volatile String knownRunningCode = "unknown";
@@ -680,7 +684,10 @@ public final class TrayController implements Closeable {
         lastMicCheck,
         showMissingHb,
         setupSession,
-        buildLaptopUpdateView(setupSession));
+        buildLaptopUpdateView(setupSession),
+        hubDir(),
+        dw != null ? dw.diagnostics() : null,
+        resolveDrivePollStatusNote(dw));
   }
 
   /** Configures the authoritative laptop-app updater, independent of robot-code Drive updates. */
@@ -1753,6 +1760,73 @@ public final class TrayController implements Closeable {
     return submitDrivePollIfIdle(clockMs.getAsLong());
   }
 
+  private String resolveDrivePollStatusNote(DriveWatcher dw) {
+    if (dw == null) {
+      return "Drive watcher not active.";
+    }
+    if (autoDeployPaused.get()) {
+      return "Update checking is paused (uncheck Code (Advanced) -> Pause Update Checking to"
+          + " resume).";
+    }
+    if (lockout.isEnabled()) {
+      return "Skipped while robot is Enabled.";
+    }
+    if (lockout.isFmsAttached()) {
+      return "Skipped while connected to FMS.";
+    }
+    if (pendingFmsCount.get() > 0 && ntConnected.get() && !ntConfirmedOffFmsDisabled.get()) {
+      return "Waiting for off-FMS Disabled confirmation before polling Drive.";
+    }
+    String err = lastDrivePollErrorMsg;
+    if (err != null && !err.isBlank()) {
+      return "Drive error: " + err;
+    }
+    String note = lastDrivePollStatusNote;
+    return note != null ? note : "";
+  }
+
+  public Future<?> submitManualDriveCheckNow() {
+    DriveWatcher dw = driveWatcher;
+    if (dw == null) {
+      lastDrivePollStatusNote = "Drive watcher not active.";
+      emitStatus();
+      return CompletableFuture.completedFuture(null);
+    }
+    if (autoDeployPaused.get()
+        || lockout.isEnabled()
+        || lockout.isFmsAttached()
+        || (pendingFmsCount.get() > 0 && ntConnected.get() && !ntConfirmedOffFmsDisabled.get())) {
+      lastDrivePollStatusNote = resolveDrivePollStatusNote(dw);
+      emitStatus();
+      return CompletableFuture.completedFuture(null);
+    }
+    return actionExecutor.submit(() -> {
+      try {
+        if (autoDeployPaused.get()
+            || lockout.isEnabled()
+            || lockout.isFmsAttached()
+            || (pendingFmsCount.get() > 0
+                && ntConnected.get()
+                && !ntConfirmedOffFmsDisabled.get())) {
+          lastDrivePollStatusNote = resolveDrivePollStatusNote(dw);
+          return;
+        }
+        PollOutcome outcome = dw.pollOnceClearingBackoff(clockMs.getAsLong());
+        lastDrivePollErrorMsg = null;
+        lastDrivePollStatusNote = "";
+        if (outcome.action() != DriveWatcher.ActionType.NONE) {
+          appendLog("INFO", "DriveWatcher " + outcome.action() + ": " + outcome.summary());
+        }
+      } catch (Exception ex) {
+        String msg = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
+        lastDrivePollErrorMsg = msg;
+        recordUserAlert("ERROR", "FluxTray Drive Sync Error", msg);
+      } finally {
+        emitStatus();
+      }
+    });
+  }
+
   public Future<?> submitDrivePollIfIdle(long nowMs) {
     DriveWatcher dw = driveWatcher;
     if (dw == null
@@ -1772,6 +1846,7 @@ public final class TrayController implements Closeable {
         }
         PollOutcome outcome = dw.pollOnce(nowMs);
         lastDrivePollErrorMsg = null;
+        lastDrivePollStatusNote = "";
         if (outcome.action() != DriveWatcher.ActionType.NONE) {
           appendLog("INFO", "DriveWatcher " + outcome.action() + ": " + outcome.summary());
         }
@@ -1939,23 +2014,32 @@ public final class TrayController implements Closeable {
   }
 
   public Future<?> submitManualPull() {
-    return submitManualPullAndResolve(null);
+    return submitManualPullAndResolve(null, true);
+  }
+
+  /** Downloads all robot logs regardless of prior sync history (mentor full pull). */
+  public Future<?> submitManualFullPull() {
+    return submitManualPullAndResolve(null, false);
   }
 
   public Future<?> submitManualPullAndResolve(String receiptIdToAck) {
+    return submitManualPullAndResolve(receiptIdToAck, true);
+  }
+
+  private Future<?> submitManualPullAndResolve(String receiptIdToAck, boolean incrementalOnly) {
     return actionExecutor.submit(() -> {
       setBusySyncing(true);
-      savingDetail = "Pulling robot logs...";
-      progressTracker.beginPhase("pull", "Pulling robot logs", 1, 1, 0L, 0L);
+      savingDetail = incrementalOnly ? "Pulling new robot logs..." : "Pulling all robot logs...";
+      progressTracker.beginPhase("pull", savingDetail, 1, 1, 0L, 0L);
       robot.setTransferProgressListener(
-          (done, total) -> progressTracker.updateBytes(done, total, "Pulling robot logs"));
+          (done, total) -> progressTracker.updateBytes(done, total, savingDetail));
       AttemptJournal.AttemptHandle attempt =
           attemptJournal.startAttempt(
               AttemptJournal.AttemptKind.LOG_PULL,
               knownRobotName,
               robot.controllerPlatform(),
               "",
-              "Manual log pull");
+              incrementalOnly ? "Manual log pull (incremental)" : "Manual log pull (full)");
       try {
         long nowMs = clockMs.getAsLong();
         PullOptions opts =
@@ -1970,7 +2054,7 @@ public final class TrayController implements Closeable {
                 null,
                 nowMs,
                 false,
-                false,
+                incrementalOnly,
                 false);
         CompletedRunBundle bundle =
             pullPipeline.pullRun(opts, robot, "MANUAL_PULL", attempt.attemptId());

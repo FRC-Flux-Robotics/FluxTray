@@ -30,6 +30,7 @@ public final class TrayLabels {
   public static final String ITEM_EXIT = "Exit FluxTray";
 
   public static final String ITEM_DEPLOY_PACKAGE = "Deploy Package...";
+  public static final String ITEM_PULL_ALL_LOGS = "Pull All Logs (Full)";
   public static final String MENU_ROLLBACK = "Rollback";
   public static final String ITEM_REFRESH_SLOTS = "Refresh Slots";
   public static final String ITEM_RESTORE_STABLE_SHORT = "Restore STABLE...";
@@ -69,6 +70,7 @@ public final class TrayLabels {
   public static final String BTN_DOWNLOAD_STAGE = "Download & Stage";
   public static final String BTN_INSTALL_RESTART = "Install & Restart...";
   public static final String BTN_RECOVER_BACKUP = "Recover Previous Version...";
+  public static final String BTN_CHECK_DRIVE_NOW = "Check Drive Now";
   public static final String BTN_DISMISS_STAGED = "Dismiss Staged";
   public static final String BTN_OPEN_ATTEMPTS = "Open Attempts Folder";
   public static final String BTN_REFRESH = "Refresh";
@@ -166,6 +168,7 @@ public final class TrayLabels {
         "codeMenu",
         List.of(
             ITEM_DEPLOY_PACKAGE,
+            ITEM_PULL_ALL_LOGS,
             MENU_ROLLBACK,
             ITEM_RESTORE_STABLE_SHORT,
             ITEM_INITIALIZE_ROBOT,
@@ -211,6 +214,7 @@ public final class TrayLabels {
             BTN_DOWNLOAD_STAGE,
             BTN_INSTALL_RESTART,
             BTN_RECOVER_BACKUP,
+            BTN_CHECK_DRIVE_NOW,
             ITEM_REVIEW_STAGED_UPDATE,
             BTN_DISMISS_STAGED,
             ITEM_CHECK_LAPTOP,

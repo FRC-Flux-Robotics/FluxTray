@@ -333,11 +333,20 @@ public final class TrayUi {
           TrayController ctrl = controllerRef.get();
           int pendingFms = ctrl != null ? ctrl.pendingFmsRunCount() : 0;
           DriveWatcher.StagedChange staged = ctrl != null ? ctrl.stagedChange() : null;
+          String hubTag =
+              (hubDir != null
+                      && hubDir.getFileName() != null
+                      && !RunPullPipeline.DEFAULT_HUB_DIR_NAME.equalsIgnoreCase(
+                          hubDir.getFileName().toString()))
+                  ? " [Hub: " + hubDir.getFileName() + "]"
+                  : "";
           String pausedTag = autoDeployPaused.get() ? " [Updates Paused]" : "";
           String pendingTag = pendingFms > 0 ? " [" + pendingFms + " Pending FMS]" : "";
           String stagedTag = staged != null ? " [Update Staged]" : "";
           String tooltip =
-              "FLUX 10413 — "
+              "FLUX 10413"
+                  + hubTag
+                  + " — "
                   + status.label()
                   + " ("
                   + host
@@ -932,6 +941,9 @@ public final class TrayUi {
                               }
                             })))));
 
+    MenuItem pullAllLogsItem = new MenuItem(TrayLabels.ITEM_PULL_ALL_LOGS);
+    pullAllLogsItem.addActionListener(e -> controller.submitManualFullPull());
+
     Menu rollbackMenu = new Menu(TrayLabels.MENU_ROLLBACK);
     populateRollbackMenu(rollbackMenu, List.of(), "(Click Refresh Slots)", controller);
 
@@ -977,6 +989,7 @@ public final class TrayUi {
     checkAppUpdateItem.addActionListener(e -> controller.submitCheckLaptopUpdate(true, st -> {}));
 
     codeMenu.add(deployItem);
+    codeMenu.add(pullAllLogsItem);
     codeMenu.add(rollbackMenu);
     codeMenu.addSeparator();
     codeMenu.add(restoreItem);

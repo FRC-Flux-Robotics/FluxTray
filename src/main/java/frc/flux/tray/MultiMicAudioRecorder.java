@@ -58,6 +58,7 @@ public final class MultiMicAudioRecorder implements Closeable {
   static final int MAX_CONSECUTIVE_ZERO_READS = 20;
   static final long ZERO_READ_BACKOFF_MS = 10L;
   public static final int STREAM_CHUNK_BYTES = 16 * 1024;
+  static final int READ_CHUNK_BYTES = 4 * 1024;
   public static final String AUDIO_FILE_NAME = "mentor-audio.wav";
   public static final String AUDIO_SYNC_FILE_NAME = "audio-sync.json";
 
@@ -447,14 +448,22 @@ public final class MultiMicAudioRecorder implements Closeable {
 
   static PcmCapturePort wrapTargetDataLine(TargetDataLine line) {
     return new PcmCapturePort() {
+      // On Windows DirectSound, line.isActive() can stay false briefly after line.start() until
+      // the first PCM frames arrive; wait for initial audio flow before enforcing isActive().
+      private volatile boolean sawAudioFrames = false;
+
       @Override
       public int read(byte[] buffer, int offset, int length) {
-        return line.read(buffer, offset, length);
+        int n = line.read(buffer, offset, length);
+        if (n > 0) {
+          sawAudioFrames = true;
+        }
+        return n;
       }
 
       @Override
       public boolean isHealthy() {
-        return line.isOpen() && line.isActive();
+        return line.isOpen() && (!sawAudioFrames || line.isActive());
       }
 
       @Override
@@ -734,7 +743,9 @@ public final class MultiMicAudioRecorder implements Closeable {
       Thread t =
           new Thread(
               () -> {
-                byte[] buf = new byte[STREAM_CHUNK_BYTES];
+                int frameSize = Math.max(2, opened.format().getFrameSize());
+                int chunkSize = Math.max(frameSize, (READ_CHUNK_BYTES / frameSize) * frameSize);
+                byte[] buf = new byte[chunkSize];
                 long totalBytesWritten = 0L;
                 long startNano = System.nanoTime();
                 int consecutiveZeroReads = 0;
@@ -801,6 +812,13 @@ public final class MultiMicAudioRecorder implements Closeable {
                   }
                 }
                 if (abortedOnDeviceFault && captureActive.get()) {
+                  if (totalBytesWritten == 0L) {
+                    synchronized (MultiMicAudioRecorder.this) {
+                      if (recordingGeneration == expectedGeneration) {
+                        micAvailable = false;
+                      }
+                    }
+                  }
                   try {
                     port.close();
                   } catch (IOException ignored) {

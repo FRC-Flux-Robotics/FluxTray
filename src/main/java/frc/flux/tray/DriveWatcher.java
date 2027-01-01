@@ -97,6 +97,15 @@ public final class DriveWatcher {
   public record PollOutcome(
       ActionType action, String summary, CompletedRunBundle preDeployLogsBundle) {}
 
+  /** Read-only snapshot of the most recent Drive watch cycle for UI diagnostics. */
+  public record WatcherDiagnostics(
+      Path codeDir,
+      long lastPollEpochMs,
+      ActionType lastAction,
+      String lastSummary,
+      int packageCount,
+      int configCsvCount) {}
+
   @FunctionalInterface
   public interface NotificationSink {
     void notify(String level, String title, String message);
@@ -142,6 +151,7 @@ public final class DriveWatcher {
   private Consumer<StagedChange> stagedChangeListener = ignored -> {};
   private long verifyTimeoutMs = PostRestartVerifier.DEFAULT_TIMEOUT_MS;
   private long verifyPollIntervalMs = PostRestartVerifier.DEFAULT_POLL_INTERVAL_MS;
+  private volatile WatcherDiagnostics lastDiagnostics;
 
   public DriveWatcher(
       Path codeDir,
@@ -206,10 +216,26 @@ public final class DriveWatcher {
             transferBusyCallback);
     this.store =
         new DriveWatcherStateStore(resolvedStateDir.resolve(STATE_FILE_NAME), this.notifications);
+    this.lastDiagnostics =
+        new WatcherDiagnostics(codeDir, 0L, ActionType.NONE, "Not checked yet", 0, 0);
   }
 
   public Path stateFile() {
     return store.stateFile();
+  }
+
+  public Path codeDir() {
+    return codeDir;
+  }
+
+  public WatcherDiagnostics diagnostics() {
+    return lastDiagnostics;
+  }
+
+  /** Resets unreachable backoff and runs one immediate watch cycle for user-triggered checks. */
+  public synchronized PollOutcome pollOnceClearingBackoff(long nowMs) throws IOException {
+    applyStep.resetUnreachableBackoff();
+    return pollOnce(nowMs);
   }
 
   public synchronized ApplyMode applyMode() {
@@ -291,34 +317,42 @@ public final class DriveWatcher {
     reconcileUnverifiedDeploys(nowMs);
     if (codeDir == null || !Files.isDirectory(codeDir)) {
       clearStagedChange();
-      return new PollOutcome(ActionType.NONE, "codeDir absent", null);
+      return recordPoll(
+          nowMs, new PollOutcome(ActionType.NONE, "Watched code/ folder not found", null), 0, 0);
     }
+    Path configsDir = codeDir.resolve("configs");
+    int pkgCount = countFluxPkgFiles(codeDir);
+    int csvCount = countCsvFiles(configsDir);
     if (hasPartialSyncMarkers(codeDir)) {
       pendingPackageHash = null;
       stablePackagePolls = 0;
       pendingConfigsHash = null;
       stableConfigsPolls = 0;
       clearStagedChange();
-      return new PollOutcome(
-          ActionType.NONE, "Waiting for code/ sync to finish (partial file present)", null);
+      return recordPoll(
+          nowMs,
+          new PollOutcome(
+              ActionType.NONE, "Waiting for code/ sync to finish (partial file present)", null),
+          pkgCount,
+          csvCount);
     }
 
     String platform = robot.controllerPlatform();
     Path latestPkg = findNewestFluxPkg(codeDir, platform);
-    Path configsDir = codeDir.resolve("configs");
     boolean configsPartial = hasPartialSyncMarkers(configsDir);
-    boolean hasConfigs =
-        !configsPartial && Files.isDirectory(configsDir) && hasAnyCsvFile(configsDir);
+    boolean hasConfigs = !configsPartial && csvCount > 0;
 
     if (latestPkg != null || hasConfigs || configsPartial) {
       emptyCodeNotified = false;
     }
 
+    String skippedNote = null;
     if (latestPkg != null) {
       PollOutcome pkgOutcome = processPackageDrop(latestPkg, platform, hasConfigs, nowMs);
       if (pkgOutcome != null) {
-        return pkgOutcome;
+        return recordPoll(nowMs, pkgOutcome, pkgCount, csvCount);
       }
+      skippedNote = "Package " + latestPkg.getFileName() + " already applied or rejected";
     }
 
     if (configsPartial) {
@@ -327,15 +361,29 @@ public final class DriveWatcher {
       if (stagedChange != null && stagedChange.kind() == ChangeKind.CONFIGS) {
         clearStagedChange();
       }
-      return new PollOutcome(
-          ActionType.NONE, "Waiting for code/configs/ sync to finish (partial file present)", null);
+      return recordPoll(
+          nowMs,
+          new PollOutcome(
+              ActionType.NONE,
+              "Waiting for code/configs/ sync to finish (partial file present)",
+              null),
+          pkgCount,
+          csvCount);
     }
 
     if (hasConfigs) {
       PollOutcome cfgOutcome = processConfigsDrop(configsDir, platform, nowMs);
       if (cfgOutcome != null) {
-        return cfgOutcome;
+        return recordPoll(nowMs, cfgOutcome, pkgCount, csvCount);
       }
+      skippedNote =
+          stableConfigsPolls > 0 && stableConfigsPolls < REQUIRED_STABLE_POLLS
+              ? "Stabilizing code/configs/ ("
+                  + stableConfigsPolls
+                  + "/"
+                  + REQUIRED_STABLE_POLLS
+                  + " polls)"
+              : "code/configs/ already applied or rejected";
     }
 
     if (latestPkg == null && !hasConfigs) {
@@ -352,11 +400,31 @@ public final class DriveWatcher {
             "code/ is empty — no automatic restore will run. Use Restore STABLE if you want to"
                 + " roll back.");
       }
-      return new PollOutcome(ActionType.NONE, "code/ is empty — no automatic restore", null);
+      return recordPoll(
+          nowMs,
+          new PollOutcome(ActionType.NONE, "code/ is empty — no automatic restore", null),
+          pkgCount,
+          csvCount);
     }
 
     clearStagedChange();
-    return new PollOutcome(ActionType.NONE, "Idle", null);
+    return recordPoll(
+        nowMs,
+        new PollOutcome(ActionType.NONE, skippedNote != null ? skippedNote : "Idle", null),
+        pkgCount,
+        csvCount);
+  }
+
+  private PollOutcome recordPoll(long nowMs, PollOutcome outcome, int pkgCount, int csvCount) {
+    lastDiagnostics =
+        new WatcherDiagnostics(
+            codeDir,
+            nowMs,
+            outcome.action(),
+            outcome.summary() != null ? outcome.summary() : "Idle",
+            pkgCount,
+            csvCount);
+    return outcome;
   }
 
   /**
@@ -1305,9 +1373,36 @@ public final class DriveWatcher {
   }
 
   private static boolean hasAnyCsvFile(Path dir) throws IOException {
+    return countCsvFiles(dir) > 0;
+  }
+
+  private static int countCsvFiles(Path dir) throws IOException {
+    if (dir == null || !Files.isDirectory(dir)) {
+      return 0;
+    }
     try (Stream<Path> s = Files.list(dir)) {
-      return s.filter(Files::isRegularFile)
-          .anyMatch(p -> p.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".csv"));
+      return (int)
+          s.filter(Files::isRegularFile)
+              .filter(p -> p.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".csv"))
+              .count();
+    }
+  }
+
+  private static int countFluxPkgFiles(Path dir) throws IOException {
+    if (dir == null || !Files.isDirectory(dir)) {
+      return 0;
+    }
+    try (Stream<Path> s = Files.list(dir)) {
+      return (int)
+          s.filter(Files::isRegularFile)
+              .filter(p -> {
+                String n = p.getFileName().toString().toLowerCase(Locale.ROOT);
+                return !n.startsWith(".")
+                    && !n.endsWith(".part")
+                    && !n.endsWith(".tmp")
+                    && n.endsWith("fluxpkg.zip");
+              })
+              .count();
     }
   }
 

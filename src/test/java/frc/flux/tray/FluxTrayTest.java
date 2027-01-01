@@ -198,6 +198,7 @@ public final class FluxTrayTest {
               TraySetupAndLaptopTest::testReview13FullInitializationAndDiagnostics,
               TraySetupAndLaptopTest::testGetReadyRepairPlanGates,
               TraySetupAndLaptopTest::testSessionNotesWizardProgressAndBatchedL1L2,
+              TrayP0UsabilityTest::testBlocksSessionUpdatesDiagnosticsIncrementalPullAndAsyncAudio,
               TraySetupAndLaptopTest::testCuj1aGetReadyAndCuj1bInitRepairContracts);
       int ran = 0;
       for (RunnableTest suite : suites) {

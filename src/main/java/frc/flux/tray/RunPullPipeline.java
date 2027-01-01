@@ -310,7 +310,7 @@ public final class RunPullPipeline {
               existingSpoolDirs, runStageDir, audioEnableMs, audioDisableMs, true);
       audioEnableMs = drained.enableMs();
       audioDisableMs = drained.disableMs();
-      recordAudioReceipt(draft, runStageDir);
+      recordAudioReceipt(draft, runStageDir, receiptKind, audioEnableMs);
 
       if (!toDownload.isEmpty()) {
         try {
@@ -2029,6 +2029,14 @@ public final class RunPullPipeline {
   }
 
   private void recordAudioReceipt(RunReceiptStore.ReceiptDraft draft, Path runStageDir) {
+    recordAudioReceipt(draft, runStageDir, "", 1L);
+  }
+
+  private void recordAudioReceipt(
+      RunReceiptStore.ReceiptDraft draft,
+      Path runStageDir,
+      String receiptKind,
+      long audioEnableMs) {
     if (draft == null) {
       return;
     }
@@ -2040,6 +2048,9 @@ public final class RunPullPipeline {
             "mentor-audio.wav (" + (Files.size(wav) / 1024L) + " KB)");
       } else if (!audioRecorder.isMicAvailable()) {
         draft.audio(RunReceiptStore.ArtifactState.SKIPPED, "No microphone attached");
+      } else if ("MANUAL_PULL".equals(receiptKind) && audioEnableMs <= 0L) {
+        draft.audio(
+            RunReceiptStore.ArtifactState.SKIPPED, "No active run recording during manual pull");
       } else {
         draft.audio(RunReceiptStore.ArtifactState.MISSING, "No audio samples recorded");
       }

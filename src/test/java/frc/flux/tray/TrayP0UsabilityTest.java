@@ -31,6 +31,7 @@ import frc.flux.tray.TrayController.TrayStatus;
 import frc.lib.fluxfig.FluxContracts;
 import frc.lib.fluxfig.FluxContracts.PackageManifest;
 import java.io.IOException;
+import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -52,6 +53,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
+import javax.sound.sampled.TargetDataLine;
 
 /** Headless verification for M6.4 usability P0 contracts ({@code TRAY-UX-01}–{@code 05}). */
 final class TrayP0UsabilityTest {
@@ -1388,6 +1390,212 @@ final class TrayP0UsabilityTest {
       }
       assertTrue(threw, "Publish into regular file fails loudly");
       assertEquals(1, failPipe.countPendingFmsRuns(blockedTarget), "Run remains pending");
+    }
+  }
+
+  static void testBlocksSessionUpdatesDiagnosticsIncrementalPullAndAsyncAudio() throws Exception {
+    Path temp = createTempDir("fluxtray-blocks-fixes-");
+
+    assertEquals(
+        TrayLabels.WINDOW_ROBOT_TITLE,
+        RobotStatusWindow.formatWindowTitle(temp.resolve("FLUX-10413-Hub")),
+        "Default FLUX-10413-Hub keeps standard Robot window title");
+    String isoTitle =
+        RobotStatusWindow.formatWindowTitle(temp.resolve("Rehearsal-2824d28").resolve("hub"));
+    assertTrue(
+        isoTitle.contains("[Hub: Rehearsal-2824d28/hub]"),
+        "Non-default hub displays parent/name badge: " + isoTitle);
+
+    // Windows DirectSound reports isActive()==false until first read; abort only on mid-stream
+    // drop after audio frames have started arriving.
+    AtomicBoolean lineActive = new AtomicBoolean(false);
+    AtomicBoolean lineClosed = new AtomicBoolean(false);
+    AtomicInteger readCalls = new AtomicInteger(0);
+    TargetDataLine asyncStartLine =
+        (TargetDataLine)
+            Proxy.newProxyInstance(
+                TargetDataLine.class.getClassLoader(),
+                new Class<?>[] {TargetDataLine.class},
+                (proxy, method, args) -> {
+                  return switch (method.getName()) {
+                    case "read" -> {
+                      int call = readCalls.incrementAndGet();
+                      byte[] buf = (byte[]) args[0];
+                      int off = (Integer) args[1];
+                      int len = (Integer) args[2];
+                      if (call <= 2) {
+                        lineActive.set(true);
+                        int n = Math.min(len, 1024);
+                        for (int i = 0; i < n; i++) {
+                          buf[off + i] = (byte) ((i + call) & 0x7F);
+                        }
+                        yield n;
+                      }
+                      lineActive.set(false);
+                      yield 0;
+                    }
+                    case "isOpen" -> !lineClosed.get();
+                    case "isActive" -> lineActive.get() && !lineClosed.get();
+                    case "close" -> {
+                      lineClosed.set(true);
+                      yield null;
+                    }
+                    case "stop", "start", "flush", "drain", "open" -> null;
+                    case "available", "getBufferSize", "getFramePosition" -> 0;
+                    case "getLongFramePosition", "getMicrosecondPosition" -> 0L;
+                    case "getLevel" -> 0.0f;
+                    case "isRunning" -> !lineClosed.get();
+                    default -> null;
+                  };
+                });
+
+    AtomicLong clock = new AtomicLong(Instant.parse("2027-01-02T14:00:00Z").toEpochMilli());
+    try (MultiMicAudioRecorder asyncAudio =
+        new MultiMicAudioRecorder(
+            fmt -> MultiMicAudioRecorder.wrapTargetDataLine(asyncStartLine), clock::get)) {
+      asyncAudio.onRobotStateChanged(true, clock.get());
+      long waitStart = System.currentTimeMillis();
+      while (asyncAudio.isCaptureThreadAlive()
+          && (System.currentTimeMillis() - waitStart) < 2_000L) {
+        Thread.sleep(15L);
+      }
+      assertTrue(
+          !asyncAudio.isCaptureThreadAlive(),
+          "Capture thread aborts after mid-stream isActive() drop");
+      Path outDir = temp.resolve("async-audio-out");
+      Path wav = asyncAudio.flushAudioFile(outDir);
+      assertTrue(
+          Files.size(wav) == 44L + 2048L,
+          "Async-start TargetDataLine captured 2048 PCM bytes (got " + Files.size(wav) + ")");
+    }
+
+    Path hubDir = temp.resolve("FLUX-10413-Hub");
+    Path codeDir = hubDir.resolve("code");
+    Path cfgDrop = createSampleFluxFigConfigs(codeDir.resolve("configs"), "Drivetrain", 60.0);
+    assertTrue(Files.isRegularFile(cfgDrop.resolve("parameters.csv")), "Configs seeded");
+    Path logsDir = hubDir.resolve("logs");
+    Path dsDir = temp.resolve("dslogs");
+    Files.createDirectories(logsDir);
+    Files.createDirectories(dsDir);
+    Path stateDir = temp.resolve("state");
+
+    MockRobotServer server = new MockRobotServer(temp.resolve("robot"), "roborio-2026");
+    server.seedSimulatedMatchLogs("2027-01-02_14-00-00", "CHASSIS_3", configShaOf(cfgDrop));
+    RobotSafetyLockout lockout = new RobotSafetyLockout();
+    RobotFileOps robot = server.fileOps(lockout, clock::get);
+    PackageDeployer deployer = new PackageDeployer(lockout, "test-lap", clock::get);
+    try (MultiMicAudioRecorder idleMic =
+            new MultiMicAudioRecorder(
+                fmt ->
+                    new MultiMicAudioRecorder.PcmCapturePort() {
+                      @Override
+                      public int read(byte[] b, int o, int l) {
+                        return 0;
+                      }
+
+                      @Override
+                      public void close() {}
+                    },
+                clock::get);
+        TrayController ctrl =
+            new TrayController(
+                robot,
+                deployer,
+                new RunPullPipeline(hubDir, stateDir, lockout, idleMic, clock::get, UTC, null),
+                idleMic,
+                lockout,
+                dsDir,
+                logsDir,
+                temp.resolve("tray.log"),
+                clock::get,
+                (l, t, m) -> {},
+                null)) {
+      DriveWatcher watcher =
+          new DriveWatcher(
+              codeDir,
+              logsDir,
+              dsDir,
+              robot,
+              deployer,
+              ctrl.pullPipeline(),
+              lockout,
+              ctrl::recordBackgroundAlert,
+              stateDir,
+              DriveWatcher.DEFAULT_EMPTY_CODE_ROLLBACK_DELAY_MS,
+              ctrl::setBusySyncing);
+      ctrl.setDriveWatcher(watcher);
+      ctrl.onNt4StateUpdate(false, false, "127.0.0.1", clock.get());
+
+      // Paused state explicitly surfaced in Updates summary.
+      ctrl.setAutoDeployPaused(true);
+      ctrl.submitManualDriveCheckNow().get(5, TimeUnit.SECONDS);
+      String pausedSummary =
+          RobotStatusWindow.formatRobotUpdatesSummary(
+              ctrl.liveStatusSnapshot(clock.get()), clock.get());
+      assertTrue(
+          pausedSummary.contains("Watched folder: " + codeDir)
+              && pausedSummary.contains("Update checking is paused"),
+          "Updates summary surfaces watched path and pause reason: " + pausedSummary);
+
+      // Unpause + 2 manual checks stage code/configs/ and report CSV count.
+      ctrl.setAutoDeployPaused(false);
+      ctrl.submitManualDriveCheckNow().get(5, TimeUnit.SECONDS);
+      String stabSummary =
+          RobotStatusWindow.formatRobotUpdatesSummary(
+              ctrl.liveStatusSnapshot(clock.get()), clock.get());
+      assertTrue(
+          stabSummary.contains("Stabilizing code/configs/ (1/2")
+              && stabSummary.contains("config CSV(s)"),
+          "First check surfaces stabilizing progress and CSV count: " + stabSummary);
+      clock.addAndGet(1_000L);
+      ctrl.submitManualDriveCheckNow().get(5, TimeUnit.SECONDS);
+      LiveStatusSnapshot stagedSnap = ctrl.liveStatusSnapshot(clock.get());
+      assertTrue(stagedSnap.stagedChange() != null, "Second Check Drive Now stages code/configs/");
+      String stagedSummary = RobotStatusWindow.formatRobotUpdatesSummary(stagedSnap, clock.get());
+      assertTrue(
+          stagedSummary.contains("Hub folder: " + hubDir)
+              && stagedSummary.contains("Staged Update Waiting for Confirmation"),
+          "Staged summary includes hub folder and preview: " + stagedSummary);
+
+      // First manual pull downloads seeded log; audio stays SKIPPED (not false Incomplete 5/6).
+      clock.addAndGet(1_000L);
+      ctrl.submitManualPull().get(5, TimeUnit.SECONDS);
+      RunReceipt firstRec = ctrl.receiptStore().latestReceipt().orElseThrow();
+      assertEquals(
+          ArtifactState.SKIPPED,
+          firstRec.audio().state(),
+          "Manual pull with no active recording marks audio SKIPPED (not MISSING)");
+      assertEquals(
+          0,
+          ctrl.receiptStore().listAttentionReceipts().size(),
+          "Manual pull produces zero false Incomplete attention receipts");
+      Path firstZip = logsDir.resolve(firstRec.zipFileName());
+      assertTrue(
+          listZipEntries(firstZip).stream().anyMatch(n -> n.endsWith("2027-01-02_14-00-00.wpilog")),
+          "First manual pull includes initial .wpilog");
+
+      // Second manual pull (incremental) skips already-synced log and only pulls new log.
+      server.seedSimulatedMatchLogs("2027-01-02_14-05-00", "CHASSIS_3", configShaOf(cfgDrop));
+      clock.addAndGet(2_000L);
+      ctrl.submitManualPull().get(5, TimeUnit.SECONDS);
+      RunReceipt secondRec = ctrl.receiptStore().latestReceipt().orElseThrow();
+      Set<String> incEntries = listZipEntries(logsDir.resolve(secondRec.zipFileName()));
+      assertTrue(
+          incEntries.stream().anyMatch(n -> n.endsWith("2027-01-02_14-05-00.wpilog")),
+          "Incremental manual pull includes new .wpilog");
+      assertTrue(
+          incEntries.stream().noneMatch(n -> n.endsWith("2027-01-02_14-00-00.wpilog")),
+          "Incremental manual pull skips already-synced .wpilog: " + incEntries);
+
+      // Explicit Full Pull downloads both historical logs.
+      clock.addAndGet(2_000L);
+      ctrl.submitManualFullPull().get(5, TimeUnit.SECONDS);
+      RunReceipt fullRec = ctrl.receiptStore().latestReceipt().orElseThrow();
+      Set<String> fullEntries = listZipEntries(logsDir.resolve(fullRec.zipFileName()));
+      assertTrue(
+          fullEntries.stream().anyMatch(n -> n.endsWith("2027-01-02_14-00-00.wpilog"))
+              && fullEntries.stream().anyMatch(n -> n.endsWith("2027-01-02_14-05-00.wpilog")),
+          "Pull All Logs (Full) re-downloads all historical .wpilog files: " + fullEntries);
     }
   }
 

@@ -85,6 +85,7 @@ final class RobotStatusWindow {
   private final JButton stageLaptopUpdateBtn = new JButton(TrayLabels.BTN_DOWNLOAD_STAGE);
   private final JButton installLaptopUpdateBtn = new JButton(TrayLabels.BTN_INSTALL_RESTART);
   private final JButton recoverLaptopBackupBtn = new JButton(TrayLabels.BTN_RECOVER_BACKUP);
+  private final JButton checkDriveNowBtn = new JButton(TrayLabels.BTN_CHECK_DRIVE_NOW);
   private final JButton applyStagedBtn = new JButton(TrayLabels.ITEM_REVIEW_STAGED_UPDATE);
   private final JButton dismissStagedBtn = new JButton(TrayLabels.BTN_DISMISS_STAGED);
   private final JButton openArchiveBtn = new JButton(TrayLabels.BTN_OPEN_ARCHIVE);
@@ -128,7 +129,7 @@ final class RobotStatusWindow {
     this.onOpenSetup = onOpenSetup;
     this.onCheckLaptop = onCheckLaptop;
 
-    frame = new JFrame(TrayLabels.WINDOW_ROBOT_TITLE);
+    frame = new JFrame(formatWindowTitle(controller.hubDir()));
     frame.setDefaultCloseOperation(WindowConstants.HIDE_ON_CLOSE);
     frame.setAutoRequestFocus(false);
     frame.setLayout(new BorderLayout(8, 8));
@@ -304,6 +305,7 @@ final class RobotStatusWindow {
     robotUpdatePanel.setBorder(BorderFactory.createTitledBorder(TrayLabels.SECTION_UPDATES_ROBOT));
     robotUpdatePanel.add(new JScrollPane(updatesArea), BorderLayout.CENTER);
     JPanel updateBtns = new JPanel(new FlowLayout(FlowLayout.LEFT));
+    checkDriveNowBtn.addActionListener(e -> controller.submitManualDriveCheckNow());
     applyStagedBtn.setEnabled(false);
     dismissStagedBtn.setEnabled(false);
     applyStagedBtn.addActionListener(e -> {
@@ -321,6 +323,7 @@ final class RobotStatusWindow {
         controller.dismissStagedChange(sc.contentHash());
       }
     });
+    updateBtns.add(checkDriveNowBtn);
     updateBtns.add(applyStagedBtn);
     updateBtns.add(dismissStagedBtn);
     robotUpdatePanel.add(updateBtns, BorderLayout.SOUTH);
@@ -483,26 +486,10 @@ final class RobotStatusWindow {
     recoverLaptopBackupBtn.setEnabled(luv.canRecoverBackupNow());
 
     currentStaged = snap.stagedChange();
+    checkDriveNowBtn.setEnabled(!driving);
     applyStagedBtn.setEnabled(currentStaged != null);
     dismissStagedBtn.setEnabled(currentStaged != null);
-    StringBuilder ub = new StringBuilder();
-    ub.append("Update mode: ")
-        .append(
-            snap.applyMode() == DriveWatcher.ApplyMode.SUPERVISED_AUTO
-                ? "Supervised Auto-Apply (explicit practice opt-in)"
-                : "Stage & Confirm (default)")
-        .append(snap.autoDeployPaused() ? " [PAUSED]" : "")
-        .append('\n');
-    ub.append("Pending FMS matches: ").append(snap.pendingFmsCount()).append("\n\n");
-    if (currentStaged != null) {
-      ub.append("Staged Update Waiting for Confirmation\n--------------------------------------\n")
-          .append(currentStaged.formatPreview());
-    } else {
-      ub.append(
-          "No staged update waiting. Empty or partially synced folders never auto-apply or"
-              + " auto-restore.\n");
-    }
-    setTextIfChanged(updatesArea, ub.toString());
+    setTextIfChanged(updatesArea, formatRobotUpdatesSummary(snap, System.currentTimeMillis()));
 
     StringBuilder ab = new StringBuilder();
     ZoneId zone = ZoneId.systemDefault();
@@ -536,6 +523,71 @@ final class RobotStatusWindow {
     }
     attemptsArea.setText(ab.toString());
     attemptsArea.setCaretPosition(0);
+  }
+
+  static String formatWindowTitle(Path hubDir) {
+    if (hubDir == null || hubDir.getFileName() == null) {
+      return TrayLabels.WINDOW_ROBOT_TITLE;
+    }
+    String name = hubDir.getFileName().toString();
+    if (RunPullPipeline.DEFAULT_HUB_DIR_NAME.equalsIgnoreCase(name)) {
+      return TrayLabels.WINDOW_ROBOT_TITLE;
+    }
+    Path parent = hubDir.getParent();
+    String label =
+        parent != null && parent.getFileName() != null
+            ? parent.getFileName().toString() + "/" + name
+            : name;
+    return TrayLabels.WINDOW_ROBOT_TITLE + " [Hub: " + label + "]";
+  }
+
+  static String formatRobotUpdatesSummary(LiveStatusSnapshot snap, long nowMs) {
+    StringBuilder ub = new StringBuilder();
+    if (snap.hubDir() != null) {
+      ub.append("Hub folder: ").append(snap.hubDir()).append('\n');
+    }
+    DriveWatcher.WatcherDiagnostics diag = snap.driveDiagnostics();
+    if (diag != null && diag.codeDir() != null) {
+      ub.append("Watched folder: ")
+          .append(diag.codeDir())
+          .append(" (")
+          .append(diag.packageCount())
+          .append(" package(s), ")
+          .append(diag.configCsvCount())
+          .append(" config CSV(s))\n");
+    }
+    ub.append("Update mode: ")
+        .append(
+            snap.applyMode() == DriveWatcher.ApplyMode.SUPERVISED_AUTO
+                ? "Supervised Auto-Apply (explicit practice opt-in)"
+                : "Stage & Confirm (default)")
+        .append(snap.autoDeployPaused() ? " [PAUSED]" : "")
+        .append('\n');
+    String note = snap.drivePollStatusNote();
+    if (note != null && !note.isBlank()) {
+      ub.append("Check status: ").append(note).append('\n');
+    } else if (diag != null) {
+      String ageText =
+          diag.lastPollEpochMs() > 0L
+              ? Math.max(0L, (nowMs - diag.lastPollEpochMs()) / 1_000L) + " s ago"
+              : "Not checked yet";
+      ub.append("Last check: ")
+          .append(ageText)
+          .append(" — ")
+          .append(diag.lastSummary())
+          .append('\n');
+    }
+    ub.append("Pending FMS matches: ").append(snap.pendingFmsCount()).append("\n\n");
+    StagedChange staged = snap.stagedChange();
+    if (staged != null) {
+      ub.append("Staged Update Waiting for Confirmation\n--------------------------------------\n")
+          .append(staged.formatPreview());
+    } else {
+      ub.append(
+          "No staged update waiting. Empty or partially synced folders never auto-apply or"
+              + " auto-restore.\n");
+    }
+    return ub.toString();
   }
 
   static String computeNextAction(LiveStatusSnapshot snap) {

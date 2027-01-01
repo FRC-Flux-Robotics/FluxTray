@@ -2163,6 +2163,11 @@ try {
         $shortcut.WorkingDirectory = $InstallDir
         $shortcut.Description = "FLUX 10413 Driver Station Tray Agent"
         $shortcut.Save()
+        if (-not $isIsolatedLayout) {
+          Get-ChildItem -LiteralPath $startupDir -Filter "FluxTray*.lnk" -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne "FluxTray 10413.lnk" } | ForEach-Object {
+            try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue } catch { }
+          }
+        }
         Add-CheckResult "startup_shortcut" "REQUIRED" "PASS" "Startup Shortcut" "Ready ($shortcutPath -> $javawExe)." "" (-not $javaOk)
       } catch {
         Add-CheckResult "startup_shortcut" "REQUIRED" "FAIL" "Startup Shortcut" "Could not create shortcut ($($_.Exception.Message))." "Check write permissions to shell:startup and retry." $false
@@ -2843,7 +2848,7 @@ try {
   } catch { }
 
   $pendingChecksDir = Join-Path $StateDir "laptop-checks-pending"
-  $verdictTag = if ($reqFail -gt 0) { "FAIL" } elseif ($optWarn -gt 0) { "WARN" } else { "PASS" }
+  $verdictTag = if ($reqFail -gt 0) { "FAIL" } else { "PASS" }
   $utcStamp = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
   $shortRunId = $attemptId.Substring([Math]::Max(0, $attemptId.Length - 8))
   $baseName = "{0}_{1}_{2}" -f $utcStamp, $verdictTag, $shortRunId
