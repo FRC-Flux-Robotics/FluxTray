@@ -171,12 +171,28 @@ public final class RobotFileOps {
    * while still blocking any live or stale {@code ENABLED}/{@code FMS} robot.
    */
   public RobotFileOps forRecoveryRestore() {
-    if (heartbeatGuard.isRecoveryRestore()) {
+    if (heartbeatGuard.isRecoveryRestore() && !heartbeatGuard.isRequireLiveSignal()) {
       return this;
     }
     return new RobotFileOps(
         transport,
         heartbeatGuard.withRecoveryRestore(),
+        createdRemoteDirs,
+        transferProgressListener);
+  }
+
+  /**
+   * Returns a strict view requiring a live, fresh {@code DISABLED} heartbeat from a running robot
+   * JVM before any remote transfer or mutation (used for Initialize/Repair without mentor
+   * blank-controller commissioning).
+   */
+  public RobotFileOps withStrictLiveSafetySignal() {
+    if (heartbeatGuard.isRequireLiveSignal()) {
+      return this;
+    }
+    return new RobotFileOps(
+        transport,
+        heartbeatGuard.withStrictLiveSignal(),
         createdRemoteDirs,
         transferProgressListener);
   }
@@ -236,6 +252,10 @@ public final class RobotFileOps {
     return transport.isReachable();
   }
 
+  public boolean isReachable(Duration timeout) {
+    return transport.isReachable(timeout);
+  }
+
   public String activeHost() {
     return transport.activeHost();
   }
@@ -246,6 +266,19 @@ public final class RobotFileOps {
 
   public void preferHost(String host) {
     transport.preferHost(host);
+  }
+
+  /** Pins transport calls to the first reachable candidate host within {@code timeout}. */
+  public boolean pinDiscoveredHost(Duration timeout) {
+    return transport.pinDiscoveredHost(timeout);
+  }
+
+  public void pinHost(String host) {
+    transport.pinHost(host);
+  }
+
+  public void unpinHost() {
+    transport.unpinHost();
   }
 
   public boolean isAllowMissingHeartbeat() {

@@ -738,6 +738,12 @@ final class TrayMenuActionsTest {
           public void installKeyInteractively(
               String host, String user, String remoteHomeDir, String publicKeyLine) {}
         };
+    RobotSetupStateStore bootStore =
+        new RobotSetupStateStore(temp.resolve("state"), System::currentTimeMillis);
+    bootStore.recordMentorHardwareClearance(
+        "CHASSIS_3", "025CDDCC", true, "Test clearance", "mentor");
+    RobotSetupStateStore.SetupGuardPolicy approvedPolicy =
+        RobotSetupStateStore.SetupGuardPolicy.strict(bootStore, true, false, false);
     RobotBootstrapper bootstrapper = new RobotBootstrapper(stubKeys, 500L, 50L);
     List<String> lines = new ArrayList<>();
     RobotBootstrapper.BootstrapResult res =
@@ -749,7 +755,13 @@ final class TrayMenuActionsTest {
             false,
             stableZip,
             false,
-            lines::add);
+            RobotSetupStateStore.SetupMode.FULL_STABLE,
+            false,
+            "025CDDCC",
+            null,
+            lines::add,
+            null,
+            approvedPolicy);
     assertEquals("025CDDCC", res.hardwareSerial(), "Hardware serial captured");
     assertTrue(lines.stream().anyMatch(l -> l.startsWith("[1/6]")), "Step 1/6 emitted");
     assertTrue(lines.stream().anyMatch(l -> l.startsWith("[2/6]")), "Step 2/6 emitted");
@@ -760,7 +772,20 @@ final class TrayMenuActionsTest {
 
     List<String> noPkgLines = new ArrayList<>();
     bootstrapper.bootstrap(
-        "CHASSIS_3", ops, deployer, temp.resolve("id_ed25519"), true, null, false, noPkgLines::add);
+        "CHASSIS_3",
+        ops,
+        deployer,
+        temp.resolve("id_ed25519"),
+        true,
+        null,
+        false,
+        RobotSetupStateStore.SetupMode.IDENTITY_ONLY,
+        false,
+        "025CDDCC",
+        null,
+        noPkgLines::add,
+        null,
+        approvedPolicy);
     assertTrue(noPkgLines.stream().anyMatch(l -> l.startsWith("[1/5]")), "Step 1/5 emitted");
     assertTrue(noPkgLines.stream().anyMatch(l -> l.startsWith("[5/5]")), "Step 5/5 emitted");
   }

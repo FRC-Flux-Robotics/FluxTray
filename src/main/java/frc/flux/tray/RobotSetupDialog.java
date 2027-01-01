@@ -73,6 +73,8 @@ final class RobotSetupDialog {
 
   private static final Color COLOR_GREEN_BG = new Color(0xDC, 0xFC, 0xE7);
   private static final Color COLOR_GREEN_FG = new Color(0x16, 0x65, 0x34);
+  private static final Color COLOR_INFO_BG = new Color(0xE0, 0xF2, 0xFE);
+  private static final Color COLOR_INFO_FG = new Color(0x07, 0x59, 0x85);
   private static final Color COLOR_AMBER_BG = new Color(0xFE, 0xF3, 0xC7);
   private static final Color COLOR_AMBER_FG = new Color(0x92, 0x40, 0x0E);
   private static final Color COLOR_RED_BG = new Color(0xFE, 0xE2, 0xE2);
@@ -84,6 +86,7 @@ final class RobotSetupDialog {
   private final Path browseDir;
   private final Consumer<Boolean> setAutoDeployPausedUi;
   private final DriveWatcher.NotificationSink notify;
+  private final Runnable onRunGetReady;
 
   private final JFrame frame;
   private final JLabel stepTitleLabel = new JLabel(STEP_TITLES[0]);
@@ -109,6 +112,10 @@ final class RobotSetupDialog {
           "Identity & SSH key only (mentor/advanced — no STABLE install or restore copy)");
   private final JCheckBox allowReplacementCheck =
       new JCheckBox("Supervised controller replacement (mentor — allow new/unregistered serial)");
+  private final JCheckBox mentorCommissioningCheck =
+      new JCheckBox(
+          "Blank controller commissioning (mentor only — allows absent safety signal on first"
+              + " setup)");
   private final JButton refreshSavedBtn = new JButton(TrayLabels.BTN_REFRESH_SAVED);
   private final JButton startFreshBtn = new JButton(TrayLabels.BTN_START_FRESH);
 
@@ -123,6 +130,7 @@ final class RobotSetupDialog {
   private final JLabel checkBuildVal = new JLabel("—");
   private final JLabel checkRecoveryVal = new JLabel("—");
   private final JLabel checkPkgVal = new JLabel("—");
+  private final JLabel checkHardwareVal = new JLabel("—");
   private final JLabel checkExplainLabel = new JLabel("");
   private final JToggleButton techDetailsToggle = new JToggleButton("Show technical details ▸");
   private final JTextArea probeArea = new JTextArea(10, 62);
@@ -137,6 +145,10 @@ final class RobotSetupDialog {
       new JCheckBox(
           "I confirmed the physical robot label and serial match, and the robot is on blocks /"
               + " Disabled.");
+  private final JCheckBox mentorApprovalCheck =
+      new JCheckBox(
+          "Mentor approval confirmed for controller writes/restarts (software repair cannot clear"
+              + " a hardware hold).");
   private final JProgressBar installProgressBar = new JProgressBar(0, 100);
   private final JLabel installStepLabel = new JLabel("Preparing...");
   private final JLabel installTimingLabel = new JLabel("");
@@ -162,6 +174,7 @@ final class RobotSetupDialog {
   private final JButton nextBtn = new JButton("Next");
   private final JButton consoleBtn = new JButton(TrayLabels.BTN_OPEN_SSH_CONSOLE);
   private final JButton runSetupBtn = new JButton(TrayLabels.BTN_RUN_GUIDED_SETUP);
+  private final JButton runGetReadyBtn = new JButton(TrayLabels.BTN_RUN_GET_READY);
   private final JButton closeBtn = new JButton(TrayLabels.BTN_CANCEL_CLOSE);
 
   private final Timer progressTimer;
@@ -230,6 +243,32 @@ final class RobotSetupDialog {
       String initialAttemptId,
       Consumer<Boolean> setAutoDeployPausedUi,
       DriveWatcher.NotificationSink notify) {
+    this(
+        controller,
+        runningJarPath,
+        stateDir,
+        defaultStablePkg,
+        browseDir,
+        initialRobotId,
+        initialHost,
+        initialAttemptId,
+        setAutoDeployPausedUi,
+        notify,
+        null);
+  }
+
+  RobotSetupDialog(
+      TrayController controller,
+      Path runningJarPath,
+      Path stateDir,
+      Path defaultStablePkg,
+      Path browseDir,
+      String initialRobotId,
+      String initialHost,
+      String initialAttemptId,
+      Consumer<Boolean> setAutoDeployPausedUi,
+      DriveWatcher.NotificationSink notify,
+      Runnable onRunGetReady) {
     this.controller = controller;
     this.runningJarPath = runningJarPath;
     this.stateDir = stateDir;
@@ -238,6 +277,7 @@ final class RobotSetupDialog {
         AttemptJournal.isSafeAttemptId(initialAttemptId) ? initialAttemptId.trim() : "";
     this.setAutoDeployPausedUi = setAutoDeployPausedUi;
     this.notify = notify != null ? notify : (lvl, t, m) -> {};
+    this.onRunGetReady = onRunGetReady;
 
     List<String> ids = new ArrayList<>(FluxContracts.KNOWN_ROBOT_IDS);
     ids.sort(Comparator.naturalOrder());
@@ -422,6 +462,7 @@ final class RobotSetupDialog {
     mentorPanel.add(skipSshCheck);
     mentorPanel.add(identityOnlyCheck);
     mentorPanel.add(allowReplacementCheck);
+    mentorPanel.add(mentorCommissioningCheck);
     JTextArea mentorNotes = new JTextArea(4, 56);
     configureReadOnly(mentorNotes, false);
     StringBuilder mb = new StringBuilder("Explicit mentor-only steps:\n");
@@ -467,6 +508,7 @@ final class RobotSetupDialog {
     addFactRow(facts, 4, "Running build:", checkBuildVal);
     addFactRow(facts, 5, "Recovery copy:", checkRecoveryVal);
     addFactRow(facts, 6, "STABLE package:", checkPkgVal);
+    addFactRow(facts, 7, "Hardware clearance:", checkHardwareVal);
 
     JPanel mid = new JPanel();
     mid.setLayout(new BoxLayout(mid, BoxLayout.Y_AXIS));
@@ -508,6 +550,10 @@ final class RobotSetupDialog {
     confirmTargetCheck.setEnabled(false);
     confirmTargetCheck.setAlignmentX(Component.LEFT_ALIGNMENT);
     confirmPanel.add(confirmTargetCheck);
+    confirmPanel.add(Box.createVerticalStrut(4));
+    mentorApprovalCheck.setEnabled(false);
+    mentorApprovalCheck.setAlignmentX(Component.LEFT_ALIGNMENT);
+    confirmPanel.add(mentorApprovalCheck);
     confirmPanel.add(Box.createVerticalGlue());
 
     JPanel runPanel = new JPanel();
@@ -613,6 +659,12 @@ final class RobotSetupDialog {
     consoleBtn.addActionListener(e -> onOpenConsole());
     runSetupBtn.setEnabled(false);
     runSetupBtn.addActionListener(e -> onRunSetup());
+    runGetReadyBtn.setVisible(false);
+    runGetReadyBtn.addActionListener(e -> {
+      if (this.onRunGetReady != null) {
+        this.onRunGetReady.run();
+      }
+    });
     closeBtn.addActionListener(e -> handleCloseOrCancel());
 
     footer.add(backBtn);
@@ -620,6 +672,7 @@ final class RobotSetupDialog {
     footer.add(nextBtn);
     footer.add(consoleBtn);
     footer.add(runSetupBtn);
+    footer.add(runGetReadyBtn);
     footer.add(closeBtn);
     return footer;
   }
@@ -664,7 +717,9 @@ final class RobotSetupDialog {
       invalidateProbe();
     });
     allowReplacementCheck.addActionListener(e -> invalidateProbe());
+    mentorCommissioningCheck.addActionListener(e -> updateButtonStates());
     confirmTargetCheck.addActionListener(e -> updateButtonStates());
+    mentorApprovalCheck.addActionListener(e -> updateButtonStates());
     refreshSavedBtn.addActionListener(e -> reloadSavedSession(true));
     startFreshBtn.addActionListener(e -> onStartFresh());
   }
@@ -690,6 +745,7 @@ final class RobotSetupDialog {
     lastObservedEffectiveCfg = "";
     lastObservedRecovery = "";
     confirmTargetCheck.setSelected(false);
+    mentorApprovalCheck.setSelected(false);
     probeArea.setText(
         archived.isPresent()
             ? "Archived prior setup session ("
@@ -775,6 +831,7 @@ final class RobotSetupDialog {
     closingHandled = false;
     lastProbe = null;
     confirmTargetCheck.setSelected(false);
+    mentorApprovalCheck.setSelected(false);
     lastObservedEffectiveCfg = "";
     lastObservedRecovery = "";
     reloadSavedSession(true);
@@ -798,6 +855,7 @@ final class RobotSetupDialog {
     if (lastProbe != null) {
       lastProbe = null;
       confirmTargetCheck.setSelected(false);
+      mentorApprovalCheck.setSelected(false);
       updateButtonStates();
     }
   }
@@ -832,6 +890,7 @@ final class RobotSetupDialog {
     }
     setupRunning = true;
     confirmTargetCheck.setSelected(false);
+    mentorApprovalCheck.setSelected(false);
     lastProbe = null;
     checkBadgeLabel.setText("Checking " + host + " (read-only)...");
     styleBadge(checkBadgeLabel, COLOR_AMBER_BG, COLOR_AMBER_FG);
@@ -847,6 +906,7 @@ final class RobotSetupDialog {
     checkBuildVal.setText("—");
     checkRecoveryVal.setText("—");
     checkPkgVal.setText("—");
+    checkHardwareVal.setText("—");
     checkExplainLabel.setText("");
     probeArea.setText("Checking " + host + " against physical label " + robotId + "...\n");
     updateButtonStates();
@@ -912,6 +972,13 @@ final class RobotSetupDialog {
         !res.packageFileName().isBlank()
             ? res.packageFileName() + (res.packageValid() ? " (valid)" : " (invalid)")
             : (identityOnlyCheck.isSelected() ? "None (identity only)" : "Missing"));
+    RobotSetupStateStore.HardwareClearance hw =
+        controller.setupStore().loadHardwareClearance(res.intendedRobotId());
+    boolean hwCleared = hw.isClearedFor(res.intendedRobotId(), res.hardwareSerial());
+    checkHardwareVal.setText(
+        hwCleared
+            ? "Cleared (" + hw.mentorName() + ")"
+            : "Hardware hold (" + hw.status() + " — software repair cannot clear)");
     checkExplainLabel.setText(oneLineReason(res.explanation()));
     probeArea.setText(res.formatPlainSummary());
     probeArea.setCaretPosition(0);
@@ -975,6 +1042,8 @@ final class RobotSetupDialog {
           allowReplacementCheck.isSelected(),
           expectedSerial,
           activeAttemptId,
+          mentorApprovalCheck.isSelected(),
+          mentorCommissioningCheck.isSelected(),
           line ->
               SwingUtilities.invokeLater(() -> {
                 progressArea.append(line + "\n");
@@ -995,7 +1064,9 @@ final class RobotSetupDialog {
                 renderSession(session);
                 populateDoneCard(session);
                 goToStep(3);
-              }));
+              }),
+          null,
+          null);
     } catch (RuntimeException ex) {
       progressTimer.stop();
       setupRunning = false;
@@ -1013,7 +1084,8 @@ final class RobotSetupDialog {
     SessionStatus st = session != null ? session.status() : SessionStatus.FAILED;
     doneBadgeLabel.setText(st.displayLabel());
     if (st == SessionStatus.COMPLETE) {
-      styleBadge(doneBadgeLabel, COLOR_GREEN_BG, COLOR_GREEN_FG);
+      doneBadgeLabel.setText("Setup verified — Run Get Ready next");
+      styleBadge(doneBadgeLabel, COLOR_INFO_BG, COLOR_INFO_FG);
     } else if (st == SessionStatus.IDENTITY_ONLY_COMPLETE
         || st == SessionStatus.COMPLETE_UNVERIFIED) {
       styleBadge(doneBadgeLabel, COLOR_AMBER_BG, COLOR_AMBER_FG);
@@ -1217,6 +1289,7 @@ final class RobotSetupDialog {
     skipSshCheck.setEnabled(!setupRunning);
     identityOnlyCheck.setEnabled(!setupRunning);
     allowReplacementCheck.setEnabled(!setupRunning);
+    mentorCommissioningCheck.setEnabled(!setupRunning);
     startFreshBtn.setEnabled(!setupRunning && lastSession != null);
     refreshSavedBtn.setEnabled(!setupRunning);
 
@@ -1227,12 +1300,21 @@ final class RobotSetupDialog {
     nextBtn.setVisible(currentStep == 1);
     nextBtn.setEnabled(!setupRunning && canProceed);
 
+    boolean needsMentorWriteApproval = lastProbe != null && !lastProbe.alreadyVerifiedStable();
     confirmTargetCheck.setEnabled(!setupRunning && canProceed);
+    mentorApprovalCheck.setVisible(needsMentorWriteApproval);
+    mentorApprovalCheck.setEnabled(!setupRunning && canProceed && needsMentorWriteApproval);
     consoleBtn.setVisible(currentStep == 2 && !setupRunning && needsConsole);
     consoleBtn.setEnabled(!setupRunning && needsConsole && confirmTargetCheck.isSelected());
     runSetupBtn.setVisible(currentStep == 2 && !setupRunning);
     runSetupBtn.setEnabled(
-        !setupRunning && canProceed && !needsConsole && confirmTargetCheck.isSelected());
+        !setupRunning
+            && canProceed
+            && !needsConsole
+            && confirmTargetCheck.isSelected()
+            && (!needsMentorWriteApproval || mentorApprovalCheck.isSelected()));
+    runGetReadyBtn.setVisible(currentStep == 3 && completed && onRunGetReady != null);
+    runGetReadyBtn.setEnabled(!setupRunning && completed && onRunGetReady != null);
 
     closeBtn.setText(
         (currentStep == 3 && completed) ? TrayLabels.BTN_DONE_CLOSE : TrayLabels.BTN_CANCEL_CLOSE);

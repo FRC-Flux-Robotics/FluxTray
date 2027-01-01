@@ -8,16 +8,20 @@ import static frc.flux.tray.FluxTrayTest.createTempDir;
 import static frc.flux.tray.FluxTrayTest.writeMinimalJar;
 
 import frc.flux.tray.AttemptJournal.AttemptResult;
+import frc.flux.tray.RobotSetupStateStore.HardwareClearance;
 import frc.flux.tray.RobotSetupStateStore.SessionStatus;
+import frc.flux.tray.RobotSetupStateStore.SetupGuardPolicy;
 import frc.flux.tray.RobotSetupStateStore.SetupMode;
 import frc.flux.tray.RobotSetupStateStore.SetupSession;
 import frc.flux.tray.RobotSetupStateStore.SetupStep;
 import frc.flux.tray.RobotSetupStateStore.TargetMatchVerdict;
 import frc.flux.tray.RobotSetupStateStore.TargetProbeResult;
+import frc.flux.tray.RobotSetupStateStore.VerifiedBaseline;
 import frc.flux.tray.TrayController.LiveStatusSnapshot;
 import frc.lib.fluxfig.FluxContracts;
 import frc.lib.fluxfig.FluxContracts.PackageManifest;
 import frc.lib.fluxfig.FluxFig;
+import frc.lib.fluxfig.FluxJson;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
@@ -35,6 +39,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 
 /** Headless verification for {@code TRAY-UX-07} and {@code TRAY-UX-08}. */
 final class TraySetupAndLaptopTest {
@@ -477,6 +482,7 @@ final class TraySetupAndLaptopTest {
     RobotBootstrapper bootstrapper = new RobotBootstrapper(stubKeys, 300L, 20L);
     Path dummyKey = temp.resolve("id_ed25519");
 
+    seedClearance(state, "CHASSIS_3", "025CDDCC", clock::get);
     List<String> alerts = new CopyOnWriteArrayList<>();
     try (MultiMicAudioRecorder audio = new MultiMicAudioRecorder(f -> null, clock::get)) {
       RunPullPipeline pipe =
@@ -638,8 +644,17 @@ final class TraySetupAndLaptopTest {
         LiveStatusSnapshot missingSnap = ctrl.liveStatusSnapshot(clock.get());
         assertTrue(missingSnap.missingHeartbeat(), "Missing heartbeat flagged");
         assertTrue(
-            missingSnap.statusGuidance().contains("Initialize Robot"),
-            "Missing-heartbeat guidance points to setup: " + missingSnap.statusGuidance());
+            !missingSnap.statusGuidance().contains("Initialize Robot")
+                && missingSnap.statusGuidance().contains("cable or radio")
+                && missingSnap.statusGuidance().contains("do not reinstall"),
+            "Missing-heartbeat guidance points to connection/mentor check: "
+                + missingSnap.statusGuidance());
+        String missingNext = RobotStatusWindow.computeNextAction(missingSnap);
+        assertTrue(
+            !missingNext.contains("Initialize Robot")
+                && (missingNext.toLowerCase(java.util.Locale.ROOT).contains("cable")
+                    || missingNext.toLowerCase(java.util.Locale.ROOT).contains("mentor")),
+            "RobotStatusWindow missing-heartbeat next action checks cable/mentor: " + missingNext);
 
         assertTrue(!"10.10.41.7".equals(prevHost), "Alternate probe host differs from prevHost");
         TargetProbeResult virgin =
@@ -663,6 +678,12 @@ final class TraySetupAndLaptopTest {
                     false,
                     false,
                     false,
+                    SetupMode.FULL_STABLE,
+                    false,
+                    null,
+                    null,
+                    true,
+                    true,
                     failProgress::add,
                     null,
                     bootstrapper,
@@ -767,6 +788,12 @@ final class TraySetupAndLaptopTest {
                     false,
                     false,
                     false,
+                    SetupMode.FULL_STABLE,
+                    false,
+                    null,
+                    null,
+                    true,
+                    true,
                     progress::add,
                     null,
                     bootstrapper,
@@ -831,6 +858,9 @@ final class TraySetupAndLaptopTest {
                     SetupMode.IDENTITY_ONLY,
                     false,
                     "025CDDCC",
+                    null,
+                    true,
+                    true,
                     null,
                     null,
                     bootstrapper,
@@ -899,6 +929,8 @@ final class TraySetupAndLaptopTest {
         // CLI --bootstrap-roborio helper persists HEARTBEAT_VERIFIED to setup-session.json.
         writeHbOnRestart.set(true);
         Path cliState = temp.resolve("cli-state");
+        SetupGuardPolicy cliPol =
+            seedClearedPolicy(cliState, "CHASSIS_3", "025CDDCC", clock::get, true);
         AttemptJournal.AttemptHandle cliAttempt =
             new AttemptJournal(cliState, clock::get, null, "test")
                 .startAttempt(
@@ -914,12 +946,20 @@ final class TraySetupAndLaptopTest {
                 dummyKey,
                 true,
                 false,
+                SetupMode.FULL_STABLE,
+                false,
+                null,
+                null,
                 robot,
                 deployer,
                 bootstrapper,
                 cliState,
+                hub,
+                logs,
+                ds,
                 cliAttempt,
-                clock::get);
+                clock::get,
+                cliPol);
         assertEquals(0, cliRc, "CLI bootstrap helper succeeds");
         SetupSession cliSaved = new RobotSetupStateStore(cliState, clock::get).load().orElseThrow();
         assertEquals(SessionStatus.COMPLETE, cliSaved.status(), "CLI session marked COMPLETE");
@@ -938,8 +978,13 @@ final class TraySetupAndLaptopTest {
             true,
             null,
             false,
+            SetupMode.IDENTITY_ONLY,
+            false,
+            null,
+            null,
             l -> {},
-            (s, m) -> emitted.add(s));
+            (s, m) -> emitted.add(s),
+            cliPol);
         assertTrue(
             emitted.contains(SetupStep.IDENTITY_WRITTEN)
                 && emitted.contains(SetupStep.RESTARTED)
@@ -1339,6 +1384,7 @@ final class TraySetupAndLaptopTest {
       Path t = temp.resolve("matching");
       Path hub = Files.createDirectories(t.resolve("hub"));
       Path state = Files.createDirectories(t.resolve("state"));
+      seedClearance(state, "CHASSIS_3", "025CDDCC", clock);
       Path logs = Files.createDirectories(hub.resolve("logs"));
       Path ds = Files.createDirectories(t.resolve("ds"));
       MockRobotServer srv = new MockRobotServer(t.resolve("rio"), "roborio-2026");
@@ -1385,6 +1431,9 @@ final class TraySetupAndLaptopTest {
                       SetupMode.FULL_STABLE,
                       false,
                       pre.hardwareSerial(),
+                      null,
+                      true,
+                      false,
                       null,
                       null,
                       boot,
@@ -1507,6 +1556,7 @@ final class TraySetupAndLaptopTest {
 
           // 4) supervisedReplacement: explicit opt-in allows new serial when re-probed.
           srv.setHardwareSerial("01234567");
+          seedClearance(state, "CHASSIS_3", "01234567", clock);
           SetupSession repRun =
               ctrl.submitRunGuidedRobotSetup(
                       "CHASSIS_3",
@@ -1519,6 +1569,9 @@ final class TraySetupAndLaptopTest {
                       true,
                       "01234567",
                       null,
+                      true,
+                      false,
+                      null,
                       null,
                       boot,
                       null)
@@ -1526,6 +1579,7 @@ final class TraySetupAndLaptopTest {
           assertEquals(
               SessionStatus.COMPLETE, repRun.status(), "supervised replacement allowed: " + repRun);
           srv.setHardwareSerial("025CDDCC");
+          seedClearance(state, "CHASSIS_3", "025CDDCC", clock);
 
           // 5) changedLaptop: blocked BEFORE any write or restart.
           new PackageDeployer(lo, "yesterday-laptop", clock).deployPackage(expZip, ops, true);
@@ -1619,6 +1673,9 @@ final class TraySetupAndLaptopTest {
                       false,
                       "025CDDCC",
                       null,
+                      true,
+                      false,
+                      null,
                       null,
                       boot,
                       null)
@@ -1664,6 +1721,7 @@ final class TraySetupAndLaptopTest {
       Path t = temp.resolve("backup-fail");
       Path hub = Files.createDirectories(t.resolve("hub"));
       Path state = Files.createDirectories(t.resolve("state"));
+      seedClearance(state, "CHASSIS_3", "025CDDCC", clock);
       Path logs = Files.createDirectories(hub.resolve("logs"));
       Path ds = Files.createDirectories(t.resolve("ds"));
       MockRobotServer srv = new MockRobotServer(t.resolve("rio"), "roborio-2026");
@@ -1706,6 +1764,12 @@ final class TraySetupAndLaptopTest {
                       true,
                       false,
                       false,
+                      SetupMode.FULL_STABLE,
+                      false,
+                      "025CDDCC",
+                      null,
+                      true,
+                      false,
                       null,
                       null,
                       boot,
@@ -1730,6 +1794,7 @@ final class TraySetupAndLaptopTest {
       Path t = temp.resolve("old-pid");
       Path hub = Files.createDirectories(t.resolve("hub"));
       Path state = Files.createDirectories(t.resolve("state"));
+      seedClearance(state, "CHASSIS_3", "025CDDCC", clock);
       Path logs = Files.createDirectories(hub.resolve("logs"));
       Path ds = Files.createDirectories(t.resolve("ds"));
       MockRobotServer srv = new MockRobotServer(t.resolve("rio"), "roborio-2026");
@@ -1765,6 +1830,12 @@ final class TraySetupAndLaptopTest {
                       stableZip,
                       true,
                       false,
+                      false,
+                      SetupMode.FULL_STABLE,
+                      false,
+                      "025CDDCC",
+                      null,
+                      true,
                       false,
                       null,
                       null,
@@ -1887,9 +1958,28 @@ final class TraySetupAndLaptopTest {
                   "roborio-2026",
                   stableZip.getFileName().toString(),
                   "cli");
+      SetupGuardPolicy deadPol = seedClearedPolicy(state, "CHASSIS_3", "025CDDCC", clock, false);
       int rc =
           FluxTrayMain.executeBootstrapWith(
-              "CHASSIS_3", stableZip, null, true, false, ops, dep, boot, state, att, clock);
+              "CHASSIS_3",
+              stableZip,
+              null,
+              true,
+              false,
+              SetupMode.FULL_STABLE,
+              false,
+              "025CDDCC",
+              null,
+              ops,
+              dep,
+              boot,
+              state,
+              null,
+              null,
+              null,
+              att,
+              clock,
+              deadPol);
       assertEquals(3, rc, "CLI returns 3 when final restart dies");
       SetupSession saved = new RobotSetupStateStore(state, clock).load().orElseThrow();
       assertEquals(SessionStatus.COMPLETE_UNVERIFIED, saved.status(), "dead first restart status");
@@ -1928,6 +2018,8 @@ final class TraySetupAndLaptopTest {
       dep.setStablePromoteVerifyTiming(300L, 15L);
       RobotBootstrapper boot = new RobotBootstrapper(noSshKeys, 300L, 15L);
       List<SetupStep> steps = new ArrayList<>();
+      SetupGuardPolicy tamperPol =
+          seedClearedPolicy(t.resolve("state"), "CHASSIS_3", "025CDDCC", clock, false);
       RobotBootstrapper.BootstrapResult res =
           boot.bootstrap(
               "CHASSIS_3",
@@ -1941,7 +2033,9 @@ final class TraySetupAndLaptopTest {
               false,
               "025CDDCC",
               null,
-              (s, m) -> steps.add(s));
+              null,
+              (s, m) -> steps.add(s),
+              tamperPol);
       assertTrue(!res.stablePromoted(), "tampered prev_stable.jar not promoted");
       assertTrue(!dep.didLastDeployPromoteStable(), "deployer marks not promoted");
       assertTrue(!steps.contains(SetupStep.STABLE_SEEDED), "STABLE_SEEDED not emitted on tamper");
@@ -2065,10 +2159,16 @@ final class TraySetupAndLaptopTest {
     FluxTrayCli.ParsedCommand parsed =
         FluxTrayCli.parse(
             new String[] {
-              "--bootstrap-roborio", "CHASSIS_3", "--identity-only", "--allow-serial-replacement"
+              "--bootstrap-roborio",
+              "CHASSIS_3",
+              "--identity-only",
+              "--mentor-approved",
+              "--allow-serial-replacement"
             });
     assertTrue(
-        parsed.hasFlag("--identity-only") && parsed.hasFlag("--allow-serial-replacement"),
+        parsed.hasFlag("--identity-only")
+            && parsed.hasFlag("--mentor-approved")
+            && parsed.hasFlag("--allow-serial-replacement"),
         "CLI parses new boolean flags");
     assertTrue(
         FluxTrayCli.parse(new String[] {"--tray", "--open-setup"}).hasFlag("--open-setup"),
@@ -2265,6 +2365,7 @@ final class TraySetupAndLaptopTest {
                   "roborio-2026",
                   stableZip.getFileName().toString(),
                   "cli-after-ssh");
+      SetupGuardPolicy afterSshPol = seedClearedPolicy(state, "CHASSIS_3", "025CDDCC", clock, true);
       int rc =
           FluxTrayMain.executeBootstrapWith(
               "CHASSIS_3",
@@ -2274,6 +2375,8 @@ final class TraySetupAndLaptopTest {
               false,
               SetupMode.FULL_STABLE,
               false,
+              null,
+              null,
               ops,
               dep,
               boot,
@@ -2282,7 +2385,8 @@ final class TraySetupAndLaptopTest {
               logs,
               ds,
               att,
-              clock);
+              clock,
+              afterSshPol);
       assertEquals(0, rc, "CLI bootstrap succeeds after separate mentor SSH prerequisite");
       List<String> opLog = srv.operationLog();
       int firstGet = -1;
@@ -2380,6 +2484,7 @@ final class TraySetupAndLaptopTest {
       Path logs = Files.createDirectories(hub.resolve("logs"));
       Path code = Files.createDirectories(hub.resolve("code"));
       Path state = Files.createDirectories(t.resolve("state"));
+      SetupGuardPolicy pol = seedClearedPolicy(state, "CHASSIS_3", "025CDDCC", clock, false);
       Path ds = Files.createDirectories(t.resolve("ds"));
       MockRobotServer srv = new MockRobotServer(t.resolve("rio"), "roborio-2026");
       srv.setClock(clock);
@@ -2430,7 +2535,8 @@ final class TraySetupAndLaptopTest {
               code,
               ds,
               badAtt,
-              clock);
+              clock,
+              pol);
       assertEquals(1, badRc, "Refuses backup destination inside code/");
       assertEquals(rstBefore, srv.restartCount(), "0 restarts when code/ refused");
       assertTrue(
@@ -2467,7 +2573,8 @@ final class TraySetupAndLaptopTest {
               logs,
               ds,
               okAtt,
-              clock);
+              clock,
+              pol);
       assertEquals(0, okRc, "CLI bootstrap succeeds with configured logs dir");
       long zipCount;
       try (var s = Files.list(logs)) {
@@ -2579,7 +2686,7 @@ final class TraySetupAndLaptopTest {
       try {
         System.setOut(new PrintStream(missLogBuf, true, StandardCharsets.UTF_8));
         assertEquals(
-            0, FluxTrayMain.printRobotStatus(ops, "CHASSIS_3", stableZip), "Missing log exit 0");
+            1, FluxTrayMain.printRobotStatus(ops, "CHASSIS_3", stableZip), "Missing log exit 1");
       } finally {
         System.setOut(origOut);
       }
@@ -2588,11 +2695,35 @@ final class TraySetupAndLaptopTest {
           "Missing FRC_UserProgram.log blocks bundle check without false mismatch:\n" + missLogBuf);
       Files.writeString(
           srv.rootDir().resolve("FRC_UserProgram.log"), "boot ok\n", StandardCharsets.UTF_8);
+      ByteArrayOutputStream holdBuf = new ByteArrayOutputStream();
+      try {
+        System.setOut(new PrintStream(holdBuf, true, StandardCharsets.UTF_8));
+        assertEquals(
+            1,
+            FluxTrayMain.printRobotStatus(ops, "CHASSIS_3", stableZip),
+            "Matched bundle without clearance exits 1");
+      } finally {
+        System.setOut(origOut);
+      }
       ByteArrayOutputStream stBuf = new ByteArrayOutputStream();
       try {
         System.setOut(new PrintStream(stBuf, true, StandardCharsets.UTF_8));
         assertEquals(
-            0, FluxTrayMain.printRobotStatus(ops, "CHASSIS_3", stableZip), "Matched bundle ok");
+            0,
+            FluxTrayMain.printRobotStatusWithOptions(
+                ops,
+                new FluxTrayMain.StatusCheckOptions(
+                    "CHASSIS_3",
+                    stableZip,
+                    false,
+                    state,
+                    "ct",
+                    "att-match",
+                    5_000L,
+                    null,
+                    false,
+                    false)),
+            "Matched bundle with clearance exits 0");
       } finally {
         System.setOut(origOut);
       }
@@ -2610,7 +2741,7 @@ final class TraySetupAndLaptopTest {
       ByteArrayOutputStream consBuf = new ByteArrayOutputStream();
       try {
         System.setOut(new PrintStream(consBuf, true, StandardCharsets.UTF_8));
-        assertEquals(0, FluxTrayMain.printRobotStatus(ops, "CHASSIS_3"), "Consistency exit 0");
+        assertEquals(1, FluxTrayMain.printRobotStatus(ops, "CHASSIS_3"), "Consistency exit 1");
       } finally {
         System.setOut(origOut);
       }
@@ -2885,6 +3016,7 @@ final class TraySetupAndLaptopTest {
               false);
       srv.setHardwareSerial("025CDDCC");
       int opsBeforeListFail = srv.operationLog().size();
+      Path stLf = Files.createDirectories(t.resolve("st-lf"));
       int lfRc =
           FluxTrayMain.executeBootstrapWith(
               "CHASSIS_3",
@@ -2899,12 +3031,13 @@ final class TraySetupAndLaptopTest {
               failListOps,
               new PackageDeployer(lo, "ct", clock),
               new RobotBootstrapper(noKeys, 200L, 15L),
-              Files.createDirectories(t.resolve("st-lf")),
+              stLf,
               hub,
               logs,
               ds,
               null,
-              clock);
+              clock,
+              seedClearedPolicy(stLf, "CHASSIS_3", "025CDDCC", clock, false));
       assertEquals(1, lfRc, "Listing failure exits 1");
       assertTrue(
           srv.operationLog().subList(opsBeforeListFail, srv.operationLog().size()).stream()
@@ -3530,8 +3663,31 @@ final class TraySetupAndLaptopTest {
             @Override
             public void installKeyInteractively(String h, String u, String d, String k) {}
           };
-      new RobotBootstrapper(noKeys, 400L, 15L)
-          .bootstrap("CHASSIS_3", ops, dep, temp.resolve("id"), true, stableZip, false, l -> {});
+      Path stL12 = Files.createDirectories(temp.resolve("st-l12"));
+      SetupGuardPolicy polL12 = seedClearedPolicy(stL12, "CHASSIS_3", "025CDDCC", clk::get, false);
+      assertEquals(
+          0,
+          FluxTrayMain.executeBootstrapWith(
+              "CHASSIS_3",
+              stableZip,
+              temp.resolve("id"),
+              true,
+              false,
+              SetupMode.FULL_STABLE,
+              false,
+              "025CDDCC",
+              null,
+              ops,
+              dep,
+              new RobotBootstrapper(noKeys, 400L, 15L),
+              stL12,
+              null,
+              null,
+              null,
+              null,
+              clk::get,
+              polL12),
+          "L12 seed bootstrap ok");
       Files.writeString(srv.rootDir().resolve("FRC_UserProgram.log"), "boot ok\n");
 
       PrintStream origOut = System.out;
@@ -3539,7 +3695,22 @@ final class TraySetupAndLaptopTest {
       ByteArrayOutputStream qBuf = new ByteArrayOutputStream();
       try {
         System.setOut(new PrintStream(qBuf, true, StandardCharsets.UTF_8));
-        assertEquals(0, FluxTrayMain.printRobotStatus(ops, "CHASSIS_3", stableZip, true), "L1 rc");
+        assertEquals(
+            0,
+            FluxTrayMain.printRobotStatusWithOptions(
+                ops,
+                new FluxTrayMain.StatusCheckOptions(
+                    "CHASSIS_3",
+                    stableZip,
+                    true,
+                    stL12,
+                    "ct",
+                    "att-q",
+                    5_000L,
+                    null,
+                    false,
+                    false)),
+            "L1 rc");
       } finally {
         System.setOut(origOut);
       }
@@ -3554,7 +3725,22 @@ final class TraySetupAndLaptopTest {
       ByteArrayOutputStream vBuf = new ByteArrayOutputStream();
       try {
         System.setOut(new PrintStream(vBuf, true, StandardCharsets.UTF_8));
-        assertEquals(0, FluxTrayMain.printRobotStatus(ops, "CHASSIS_3", stableZip, false), "L2 rc");
+        assertEquals(
+            0,
+            FluxTrayMain.printRobotStatusWithOptions(
+                ops,
+                new FluxTrayMain.StatusCheckOptions(
+                    "CHASSIS_3",
+                    stableZip,
+                    false,
+                    stL12,
+                    "ct",
+                    "att-v",
+                    5_000L,
+                    null,
+                    false,
+                    false)),
+            "L2 rc");
       } finally {
         System.setOut(origOut);
       }
@@ -4125,7 +4311,8 @@ final class TraySetupAndLaptopTest {
               logs,
               ds,
               null,
-              clock);
+              clock,
+              seedClearedPolicy(blockedSt, "CHASSIS_3", "025CDDCC", clock, false));
       assertEquals(1, bRc, "CLI bootstrap blocked when receipts dir unwritable");
       assertTrue(
           srv.operationLog().subList(before, srv.operationLog().size()).stream()
@@ -4177,7 +4364,8 @@ final class TraySetupAndLaptopTest {
                 logs,
                 ds,
                 null,
-                clock),
+                clock,
+                seedClearedPolicy(state, "CHASSIS_3", "025CDDCC", clock, false)),
             "Initial setup ok");
       } finally {
         System.setOut(origOut);
@@ -4414,5 +4602,1147 @@ final class TraySetupAndLaptopTest {
       }
     }
     assertEquals(0, depth, "check-laptop.cmd parenthesized blocks must be balanced");
+  }
+
+  private static void seedClearance(
+      Path stateDir, String robotId, String serial, LongSupplier clock) throws IOException {
+    Files.createDirectories(stateDir);
+    new RobotSetupStateStore(stateDir, clock)
+        .recordMentorHardwareClearance(
+            robotId, serial, true, "unit-test bench hold clear", "coach");
+  }
+
+  private static SetupGuardPolicy seedClearedPolicy(
+      Path stateDir, String robotId, String serial, LongSupplier clock, boolean commissioning)
+      throws IOException {
+    seedClearance(stateDir, robotId, serial, clock);
+    return SetupGuardPolicy.strict(
+        new RobotSetupStateStore(stateDir, clock), true, commissioning, false);
+  }
+
+  private static void maybeCorruptAfterPromote(
+      MockRobotServer srv, AtomicBoolean dropRecovery, AtomicBoolean dropConfig)
+      throws IOException {
+    if (dropRecovery.get()) {
+      Files.deleteIfExists(srv.rootDir().resolve("jars/prev_stable_deploy/configs/parameters.csv"));
+    }
+    if (dropConfig.get()) {
+      Files.deleteIfExists(srv.rootDir().resolve("logs/run-meta.json"));
+      Files.deleteIfExists(srv.rootDir().resolve("U/logs/run-meta.json"));
+      Files.deleteIfExists(srv.rootDir().resolve("deploy/configs/active-profile.txt"));
+    }
+  }
+
+  private static void assertBootstrapThrowsNoWrite(
+      MockRobotServer srv, ThrowingRunnable action, String label) {
+    int opsBefore = srv.operationLog().size();
+    int restartsBefore = srv.restartCount();
+    boolean threw = false;
+    try {
+      action.run();
+    } catch (Exception expected) {
+      threw = true;
+    }
+    assertTrue(threw, label + ": expected refusal exception");
+    assertEquals(restartsBefore, srv.restartCount(), label + ": 0 restarts");
+    assertTrue(
+        srv.operationLog().subList(opsBefore, srv.operationLog().size()).stream()
+            .noneMatch(o -> o.startsWith("put:") || o.startsWith("uploadAtomic:")),
+        label + ": 0 writes");
+  }
+
+  private static int runStatusQuiet(
+      RobotFileOps ops, FluxTrayMain.StatusCheckOptions opts, StringBuilder outCapture)
+      throws IOException {
+    ByteArrayOutputStream buf = new ByteArrayOutputStream();
+    PrintStream orig = System.out;
+    try {
+      System.setOut(new PrintStream(buf, true, StandardCharsets.UTF_8));
+      return FluxTrayMain.printRobotStatusWithOptions(ops, opts);
+    } finally {
+      System.setOut(orig);
+      if (outCapture != null) {
+        outCapture.setLength(0);
+        outCapture.append(buf.toString(StandardCharsets.UTF_8));
+      }
+    }
+  }
+
+  static void testCuj1aGetReadyAndCuj1bInitRepairContracts() throws Exception {
+    Path temp = createTempDir("fluxtray-cuj1-");
+    long baseMs = 1_798_820_500_000L;
+    AtomicLong clk = new AtomicLong(baseMs);
+    LongSupplier clock = clk::get;
+    Path cfg = createSampleFluxFigConfigs(temp.resolve("cfg"), "Drivetrain", 60.0);
+    String cfgSha = configShaOf(cfg);
+    Path stableZip =
+        PackageDeployer.createFluxPkgZip(
+            temp.resolve("STABLE_v1_roborio-2026_fluxpkg.zip"),
+            new PackageManifest(
+                "STABLE_v1", "roborio-2026", "STABLE", "6a318b5a", false, cfgSha, "ct"),
+            writeMinimalJar(temp.resolve("stable.jar"), "CUJ1_STABLE"),
+            cfg);
+    RobotBootstrapper.LocalKeyInstaller noKeys =
+        new RobotBootstrapper.LocalKeyInstaller() {
+          @Override
+          public String ensureLocalEd25519PublicKey(Path p) {
+            return "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICuj1Test ct";
+          }
+
+          @Override
+          public void installKeyInteractively(String h, String u, String d, String k) {
+            throw new AssertionError("Interactive SSH must not run here");
+          }
+        };
+
+    // Host pinning stays on one route mid-operation and bounds reachability probes.
+    AtomicBoolean host1Up = new AtomicBoolean(true);
+    AtomicBoolean host2Up = new AtomicBoolean(true);
+    List<String> invokedTargets = new ArrayList<>();
+    SshRobotTransport pinned =
+        new SshRobotTransport(
+            List.of("172.22.11.2", "10.104.13.2"),
+            false,
+            (argv, stdin, timeout) -> {
+              invokedTargets.add(
+                  argv.stream().filter(a -> a.startsWith("lvuser@")).findFirst().orElse(""));
+              return new SshRobotTransport.ProcessResult(0, "ok", "");
+            },
+            h -> "172.22.11.2".equals(h) ? host1Up.get() : host2Up.get());
+    assertTrue(pinned.pinDiscoveredHost(Duration.ofSeconds(1)), "Pins USB host");
+    assertEquals("172.22.11.2", pinned.pinnedHost(), "Pinned host recorded");
+    pinned.preferHost("10.104.13.2");
+    assertEquals("172.22.11.2", pinned.activeHost(), "preferHost ignored while pinned");
+    host1Up.set(false);
+    assertTrue(!pinned.isReachable(Duration.ofMillis(200)), "Pinned host down does not fail over");
+    assertTrue(!pinned.pinDiscoveredHost(Duration.ofMillis(200)), "Discovery stays on pinned host");
+    pinned.exec("echo hi", null, Duration.ofSeconds(1));
+    assertEquals("lvuser@172.22.11.2", invokedTargets.get(0), "exec stays on pinned host");
+    pinned.unpinHost();
+    assertTrue(pinned.pinDiscoveredHost(Duration.ofSeconds(1)), "Switches after unpin");
+    assertEquals("10.104.13.2", pinned.pinnedHost(), "Pinned to radio host after unpin");
+    host2Up.set(false);
+    pinned.unpinHost();
+    assertTrue(!pinned.isReachable(Duration.ofMillis(100)), "All hosts down -> unreachable");
+
+    // CLI auto-host discovery and conflicting/unapproved flag rejection.
+    RobotSafetyLockout cliLo = new RobotSafetyLockout();
+    RobotFileOps autoOps =
+        FluxTrayMain.buildRobotFileOps(
+            FluxTrayCli.parse(new String[] {"--robot-status", "--roborio"}), cliLo, clock);
+    assertEquals(
+        SshRobotTransport.ROBORIO_CANDIDATE_HOSTS.get(0),
+        autoOps.activeHost(),
+        "Default roboRIO discovery starts with USB host");
+    RobotFileOps autoWordOps =
+        FluxTrayMain.buildRobotFileOps(
+            FluxTrayCli.parse(new String[] {"--robot-status", "--roborio", "--host", "auto"}),
+            cliLo,
+            clock);
+    assertEquals(
+        SshRobotTransport.ROBORIO_CANDIDATE_HOSTS.get(0),
+        autoWordOps.activeHost(),
+        "auto host selects multi-route discovery");
+    for (String[] badArgs :
+        new String[][] {
+          {"--robot-status", "--get-ready", "--init-repair"},
+          {"--bootstrap-roborio", "CHASSIS_3", "--identity-only", "--mentor-commissioning"},
+          {"--bootstrap-roborio", "CHASSIS_3", "--identity-only", "--allow-serial-replacement"},
+          {
+            "--hardware-clearance",
+            "CHASSIS_3",
+            "--cleared",
+            "--hold",
+            "--mentor",
+            "m",
+            "--reason",
+            "r"
+          },
+          {"--robot-status", "--deadline-ms", "0"}
+        }) {
+      assertEquals(
+          FluxTrayCli.USAGE_EXIT_CODE,
+          FluxTrayMain.execute(badArgs, clock),
+          "CLI rejects invalid args: " + java.util.Arrays.toString(badArgs));
+    }
+
+    // Tray launcher helper isolation and allowlist.
+    Path appDir = Files.createDirectories(temp.resolve("app-dir"));
+    Path hubDir = Files.createDirectories(temp.resolve("hub-dir"));
+    Path fakeJar = Files.writeString(appDir.resolve("FluxTray.jar"), "PK");
+    Files.writeString(hubDir.resolve("Start-Practice.cmd"), "@echo off\r\n");
+    assertTrue(
+        TrayBootstrapConsole.findLaptopCheckLauncher(fakeJar, hubDir, true).isEmpty(),
+        "localOnly skips hubDir launcher");
+    Path localCmd = Files.writeString(appDir.resolve("check-laptop.cmd"), "@echo off\r\n");
+    assertEquals(
+        localCmd.toAbsolutePath().normalize(),
+        TrayBootstrapConsole.findLaptopCheckLauncher(fakeJar, hubDir, true).orElseThrow(),
+        "localOnly resolves local check-laptop.cmd");
+    assertTrue(
+        TrayBootstrapConsole.buildWindowsLaptopCheckLaunchScript(
+                appDir, "check-laptop.cmd", "--get-ready")
+            .contains("--get-ready"),
+        "Launch script forwards --get-ready");
+    assertTrue(
+        TrayBootstrapConsole.buildWindowsLaptopCheckLaunchScript(
+                appDir, "check-laptop.cmd", "--init-repair")
+            .contains("--init-repair"),
+        "Launch script forwards --init-repair");
+    boolean badModeThrew = false;
+    try {
+      TrayBootstrapConsole.buildWindowsLaptopCheckLaunchScript(
+          appDir, "check-laptop.cmd", "--repair & calc");
+    } catch (IllegalArgumentException expected) {
+      badModeThrew = true;
+    }
+    assertTrue(badModeThrew, "Launch script rejects non-allowlisted mode argument");
+
+    // Get Ready and Initialize/Repair end-to-end safety contracts.
+    Path state = Files.createDirectories(temp.resolve("state"));
+    Path otherState = Files.createDirectories(temp.resolve("other-state"));
+    Path holdState = Files.createDirectories(temp.resolve("hold-state"));
+    RobotSetupStateStore store = new RobotSetupStateStore(state, clock);
+    MockRobotServer srv = new MockRobotServer(temp.resolve("rio"), "roborio-2026");
+    srv.setClock(clock);
+    srv.setSimulateRebootOnRestart(true);
+    srv.setHardwareSerial("025CDDCC");
+    srv.setRobotIdentityFile("CHASSIS_3");
+    srv.setRobotStateFile(false, false, "CHASSIS_3", clock.getAsLong());
+    AtomicInteger execCount = new AtomicInteger();
+    AtomicLong sleepMs = new AtomicLong();
+    AtomicBoolean dropRecoveryAfterPromote = new AtomicBoolean();
+    AtomicBoolean dropConfigAfterPromote = new AtomicBoolean();
+    RobotTransport mockTx =
+        new DelegatingRobotTransport(srv) {
+          @Override
+          public ExecResult exec(String cmd, byte[] in, Duration to) throws IOException {
+            execCount.incrementAndGet();
+            long d = sleepMs.get();
+            if (d > 0L) {
+              try {
+                Thread.sleep(d);
+              } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw new IOException("interrupted", ie);
+              }
+            }
+            ExecResult r = super.exec(cmd, in, to);
+            if (cmd != null
+                && (cmd.contains(ConfigSwitcher.LAST_STABLE_CONFIG_SHA_FILE)
+                    || cmd.contains("jars/prev_stable_deploy"))) {
+              maybeCorruptAfterPromote(srv, dropRecoveryAfterPromote, dropConfigAfterPromote);
+            }
+            return r;
+          }
+
+          @Override
+          public ExecResult put(Path localFile, String remotePath, String pre, Duration to)
+              throws IOException {
+            ExecResult r = super.put(localFile, remotePath, pre, to);
+            if (remotePath != null
+                && remotePath.contains(ConfigSwitcher.LAST_STABLE_CONFIG_SHA_FILE)) {
+              maybeCorruptAfterPromote(srv, dropRecoveryAfterPromote, dropConfigAfterPromote);
+            }
+            return r;
+          }
+        };
+    RobotSafetyLockout lo = new RobotSafetyLockout();
+    RobotFileOps ops = new RobotFileOps(mockTx, lo, clock, false);
+    PackageDeployer dep = new PackageDeployer(lo, "ct", clock);
+    dep.setStablePromoteVerifyTiming(400L, 15L);
+    RobotBootstrapper boot = new RobotBootstrapper(noKeys, 400L, 15L);
+
+    // Block writes when unapproved, uncleared, unregistered, or in unsafe safety state.
+    SetupGuardPolicy clearedUnapproved =
+        SetupGuardPolicy.strict(new RobotSetupStateStore(otherState, clock), false, false, false);
+    seedClearance(otherState, "CHASSIS_3", "025CDDCC", clock);
+    assertBootstrapThrowsNoWrite(
+        srv,
+        () ->
+            boot.bootstrap(
+                "CHASSIS_3",
+                ops,
+                dep,
+                null,
+                true,
+                stableZip,
+                false,
+                SetupMode.FULL_STABLE,
+                false,
+                "025CDDCC",
+                null,
+                null,
+                null,
+                clearedUnapproved),
+        "missing mentor approval");
+    SetupGuardPolicy approvedUncleared =
+        SetupGuardPolicy.strict(new RobotSetupStateStore(holdState, clock), true, false, false);
+    assertBootstrapThrowsNoWrite(
+        srv,
+        () ->
+            boot.bootstrap(
+                "CHASSIS_3",
+                ops,
+                dep,
+                null,
+                true,
+                stableZip,
+                false,
+                SetupMode.FULL_STABLE,
+                false,
+                "025CDDCC",
+                null,
+                null,
+                null,
+                approvedUncleared),
+        "absent hardware clearance");
+    new RobotSetupStateStore(holdState, clock)
+        .recordMentorHardwareClearance("CHASSIS_3", "025CDDCC", false, "blocks only", "coach");
+    assertBootstrapThrowsNoWrite(
+        srv,
+        () ->
+            boot.bootstrap(
+                "CHASSIS_3",
+                ops,
+                dep,
+                null,
+                true,
+                stableZip,
+                false,
+                SetupMode.FULL_STABLE,
+                false,
+                "025CDDCC",
+                null,
+                null,
+                null,
+                approvedUncleared),
+        "explicit HOLD clearance");
+
+    SetupGuardPolicy fuelPol = seedClearedPolicy(state, "FUEL", "CAFE1234", clock, false);
+    srv.setHardwareSerial("CAFE1234");
+    srv.setRobotIdentityFile("FUEL");
+    srv.setRobotStateFile(false, false, "FUEL", clock.getAsLong());
+    assertBootstrapThrowsNoWrite(
+        srv,
+        () ->
+            boot.bootstrap(
+                "FUEL",
+                ops,
+                dep,
+                null,
+                true,
+                stableZip,
+                false,
+                SetupMode.FULL_STABLE,
+                false,
+                "CAFE1234",
+                null,
+                null,
+                null,
+                fuelPol),
+        "unregistered serial blocked");
+    srv.setHardwareSerial("025CDDCC");
+    srv.setRobotIdentityFile("CHASSIS_3");
+    srv.setRobotStateFile(false, false, "CHASSIS_3", clock.getAsLong());
+
+    SetupGuardPolicy approvedCleared =
+        seedClearedPolicy(state, "CHASSIS_3", "025CDDCC", clock, false);
+    srv.setRobotStateFile(true, false, "CHASSIS_3", clock.getAsLong());
+    assertBootstrapThrowsNoWrite(
+        srv,
+        () ->
+            boot.bootstrap(
+                "CHASSIS_3",
+                ops,
+                dep,
+                null,
+                true,
+                stableZip,
+                false,
+                SetupMode.FULL_STABLE,
+                false,
+                "025CDDCC",
+                null,
+                null,
+                null,
+                approvedCleared),
+        "ENABLED blocked");
+    lo.updateState(false, false, clk.addAndGet(1_000L));
+    srv.setRobotStateFile(false, true, "CHASSIS_3", clock.getAsLong());
+    assertBootstrapThrowsNoWrite(
+        srv,
+        () ->
+            boot.bootstrap(
+                "CHASSIS_3",
+                ops,
+                dep,
+                null,
+                true,
+                stableZip,
+                false,
+                SetupMode.FULL_STABLE,
+                false,
+                "025CDDCC",
+                null,
+                null,
+                null,
+                approvedCleared),
+        "FMS blocked");
+    lo.updateState(false, false, clk.addAndGet(1_000L));
+    srv.setRobotStateFile(false, false, "CHASSIS_3", clock.getAsLong() - 60_000L);
+    assertBootstrapThrowsNoWrite(
+        srv,
+        () ->
+            boot.bootstrap(
+                "CHASSIS_3",
+                ops,
+                dep,
+                null,
+                true,
+                stableZip,
+                false,
+                SetupMode.FULL_STABLE,
+                false,
+                "025CDDCC",
+                null,
+                null,
+                null,
+                approvedCleared),
+        "stale heartbeat blocked");
+    srv.setRobotStateFile(false, false, "CHASSIS_3", clk.addAndGet(1_000L));
+    lo.updateState(false, false, clk.get());
+    srv.clearRobotStateFile();
+    assertBootstrapThrowsNoWrite(
+        srv,
+        () ->
+            boot.bootstrap(
+                "CHASSIS_3",
+                ops,
+                dep,
+                null,
+                true,
+                stableZip,
+                false,
+                SetupMode.FULL_STABLE,
+                false,
+                "025CDDCC",
+                null,
+                null,
+                null,
+                approvedCleared),
+        "absent heartbeat blocked without commissioning");
+    srv.setRobotStateFile(false, false, "CHASSIS_3", clock.getAsLong());
+    srv.setRobotJvmRunning(false);
+    assertBootstrapThrowsNoWrite(
+        srv,
+        () ->
+            boot.bootstrap(
+                "CHASSIS_3",
+                ops,
+                dep,
+                null,
+                true,
+                stableZip,
+                false,
+                SetupMode.FULL_STABLE,
+                false,
+                "025CDDCC",
+                null,
+                null,
+                null,
+                approvedCleared),
+        "stopped JVM blocked without commissioning");
+    srv.setRobotJvmRunning(true);
+
+    // Recheck immediately after beforeWrite backup aborts on serial or identity swap.
+    assertBootstrapThrowsNoWrite(
+        srv,
+        () ->
+            boot.bootstrap(
+                "CHASSIS_3",
+                ops,
+                dep,
+                null,
+                true,
+                stableZip,
+                false,
+                SetupMode.FULL_STABLE,
+                false,
+                "025CDDCC",
+                sOps -> srv.setHardwareSerial("DEAD9999"),
+                null,
+                null,
+                approvedCleared),
+        "serial swap during backup");
+    srv.setHardwareSerial("025CDDCC");
+    assertBootstrapThrowsNoWrite(
+        srv,
+        () ->
+            boot.bootstrap(
+                "CHASSIS_3",
+                ops,
+                dep,
+                null,
+                true,
+                stableZip,
+                false,
+                SetupMode.FULL_STABLE,
+                false,
+                "025CDDCC",
+                sOps -> {
+                  srv.setRobotIdentityFile("FUEL");
+                  srv.setRobotStateFile(false, false, "FUEL", clock.getAsLong());
+                },
+                null,
+                null,
+                approvedCleared),
+        "identity swap during backup");
+    srv.setRobotIdentityFile("CHASSIS_3");
+    srv.setRobotStateFile(false, false, "CHASSIS_3", clock.getAsLong());
+
+    // Post-write unreadable recovery copy and effective config yield exit 3 without baseline.
+    Path recFailState = Files.createDirectories(temp.resolve("rec-fail-state"));
+    SetupGuardPolicy recFailPol =
+        seedClearedPolicy(recFailState, "CHASSIS_3", "025CDDCC", clock, false);
+    dropRecoveryAfterPromote.set(true);
+    int recRc =
+        FluxTrayMain.executeBootstrapWith(
+            "CHASSIS_3",
+            stableZip,
+            null,
+            true,
+            true,
+            SetupMode.FULL_STABLE,
+            false,
+            "025CDDCC",
+            null,
+            ops,
+            dep,
+            boot,
+            recFailState,
+            null,
+            null,
+            null,
+            null,
+            clock,
+            recFailPol);
+    dropRecoveryAfterPromote.set(false);
+    assertEquals(3, recRc, "Unreadable recovery copy after install exits 3");
+    assertEquals(
+        SessionStatus.COMPLETE_UNVERIFIED,
+        new RobotSetupStateStore(recFailState, clock).load().orElseThrow().status(),
+        "Unreadable recovery marks COMPLETE_UNVERIFIED");
+    assertTrue(
+        new RobotSetupStateStore(recFailState, clock)
+            .loadVerifiedBaseline("ct", "CHASSIS_3")
+            .isEmpty(),
+        "No baseline saved when recovery copy unreadable");
+
+    Path cfgFailState = Files.createDirectories(temp.resolve("cfg-fail-state"));
+    SetupGuardPolicy cfgFailPol =
+        seedClearedPolicy(cfgFailState, "CHASSIS_3", "025CDDCC", clock, false);
+    dropConfigAfterPromote.set(true);
+    int cfgRc =
+        FluxTrayMain.executeBootstrapWith(
+            "CHASSIS_3",
+            stableZip,
+            null,
+            true,
+            true,
+            SetupMode.FULL_STABLE,
+            false,
+            "025CDDCC",
+            null,
+            ops,
+            dep,
+            boot,
+            cfgFailState,
+            null,
+            null,
+            null,
+            null,
+            clock,
+            cfgFailPol);
+    dropConfigAfterPromote.set(false);
+    assertEquals(3, cfgRc, "Unreadable effective config after install exits 3");
+    assertTrue(
+        new RobotSetupStateStore(cfgFailState, clock)
+            .loadVerifiedBaseline("ct", "CHASSIS_3")
+            .isEmpty(),
+        "No baseline saved when effective config unreadable");
+
+    // Successful mentor-approved install creates baseline and instructs Run Get Ready.
+    StringBuilder out = new StringBuilder();
+    PrintStream origOut = System.out;
+    ByteArrayOutputStream bootBuf = new ByteArrayOutputStream();
+    int okRc;
+    try {
+      System.setOut(new PrintStream(bootBuf, true, StandardCharsets.UTF_8));
+      okRc =
+          FluxTrayMain.executeBootstrapWith(
+              "CHASSIS_3",
+              stableZip,
+              null,
+              true,
+              true,
+              SetupMode.FULL_STABLE,
+              false,
+              "025CDDCC",
+              null,
+              ops,
+              dep,
+              boot,
+              state,
+              null,
+              null,
+              null,
+              null,
+              clock,
+              approvedCleared);
+    } finally {
+      System.setOut(origOut);
+    }
+    assertEquals(0, okRc, "Approved cleared bootstrap succeeds");
+    assertTrue(
+        bootBuf.toString(StandardCharsets.UTF_8).contains("Run Get Ready"),
+        "Bootstrap next action directs to Run Get Ready:\n" + bootBuf);
+    VerifiedBaseline savedBase = store.loadVerifiedBaseline("ct", "CHASSIS_3").orElseThrow();
+    assertEquals("025CDDCC", savedBase.hardwareSerial(), "Baseline saves hardware serial");
+    Files.writeString(srv.rootDir().resolve("FRC_UserProgram.log"), "boot ok\n");
+
+    // Already-verified repeat succeeds with 0 writes/restarts even without approval or clearance.
+    int opsBeforeRep = srv.operationLog().size();
+    int rstBeforeRep = srv.restartCount();
+    AtomicInteger backupCalls = new AtomicInteger();
+    SetupGuardPolicy unapprovedHold =
+        SetupGuardPolicy.strict(new RobotSetupStateStore(holdState, clock), false, false, false);
+    RobotBootstrapper.BootstrapResult repRes =
+        boot.bootstrap(
+            "CHASSIS_3",
+            ops,
+            dep,
+            null,
+            true,
+            stableZip,
+            false,
+            SetupMode.FULL_STABLE,
+            false,
+            "025CDDCC",
+            sOps -> backupCalls.incrementAndGet(),
+            null,
+            null,
+            unapprovedHold);
+    assertTrue(!repRes.installedOrRestarted(), "Repeat does not reinstall or restart");
+    assertEquals(0, backupCalls.get(), "Repeat does not run duplicate backup");
+    assertEquals(rstBeforeRep, srv.restartCount(), "Repeat 0 restarts");
+    assertTrue(
+        srv.operationLog().subList(opsBeforeRep, srv.operationLog().size()).stream()
+            .noneMatch(o -> o.startsWith("put:") || o.startsWith("uploadAtomic:")),
+        "Repeat 0 writes");
+    assertTrue(
+        !new RobotSetupStateStore(holdState, clock)
+            .loadHardwareClearance("CHASSIS_3")
+            .isClearedFor("CHASSIS_3", "025CDDCC"),
+        "Software repair/repeat never clears hardware hold");
+
+    // Get Ready: missing baseline refuses QUICK_STAMP_MATCH even with prior COMPLETE session.
+    Path noBaseState = Files.createDirectories(temp.resolve("no-base-state"));
+    RobotSetupStateStore noBaseStore = new RobotSetupStateStore(noBaseState, clock);
+    noBaseStore.recordMentorHardwareClearance("CHASSIS_3", "025CDDCC", true, "ok", "coach");
+    noBaseStore.startOrResume(
+        "CHASSIS_3",
+        "172.22.11.2",
+        "roborio-2026",
+        stableZip.toString(),
+        SessionStatus.COMPLETE,
+        "old",
+        false,
+        false);
+    Path noBaseJson = temp.resolve("nobase.json");
+    execCount.set(0);
+    int opsBeforeGr = srv.operationLog().size();
+    int nbRc =
+        runStatusQuiet(
+            ops,
+            new FluxTrayMain.StatusCheckOptions(
+                "CHASSIS_3",
+                stableZip,
+                true,
+                noBaseState,
+                "ct",
+                "att-nb",
+                5_000L,
+                noBaseJson,
+                false,
+                false),
+            out);
+    assertEquals(0, nbRc, "Missing baseline falls back to full read-back and passes when cleared");
+    assertEquals(2, execCount.get(), "Missing baseline runs 2 exec calls (meta + hashes)");
+    var nbMap = FluxJson.parseFlatObject(Files.readString(noBaseJson));
+    assertEquals("FULL_READBACK", nbMap.get("verificationDepth"), "Depth is FULL_READBACK");
+    assertTrue(
+        noBaseStore.loadVerifiedBaseline("ct", "CHASSIS_3").isEmpty(),
+        "Get Ready without --record-baseline does not invent baseline");
+    assertTrue(
+        srv.operationLog().subList(opsBeforeGr, srv.operationLog().size()).stream()
+            .noneMatch(o ->
+                o.startsWith("put:") || o.startsWith("uploadAtomic:") || o.startsWith("restart:")),
+        "Get Ready performs 0 writes/restarts");
+
+    // Hardware hold with valid baseline exits 1 and surfaces QUICK_METADATA honestly.
+    Path heldGrState = Files.createDirectories(temp.resolve("held-gr-state"));
+    RobotSetupStateStore heldGrStore = new RobotSetupStateStore(heldGrState, clock);
+    heldGrStore.saveVerifiedBaseline(savedBase);
+    Path heldJson = temp.resolve("held.json");
+    int heldRc =
+        runStatusQuiet(
+            ops,
+            new FluxTrayMain.StatusCheckOptions(
+                "CHASSIS_3",
+                stableZip,
+                true,
+                heldGrState,
+                "ct",
+                "att-h",
+                5_000L,
+                heldJson,
+                false,
+                false),
+            out);
+    assertEquals(1, heldRc, "Absent clearance exits 1");
+    var heldMap = FluxJson.parseFlatObject(Files.readString(heldJson));
+    assertEquals("HARDWARE_HOLD", heldMap.get("robotStatus"), "Status HARDWARE_HOLD");
+    assertEquals("QUICK_METADATA", heldMap.get("verificationDepth"), "Depth QUICK_METADATA");
+    assertTrue(
+        heldMap.get("verificationDepthNote").contains("not proof of every byte"),
+        "Quick note is honest");
+    assertEquals("false", heldMap.get("overallPass"), "overallPass false on hold");
+
+    // CLI hardware clearance clears only matching serial.
+    assertEquals(
+        0,
+        FluxTrayMain.execute(
+            new String[] {
+              "--hardware-clearance",
+              "CHASSIS_3",
+              "--serial",
+              "01234567",
+              "--cleared",
+              "--mentor",
+              "coach",
+              "--reason",
+              "wrong-serial",
+              "--state-dir",
+              heldGrState.toString()
+            },
+            clock),
+        "CLI records clearance for other serial");
+    assertEquals(
+        1,
+        runStatusQuiet(
+            ops,
+            new FluxTrayMain.StatusCheckOptions(
+                "CHASSIS_3",
+                stableZip,
+                true,
+                heldGrState,
+                "ct",
+                "att-ws",
+                5_000L,
+                heldJson,
+                false,
+                false),
+            out),
+        "Wrong serial clearance remains blocked");
+    assertEquals(
+        0,
+        FluxTrayMain.execute(
+            new String[] {
+              "--hardware-clearance",
+              "CHASSIS_3",
+              "--serial",
+              "025CDDCC",
+              "--cleared",
+              "--mentor",
+              "coach",
+              "--reason",
+              "bench",
+              "--state-dir",
+              heldGrState.toString()
+            },
+            clock),
+        "CLI records clearance for 025CDDCC");
+    execCount.set(0);
+    int passRc =
+        runStatusQuiet(
+            ops,
+            new FluxTrayMain.StatusCheckOptions(
+                "CHASSIS_3",
+                stableZip,
+                true,
+                heldGrState,
+                "ct",
+                "att-ok",
+                5_000L,
+                heldJson,
+                false,
+                false),
+            out);
+    assertEquals(0, passRc, "Cleared matching serial exits 0");
+    assertEquals(1, execCount.get(), "Quick path uses 1 exec");
+    var passMap = FluxJson.parseFlatObject(Files.readString(heldJson));
+    assertEquals("PASS", passMap.get("robotStatus"), "Status PASS");
+    assertEquals("true", passMap.get("overallPass"), "overallPass true");
+    assertTrue(
+        passMap.get("nextAction").contains("Start pre-drive checks"),
+        "nextAction instructs Start pre-drive checks");
+    HardwareClearance loadedClr = heldGrStore.loadHardwareClearance("CHASSIS_3");
+    assertTrue(loadedClr.isClearedFor("CHASSIS_3", "025CDDCC"), "Clearance persisted");
+
+    // Interrupted setup forces full read-back and blocks with INTERRUPTED_SETUP exit 1.
+    heldGrStore.startOrResume(
+        "CHASSIS_3",
+        "172.22.11.2",
+        "roborio-2026",
+        stableZip.toString(),
+        SessionStatus.INTERRUPTED,
+        "aborted",
+        false,
+        false);
+    execCount.set(0);
+    int intRc =
+        runStatusQuiet(
+            ops,
+            new FluxTrayMain.StatusCheckOptions(
+                "CHASSIS_3",
+                stableZip,
+                true,
+                heldGrState,
+                "ct",
+                "att-int",
+                5_000L,
+                heldJson,
+                false,
+                false),
+            out);
+    assertEquals(1, intRc, "Interrupted setup exits 1");
+    assertEquals(2, execCount.get(), "Interrupted setup runs full check first");
+    assertEquals(
+        "INTERRUPTED_SETUP",
+        FluxJson.parseFlatObject(Files.readString(heldJson)).get("robotStatus"),
+        "Status INTERRUPTED_SETUP");
+    heldGrStore.clear();
+
+    // Changed settings alone and missing recovery copy return NEEDS_REPAIR exit 1.
+    Path dirFile = srv.rootDir().resolve("deploy/configs/active-profile.txt");
+    Files.writeString(
+        dirFile,
+        FluxFig.formatActiveProfileDirective(
+            "CHASSIS_3", FluxFig.Mode.TUNING, cfgSha, "STABLE", "STABLE"));
+    assertEquals(
+        1,
+        runStatusQuiet(
+            ops,
+            new FluxTrayMain.StatusCheckOptions(
+                "CHASSIS_3",
+                stableZip,
+                true,
+                heldGrState,
+                "ct",
+                "att-cfg",
+                5_000L,
+                heldJson,
+                false,
+                false),
+            out),
+        "Changed settings exits 1");
+    Files.deleteIfExists(dirFile);
+    Path recParams = srv.rootDir().resolve("jars/prev_stable_deploy/configs/parameters.csv");
+    byte[] savedParams = Files.readAllBytes(recParams);
+    Files.deleteIfExists(recParams);
+    assertEquals(
+        1,
+        runStatusQuiet(
+            ops,
+            new FluxTrayMain.StatusCheckOptions(
+                "CHASSIS_3",
+                stableZip,
+                true,
+                heldGrState,
+                "ct",
+                "att-rec",
+                5_000L,
+                heldJson,
+                false,
+                false),
+            out),
+        "Missing recovery parameters.csv exits 1");
+    Files.write(recParams, savedParams);
+
+    // Wrong robot, unregistered serial, wrong serial, stale/ENABLED/FMS exit 1.
+    srv.setRobotIdentityFile("FUEL");
+    srv.setRobotStateFile(false, false, "FUEL", clock.getAsLong());
+    assertEquals(
+        1,
+        runStatusQuiet(
+            ops,
+            new FluxTrayMain.StatusCheckOptions(
+                "CHASSIS_3",
+                stableZip,
+                true,
+                heldGrState,
+                "ct",
+                "att-wr",
+                5_000L,
+                heldJson,
+                false,
+                false),
+            out),
+        "Wrong robot exits 1");
+    srv.setHardwareSerial("CAFE1234");
+    assertEquals(
+        1,
+        runStatusQuiet(
+            ops,
+            new FluxTrayMain.StatusCheckOptions(
+                "FUEL",
+                stableZip,
+                true,
+                heldGrState,
+                "ct",
+                "att-ur",
+                5_000L,
+                heldJson,
+                false,
+                false),
+            out),
+        "Unregistered serial exits 1");
+    srv.setRobotIdentityFile("CHASSIS_3");
+    srv.setRobotStateFile(false, false, "CHASSIS_3", clock.getAsLong());
+    srv.setHardwareSerial("99999999");
+    assertEquals(
+        1,
+        runStatusQuiet(
+            ops,
+            new FluxTrayMain.StatusCheckOptions(
+                "CHASSIS_3",
+                stableZip,
+                true,
+                heldGrState,
+                "ct",
+                "att-bs",
+                5_000L,
+                heldJson,
+                false,
+                false),
+            out),
+        "Wrong serial exits 1");
+    srv.setHardwareSerial("025CDDCC");
+    srv.setRobotStateFile(true, false, "CHASSIS_3", clock.getAsLong());
+    assertEquals(
+        1,
+        runStatusQuiet(
+            ops,
+            new FluxTrayMain.StatusCheckOptions(
+                "CHASSIS_3",
+                stableZip,
+                true,
+                heldGrState,
+                "ct",
+                "att-en",
+                5_000L,
+                heldJson,
+                false,
+                false),
+            out),
+        "ENABLED exits 1");
+    srv.setRobotStateFile(false, true, "CHASSIS_3", clock.getAsLong());
+    assertEquals(
+        1,
+        runStatusQuiet(
+            ops,
+            new FluxTrayMain.StatusCheckOptions(
+                "CHASSIS_3",
+                stableZip,
+                true,
+                heldGrState,
+                "ct",
+                "att-fms",
+                5_000L,
+                heldJson,
+                false,
+                false),
+            out),
+        "FMS exits 1");
+    srv.setRobotStateFile(false, false, "CHASSIS_3", clock.getAsLong() - 60_000L);
+    assertEquals(
+        1,
+        runStatusQuiet(
+            ops,
+            new FluxTrayMain.StatusCheckOptions(
+                "CHASSIS_3",
+                stableZip,
+                true,
+                heldGrState,
+                "ct",
+                "att-st",
+                5_000L,
+                heldJson,
+                false,
+                false),
+            out),
+        "Stale heartbeat exits 1");
+    srv.setRobotStateFile(false, false, "CHASSIS_3", clk.addAndGet(1_000L));
+    lo.updateState(false, false, clk.get());
+    srv.setReachable(false);
+    int discRc =
+        runStatusQuiet(
+            ops,
+            new FluxTrayMain.StatusCheckOptions(
+                "CHASSIS_3",
+                stableZip,
+                true,
+                heldGrState,
+                "ct",
+                "att-dc",
+                5_000L,
+                heldJson,
+                false,
+                false),
+            out);
+    assertEquals(2, discRc, "Disconnected exits 2");
+    assertTrue(
+        FluxJson.parseFlatObject(Files.readString(heldJson))
+            .get("nextAction")
+            .contains("Reconnect and retry"),
+        "Disconnected recommends Reconnect and retry");
+    srv.setReachable(true);
+
+    sleepMs.set(600L);
+    Path toJson = temp.resolve("timeout.json");
+    int toRc =
+        runStatusQuiet(
+            ops,
+            new FluxTrayMain.StatusCheckOptions(
+                "CHASSIS_3",
+                stableZip,
+                true,
+                heldGrState,
+                "ct",
+                "att-to",
+                120L,
+                toJson,
+                false,
+                false),
+            out);
+    sleepMs.set(0L);
+    assertEquals(FluxTrayMain.TIMEOUT_EXIT_CODE, toRc, "Timeout exits 4");
+    String toRaw = Files.readString(toJson);
+    Thread.sleep(200L);
+    assertEquals(toRaw, Files.readString(toJson), "Late worker does not overwrite timeout result");
+    var toMap = FluxJson.parseFlatObject(toRaw);
+    assertEquals("NOT_VERIFIED", toMap.get("robotStatus"), "Timeout status NOT_VERIFIED");
+    assertEquals("true", toMap.get("timedOut"), "Timeout flag true");
+
+    // Expired/discarded baseline save must not write a baseline file.
+    Path lateBaseState = Files.createDirectories(temp.resolve("late-base-state"));
+    RobotSetupStateStore lateBaseStore = new RobotSetupStateStore(lateBaseState, clock);
+    PackageDeployer.DeployStamp dummyStamp =
+        new PackageDeployer.DeployStamp("STABLE_v1", "STABLE", "6a318b5a", cfgSha, "ct", baseMs);
+    FluxTrayMain.trySaveVerifiedBaseline(
+        lateBaseStore,
+        "ct",
+        "CHASSIS_3",
+        "025CDDCC",
+        ops,
+        stableZip,
+        dummyStamp,
+        "channel=STABLE",
+        clock.getAsLong(),
+        null,
+        Long.MAX_VALUE,
+        new AtomicBoolean(true));
+    assertTrue(
+        lateBaseStore.loadVerifiedBaseline("ct", "CHASSIS_3").isEmpty(),
+        "Discarded deadline worker must not persist VerifiedBaseline");
+    AtomicBoolean midDiscard = new AtomicBoolean(false);
+    RobotFileOps midDiscardOps =
+        new RobotFileOps(
+            new DelegatingRobotTransport(srv) {
+              @Override
+              public ExecResult exec(String remoteCmd, byte[] stdin, Duration to)
+                  throws IOException {
+                ExecResult r = super.exec(remoteCmd, stdin, to);
+                midDiscard.set(true);
+                return r;
+              }
+            },
+            lo,
+            clock,
+            false);
+    FluxTrayMain.trySaveVerifiedBaseline(
+        lateBaseStore,
+        "ct",
+        "CHASSIS_3",
+        "025CDDCC",
+        midDiscardOps,
+        stableZip,
+        dummyStamp,
+        "channel=STABLE",
+        clock.getAsLong(),
+        null,
+        Long.MAX_VALUE,
+        midDiscard);
+    assertTrue(
+        lateBaseStore.loadVerifiedBaseline("ct", "CHASSIS_3").isEmpty(),
+        "Mid-call deadline expiration must not persist VerifiedBaseline");
+
+    // Static contract checks on Windows launcher and setup script.
+    String cmd = Files.readString(Path.of("scripts/check-laptop.cmd"), StandardCharsets.UTF_8);
+    assertTrue(
+        cmd.indexOf(":parse_args") > 0
+            && cmd.indexOf(":parse_args") < cmd.indexOf(":verify_bundle"),
+        "check-laptop.cmd parses args before verify_bundle");
+    assertTrue(
+        cmd.contains("[1] Get Ready")
+            && cmd.contains("[2] Initialize/Repair")
+            && cmd.contains("[A] Advanced")
+            && cmd.contains(":finalize_stale_attempt")
+            && cmd.contains(":handoff_local_get_ready")
+            && cmd.contains(":pause_if_interactive")
+            && cmd.contains("Cannot combine --get-ready and --retry"),
+        "check-laptop.cmd exposes separated modes and stale-attempt finalizer");
+    int staleIdx = cmd.indexOf("\r\n:finalize_stale_attempt\r\n");
+    assertTrue(staleIdx > 0, "check-laptop.cmd defines :finalize_stale_attempt label");
+    int staleEnd = cmd.indexOf("\r\ngoto :eof", staleIdx + 2);
+    String staleBody = cmd.substring(staleIdx, staleEnd > staleIdx ? staleEnd : cmd.length());
+    assertTrue(!staleBody.contains("SUCCESS"), "Stale attempt finalizer never stamps SUCCESS");
+
+    String ps1 = Files.readString(Path.of("scripts/setup-ct-laptop.ps1"), StandardCharsets.UTF_8);
+    assertTrue(
+        ps1.contains("$RobotHost = \"\"")
+            && ps1.contains("[switch]$GetReady")
+            && ps1.contains("[switch]$InitRepair")
+            && ps1.contains("Test-InstalledManifest")
+            && ps1.contains("Write-InstalledManifest")
+            && ps1.contains("Install-GetReadyShortcuts")
+            && ps1.contains("Invoke-NativeCaptureWithTimeout")
+            && ps1.contains("Get Ready (FLUX 10413).lnk")
+            && ps1.contains("-GetReady cannot be combined with -OnlyChecks")
+            && ps1.contains("$isVerifyMode -or $isInitRepairMode"),
+        "setup-ct-laptop.ps1 contains required Get Ready / manifest / shortcut contracts");
+    int mainStart = ps1.indexOf("$lastVerifiedFile =");
+    int grBranch = ps1.indexOf("if ($isGetReadyMode) {", mainStart);
+    int resolveCall = ps1.indexOf("Resolve-LatestBundle", mainStart);
+    int syncCall = ps1.indexOf("Sync-PendingLaptopChecks", mainStart);
+    int elseBranch = ps1.indexOf("  } else {", grBranch);
+    assertTrue(
+        mainStart > 0
+            && grBranch > mainStart
+            && elseBranch > grBranch
+            && resolveCall > elseBranch
+            && syncCall > elseBranch,
+        "Get Ready branches before Drive discovery and sync");
   }
 }

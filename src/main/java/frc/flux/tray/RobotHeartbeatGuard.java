@@ -56,6 +56,7 @@ final class RobotHeartbeatGuard {
   private final LongSupplier clockMs;
   private final boolean allowMissingHeartbeat;
   private final boolean recoveryRestore;
+  private final boolean requireLiveSignal;
   private final String heartbeatFilePath;
   private final CheckedCommandRunner commandRunner;
 
@@ -65,7 +66,7 @@ final class RobotHeartbeatGuard {
       boolean allowMissingHeartbeat,
       String heartbeatFilePath,
       CheckedCommandRunner commandRunner) {
-    this(lockout, clockMs, allowMissingHeartbeat, false, heartbeatFilePath, commandRunner);
+    this(lockout, clockMs, allowMissingHeartbeat, false, false, heartbeatFilePath, commandRunner);
   }
 
   private RobotHeartbeatGuard(
@@ -73,12 +74,14 @@ final class RobotHeartbeatGuard {
       LongSupplier clockMs,
       boolean allowMissingHeartbeat,
       boolean recoveryRestore,
+      boolean requireLiveSignal,
       String heartbeatFilePath,
       CheckedCommandRunner commandRunner) {
     this.lockout = lockout;
     this.clockMs = Objects.requireNonNull(clockMs, "clockMs must not be null");
     this.allowMissingHeartbeat = allowMissingHeartbeat;
     this.recoveryRestore = recoveryRestore;
+    this.requireLiveSignal = requireLiveSignal;
     this.heartbeatFilePath =
         (heartbeatFilePath != null && !heartbeatFilePath.isBlank())
             ? heartbeatFilePath
@@ -94,11 +97,27 @@ final class RobotHeartbeatGuard {
     return recoveryRestore;
   }
 
+  boolean isRequireLiveSignal() {
+    return requireLiveSignal;
+  }
+
   RobotHeartbeatGuard withRecoveryRestore() {
-    return recoveryRestore
+    return recoveryRestore && !requireLiveSignal
         ? this
         : new RobotHeartbeatGuard(
-            lockout, clockMs, allowMissingHeartbeat, true, heartbeatFilePath, commandRunner);
+            lockout, clockMs, allowMissingHeartbeat, true, false, heartbeatFilePath, commandRunner);
+  }
+
+  /**
+   * Returns a strict guard requiring a present, valid, fresh {@code DISABLED} heartbeat from a
+   * running robot JVM (used by Initialize/Repair when blank-controller mentor commissioning is not
+   * enabled).
+   */
+  RobotHeartbeatGuard withStrictLiveSignal() {
+    return requireLiveSignal && !recoveryRestore && !allowMissingHeartbeat
+        ? this
+        : new RobotHeartbeatGuard(
+            lockout, clockMs, false, false, true, heartbeatFilePath, commandRunner);
   }
 
   LongSupplier clockMs() {
@@ -119,19 +138,25 @@ final class RobotHeartbeatGuard {
     }
     HeartbeatSample sample = readSample();
     if (!sample.present()) {
-      if (allowMissingHeartbeat || recoveryRestore || !sample.robotJvmRunning()) {
+      if (!requireLiveSignal
+          && (allowMissingHeartbeat || recoveryRestore || !sample.robotJvmRunning())) {
         return;
       }
       throw new IllegalStateException(
           "LOCKOUT ["
               + heartbeatFilePath
-              + "]: Heartbeat file is ABSENT while robot JVM is running (fail-closed; pass"
-              + " --allow-missing-heartbeat only for initial bootstrap); blocked "
+              + "]: "
+              + (requireLiveSignal
+                  ? "No live robot safety heartbeat (blank or stopped controller requires separate"
+                      + " mentor commissioning, not a student override)"
+                  : "Heartbeat file is ABSENT while robot JVM is running (fail-closed; pass"
+                      + " --allow-missing-heartbeat only for initial bootstrap)")
+              + "; blocked "
               + operationName);
     }
     HeartbeatStatus status = sample.status();
     if (!status.valid()) {
-      if (recoveryRestore || !sample.robotJvmRunning()) {
+      if (!requireLiveSignal && (recoveryRestore || !sample.robotJvmRunning())) {
         return;
       }
       throw new IllegalStateException(
@@ -143,7 +168,8 @@ final class RobotHeartbeatGuard {
               + operationName);
     }
     if (status.enabled() || status.fmsAttached()) {
-      if (!sample.robotJvmRunning()
+      if (!requireLiveSignal
+          && !sample.robotJvmRunning()
           && sample.remoteEpochSec() > 0L
           && status.isStale(sample.remoteEpochSec() * 1_000L, HEARTBEAT_MAX_AGE_MS)) {
         return;
@@ -156,7 +182,7 @@ final class RobotHeartbeatGuard {
           "LOCKOUT [" + heartbeatFilePath + "]: Robot is " + reason + "; blocked " + operationName);
     }
     if (sample.remoteEpochSec() <= 0L) {
-      if (recoveryRestore) {
+      if (!requireLiveSignal && recoveryRestore) {
         return;
       }
       throw new IllegalStateException(
@@ -167,7 +193,7 @@ final class RobotHeartbeatGuard {
     }
     long remoteNowMs = sample.remoteEpochSec() * 1_000L;
     if (status.isStale(remoteNowMs, HEARTBEAT_MAX_AGE_MS)) {
-      if (recoveryRestore || !sample.robotJvmRunning()) {
+      if (!requireLiveSignal && (recoveryRestore || !sample.robotJvmRunning())) {
         return;
       }
       long ageMs = remoteNowMs - status.epochMs();
@@ -179,6 +205,14 @@ final class RobotHeartbeatGuard {
               + " ms, max="
               + HEARTBEAT_MAX_AGE_MS
               + " ms); blocked "
+              + operationName);
+    }
+    if (requireLiveSignal && !sample.robotJvmRunning()) {
+      throw new IllegalStateException(
+          "LOCKOUT ["
+              + heartbeatFilePath
+              + "]: Robot program is not running (no live safety signal; blank or stopped"
+              + " controller requires separate mentor commissioning); blocked "
               + operationName);
     }
   }
@@ -265,6 +299,45 @@ final class RobotHeartbeatGuard {
               + "; }; "
               + "fi";
       return "( if [ -f " + quotedHb + " ]; then " + recoveryVerifyBody + "; fi )";
+    }
+    if (requireLiveSignal) {
+      String strictBody =
+          "_st=''; _en=''; _fm=''; _ep=''; "
+              + "while IFS='=' read -r _k _v || [ -n \"$_k\" ]; do "
+              + "case \"$_k\" in "
+              + "STATE) _st=\"$_v\";; "
+              + "ENABLED) _en=\"$_v\";; "
+              + "FMS) _fm=\"$_v\";; "
+              + "EPOCH_MS) _ep=\"$_v\";; "
+              + "esac; done < "
+              + quotedHb
+              + "; "
+              + "case \"$_ep\" in ''|0*|*[!0-9]*) echo 'LOCKOUT: corrupt EPOCH_MS' >&2; exit "
+              + LOCKOUT_EXIT_CODE
+              + " ;; esac; "
+              + "_hb=${_ep%???}; [ -n \"$_hb\" ] || _hb=0; _now=$(date +%s); _age=$((_now - _hb)); "
+              + "if [ \"$_age\" -gt "
+              + HEARTBEAT_MAX_AGE_SEC
+              + " ] || [ \"$_age\" -lt -"
+              + HEARTBEAT_MAX_AGE_SEC
+              + " ]; then echo \"LOCKOUT: stale heartbeat age=${_age}s\" >&2; exit "
+              + LOCKOUT_EXIT_CODE
+              + "; fi; "
+              + "[ \"$_st\" = 'DISABLED' ] && [ \"$_en\" = 'false' ] && [ \"$_fm\" = 'false' ] "
+              + "|| { echo \"LOCKOUT: state=$_st enabled=$_en fms=$_fm\" >&2; exit "
+              + LOCKOUT_EXIT_CODE
+              + "; }";
+      return "( [ -f "
+          + quotedHb
+          + " ] || { echo 'LOCKOUT: heartbeat file absent' >&2; exit "
+          + LOCKOUT_EXIT_CODE
+          + "; }; "
+          + PROC_JAVA_RUNNING_SNIPPET
+          + "; [ \"$_jvm\" -eq 1 ] || { echo 'LOCKOUT: robot JVM not running' >&2; exit "
+          + LOCKOUT_EXIT_CODE
+          + "; }; "
+          + strictBody
+          + " )";
     }
     if (allowMissingHeartbeat) {
       return "( if [ -f " + quotedHb + " ]; then " + verifyBody + "; fi )";

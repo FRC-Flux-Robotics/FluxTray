@@ -628,6 +628,122 @@ public final class PackageDeployer {
     }
   }
 
+  /** Canonical identity token describing the controller's saved STABLE recovery copy metadata. */
+  static String buildRecoveryIdentity(
+      DeployStamp prevStamp, String lastStableConfigSha, boolean prevParamsReadable) {
+    if (prevStamp == null) {
+      return "";
+    }
+    return (prevStamp.packageName() != null ? prevStamp.packageName().trim() : "")
+        + "|"
+        + (prevStamp.gitSha() != null ? prevStamp.gitSha().trim() : "")
+        + "|"
+        + (prevStamp.configSha() != null ? prevStamp.configSha().trim() : "")
+        + "|"
+        + (lastStableConfigSha != null ? lastStableConfigSha.trim() : "")
+        + "|"
+        + (prevParamsReadable ? "params=ok" : "params=missing");
+  }
+
+  /** Outcome of a baseline-backed quick metadata match (never byte-level verification). */
+  record QuickMatchResult(DeployStamp stamp, String reason) {
+    boolean matched() {
+      return stamp != null;
+    }
+
+    static QuickMatchResult match(DeployStamp stamp) {
+      return new QuickMatchResult(stamp, "");
+    }
+
+    static QuickMatchResult fail(String reason) {
+      return new QuickMatchResult(null, reason != null ? reason : "metadata mismatch");
+    }
+  }
+
+  /**
+   * L1 quick metadata match anchored to a prior {@link RobotSetupStateStore.VerifiedBaseline}.
+   * Compares fresh Disabled state, hardware serial, platform, approved package digest, live and
+   * recovery metadata, and effective settings without hashing remote JAR bytes.
+   */
+  static QuickMatchResult checkAlreadyVerifiedStableQuickWithBaseline(
+      Path fluxPkgZip,
+      RobotFileOps robot,
+      String expectedRobotId,
+      RemoteStatusProbe.MetadataSnapshot meta,
+      RobotSetupStateStore.VerifiedBaseline baseline,
+      String expectedPackageDigest)
+      throws IOException {
+    if (baseline == null || !baseline.isComplete()) {
+      return QuickMatchResult.fail("missing verified baseline for this laptop and robot");
+    }
+    if (fluxPkgZip == null || !Files.isRegularFile(fluxPkgZip) || meta == null) {
+      return QuickMatchResult.fail("missing approved package or robot metadata");
+    }
+    String digest =
+        (expectedPackageDigest != null && !expectedPackageDigest.isBlank())
+            ? expectedPackageDigest.trim().toLowerCase(Locale.ROOT)
+            : DriveWatcher.sha256File(fluxPkgZip).toLowerCase(Locale.ROOT);
+    if (!baseline.approvedPackageDigest().equalsIgnoreCase(digest)) {
+      return QuickMatchResult.fail(
+          "pinned package digest changed since last full verification (need full check)");
+    }
+    String normSerial = RobotSetupStateStore.normalizeHardwareSerial(meta.hardwareSerial());
+    if (normSerial.isEmpty() || !baseline.hardwareSerial().equals(normSerial)) {
+      return QuickMatchResult.fail(
+          "hardware serial differs from last verified baseline ("
+              + baseline.hardwareSerial()
+              + " vs "
+              + (normSerial.isEmpty() ? "unknown" : normSerial)
+              + ")");
+    }
+    if (!baseline.platform().equalsIgnoreCase(robot.controllerPlatform())) {
+      return QuickMatchResult.fail(
+          "controller platform differs from last verified baseline ("
+              + baseline.platform()
+              + " vs "
+              + robot.controllerPlatform()
+              + ")");
+    }
+    if (expectedRobotId != null
+        && !expectedRobotId.isBlank()
+        && !baseline.robotId().equalsIgnoreCase(expectedRobotId.trim())) {
+      return QuickMatchResult.fail("robot ID differs from last verified baseline");
+    }
+    Optional<DeployStamp> stampOpt =
+        checkAlreadyVerifiedStableQuick(fluxPkgZip, robot, expectedRobotId, meta);
+    if (stampOpt.isEmpty()) {
+      return QuickMatchResult.fail("live or recovery metadata differs from approved bundle");
+    }
+    DeployStamp liveStamp = stampOpt.get();
+    if (!baseline.approvedPackageName().equals(liveStamp.packageName())
+        || !baseline.buildGitSha().equalsIgnoreCase(liveStamp.gitSha())) {
+      return QuickMatchResult.fail("running build differs from last verified baseline");
+    }
+    if (!baseline.effectiveConfigSha().isBlank()
+        && !baseline.effectiveConfigSha().equalsIgnoreCase(liveStamp.configSha())) {
+      return QuickMatchResult.fail("effective config SHA differs from last verified baseline");
+    }
+    String observedEffective =
+        RobotSetupStateStore.formatEffectiveConfigSummary(
+            meta.activeProfileRaw(), meta.newestRunMeta());
+    if (!baseline.effectiveSettingsSummary().isBlank()
+        && !baseline.effectiveSettingsSummary().equals(observedEffective)) {
+      return QuickMatchResult.fail(
+          "effective settings changed since last verified baseline ("
+              + observedEffective
+              + " vs "
+              + baseline.effectiveSettingsSummary()
+              + ")");
+    }
+    String observedRecovery =
+        buildRecoveryIdentity(
+            meta.prevStableStamp(), meta.lastStableConfigSha(), meta.prevStableParamsReadable());
+    if (!baseline.recoveryIdentity().equals(observedRecovery)) {
+      return QuickMatchResult.fail("recovery copy metadata differs from last verified baseline");
+    }
+    return QuickMatchResult.match(liveStamp);
+  }
+
   /**
    * L1 quick stamp-only match against a pre-fetched {@link RemoteStatusProbe.MetadataSnapshot}
    * (zero remote JAR or {@code deploy/} SHA-256 calls). Callers must emit {@code QUICK_STAMP_MATCH}

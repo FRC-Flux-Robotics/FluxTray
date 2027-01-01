@@ -45,6 +45,14 @@ public interface RobotTransport {
   /** Returns {@code true} if the controller responds to a transport reachability probe. */
   boolean isReachable();
 
+  /**
+   * Returns {@code true} if the controller responds within {@code timeout} (defaults to {@link
+   * #isReachable()} for in-memory adapters).
+   */
+  default boolean isReachable(Duration timeout) {
+    return isReachable();
+  }
+
   /** Currently preferred or last-connected controller host address. */
   String activeHost();
 
@@ -56,6 +64,26 @@ public interface RobotTransport {
 
   /** Hints the active host from an external discovery source (such as a live NT4 connection). */
   default void preferHost(String host) {}
+
+  /**
+   * Pins all subsequent transport operations to a single discovered or explicit controller host so
+   * an in-flight check or repair never switches routes (e.g. USB to radio) mid-operation. Returns
+   * {@code false} only when no candidate host was reachable within {@code timeout}.
+   */
+  default boolean pinDiscoveredHost(Duration timeout) {
+    return true;
+  }
+
+  /** Pins all subsequent operations to {@code host} until {@link #unpinHost()} is called. */
+  default void pinHost(String host) {}
+
+  /** Releases any host pin set by {@link #pinDiscoveredHost} or {@link #pinHost}. */
+  default void unpinHost() {}
+
+  /** Returns the currently pinned host, or {@code null} when unpinned. */
+  default String pinnedHost() {
+    return null;
+  }
 
   /** Forcibly terminates any in-flight transport subprocesses or I/O streams. */
   default void abortActiveOperations() {}

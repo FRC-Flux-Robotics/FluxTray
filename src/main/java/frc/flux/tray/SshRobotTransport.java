@@ -73,11 +73,13 @@ public final class SshRobotTransport implements RobotTransport {
 
   private final List<String> candidateHosts;
   private volatile String activeHost;
+  private volatile String pinnedHost;
   private final String user;
   private final String remoteHomeDir;
   private final String platform;
   private final ProcessRunner processRunner;
   private final Predicate<String> tcpProbe;
+  private final boolean usesDefaultSocketProbe;
   private final Set<Process> activeProcesses = ConcurrentHashMap.newKeySet();
   private volatile LongConsumer transferByteListener = null;
 
@@ -131,10 +133,13 @@ public final class SshRobotTransport implements RobotTransport {
                 return runLocalProcessToFile(argv, stdin, stdoutTargetFile, timeout);
               }
             };
+    this.usesDefaultSocketProbe = (tcpProbe == null && processRunner == null);
     this.tcpProbe =
         tcpProbe != null
             ? tcpProbe
-            : (processRunner == null ? SshRobotTransport::isTcp22Reachable : ignoredHost -> true);
+            : (processRunner == null
+                ? host -> isTcp22Reachable(host, TCP_PROBE_TIMEOUT_MS)
+                : ignoredHost -> true);
   }
 
   public static SshRobotTransport forRoboRioDiscovery() {
@@ -204,9 +209,14 @@ public final class SshRobotTransport implements RobotTransport {
 
   /** Builds standard OpenSSH arguments without legacy {@code -O}. */
   public static List<String> buildSshOptions() {
+    return buildSshOptions(3);
+  }
+
+  static List<String> buildSshOptions(int connectTimeoutSec) {
+    int bounded = Math.max(1, Math.min(30, connectTimeoutSec));
     return List.of(
         "-o",
-        "ConnectTimeout=3",
+        "ConnectTimeout=" + bounded,
         "-o",
         "StrictHostKeyChecking=no",
         "-o",
@@ -243,6 +253,9 @@ public final class SshRobotTransport implements RobotTransport {
 
   @Override
   public void preferHost(String host) {
+    if (pinnedHost != null) {
+      return;
+    }
     if (host == null || host.isBlank()) {
       return;
     }
@@ -253,6 +266,44 @@ public final class SshRobotTransport implements RobotTransport {
     if (!trimmed.equals(activeHost)) {
       activeHost = trimmed;
     }
+  }
+
+  @Override
+  public boolean pinDiscoveredHost(Duration timeout) {
+    String already = pinnedHost;
+    if (already != null) {
+      return probeTcpWithBudget(already, remainingMs(deadlineFrom(timeout)));
+    }
+    long deadlineNs = deadlineFrom(timeout);
+    String found = findReachableHostOrNull(deadlineNs);
+    if (found == null) {
+      return false;
+    }
+    pinnedHost = found;
+    activeHost = found;
+    return true;
+  }
+
+  @Override
+  public void pinHost(String host) {
+    if (host == null || host.isBlank()) {
+      return;
+    }
+    String trimmed = host.trim();
+    if (candidateHosts.contains(trimmed)) {
+      pinnedHost = trimmed;
+      activeHost = trimmed;
+    }
+  }
+
+  @Override
+  public void unpinHost() {
+    pinnedHost = null;
+  }
+
+  @Override
+  public String pinnedHost() {
+    return pinnedHost;
   }
 
   @Override
@@ -290,20 +341,32 @@ public final class SshRobotTransport implements RobotTransport {
 
   /** Probes candidate hosts on TCP port 22 and caches the first reachable controller address. */
   public String discoverReachableHost() {
-    String found = findReachableHostOrNull();
+    String pinned = pinnedHost;
+    if (pinned != null) {
+      return pinned;
+    }
+    String found = findReachableHostOrNull(Long.MAX_VALUE);
     return found != null ? found : activeHost;
   }
 
-  private String findReachableHostOrNull() {
+  private String findReachableHostOrNull(long deadlineNs) {
+    String pinned = pinnedHost;
+    if (pinned != null) {
+      return probeTcpWithBudget(pinned, remainingMs(deadlineNs)) ? pinned : null;
+    }
     String current = activeHost;
-    if (current != null && tcpProbe.test(current)) {
+    if (current != null && probeTcpWithBudget(current, remainingMs(deadlineNs))) {
       return current;
     }
     for (String candidate : candidateHosts) {
       if (candidate.equals(current)) {
         continue;
       }
-      if (tcpProbe.test(candidate)) {
+      long rem = remainingMs(deadlineNs);
+      if (rem <= 0L) {
+        return null;
+      }
+      if (probeTcpWithBudget(candidate, rem)) {
         activeHost = candidate;
         return candidate;
       }
@@ -311,9 +374,37 @@ public final class SshRobotTransport implements RobotTransport {
     return null;
   }
 
-  private static boolean isTcp22Reachable(String host) {
+  private boolean probeTcpWithBudget(String host, long remainingMs) {
+    if (remainingMs <= 0L) {
+      return false;
+    }
+    if (!usesDefaultSocketProbe) {
+      return tcpProbe.test(host);
+    }
+    int probeMs = (int) Math.max(1L, Math.min(TCP_PROBE_TIMEOUT_MS, remainingMs));
+    return isTcp22Reachable(host, probeMs);
+  }
+
+  private static long deadlineFrom(Duration timeout) {
+    if (timeout == null || timeout.isZero() || timeout.isNegative()) {
+      return timeout == null ? Long.MAX_VALUE : System.nanoTime();
+    }
+    long nanos = timeout.toNanos();
+    long now = System.nanoTime();
+    return (Long.MAX_VALUE - now > nanos) ? (now + nanos) : Long.MAX_VALUE;
+  }
+
+  private static long remainingMs(long deadlineNs) {
+    if (deadlineNs == Long.MAX_VALUE) {
+      return Long.MAX_VALUE;
+    }
+    long diff = deadlineNs - System.nanoTime();
+    return diff <= 0L ? 0L : TimeUnit.NANOSECONDS.toMillis(diff);
+  }
+
+  private static boolean isTcp22Reachable(String host, int timeoutMs) {
     try (Socket s = new Socket()) {
-      s.connect(new InetSocketAddress(host, 22), TCP_PROBE_TIMEOUT_MS);
+      s.connect(new InetSocketAddress(host, 22), Math.max(1, timeoutMs));
       return true;
     } catch (IOException ignored) {
       return false;
@@ -322,32 +413,57 @@ public final class SshRobotTransport implements RobotTransport {
 
   @Override
   public boolean isReachable() {
-    String host = findReachableHostOrNull();
+    return isReachable(Duration.ofSeconds(COMMAND_TIMEOUT_SEC));
+  }
+
+  @Override
+  public boolean isReachable(Duration timeout) {
+    long deadlineNs = deadlineFrom(timeout);
+    if (remainingMs(deadlineNs) <= 0L) {
+      return false;
+    }
+    String pinned = pinnedHost;
+    if (pinned != null) {
+      if (!probeTcpWithBudget(pinned, remainingMs(deadlineNs))) {
+        return false;
+      }
+      return probeSshEcho(pinned, deadlineNs);
+    }
+    String host = findReachableHostOrNull(deadlineNs);
     if (host == null) {
       return false;
     }
-    Duration timeout = Duration.ofSeconds(COMMAND_TIMEOUT_SEC);
-    try {
-      ExecResult res = runSshOnHost(host, "echo OK", null, timeout);
-      if (res.exitCode() == 0 && res.stdout().contains("OK")) {
-        return true;
-      }
-    } catch (IOException ignored) {
+    if (probeSshEcho(host, deadlineNs)) {
+      return true;
     }
     for (String candidate : candidateHosts) {
-      if (candidate.equals(host) || !tcpProbe.test(candidate)) {
+      long rem = remainingMs(deadlineNs);
+      if (rem <= 0L) {
+        return false;
+      }
+      if (candidate.equals(host) || !probeTcpWithBudget(candidate, rem)) {
         continue;
       }
-      try {
-        ExecResult res = runSshOnHost(candidate, "echo OK", null, timeout);
-        if (res.exitCode() == 0 && res.stdout().contains("OK")) {
-          activeHost = candidate;
-          return true;
-        }
-      } catch (IOException ignored) {
+      if (probeSshEcho(candidate, deadlineNs)) {
+        activeHost = candidate;
+        return true;
       }
     }
     return false;
+  }
+
+  private boolean probeSshEcho(String host, long deadlineNs) {
+    long rem = remainingMs(deadlineNs);
+    if (rem <= 0L) {
+      return false;
+    }
+    Duration stepTimeout = Duration.ofMillis(Math.min(rem, COMMAND_TIMEOUT_SEC * 1_000L));
+    try {
+      ExecResult res = runSshOnHost(host, "echo OK", null, stepTimeout);
+      return res.exitCode() == 0 && res.stdout().contains("OK");
+    } catch (IOException ignored) {
+      return false;
+    }
   }
 
   @Override
@@ -375,7 +491,7 @@ public final class SshRobotTransport implements RobotTransport {
     String remoteCmd = prefix + "cat " + shQuote(remotePath);
     Duration effectiveTimeout =
         timeout != null ? timeout : Duration.ofSeconds(TRANSFER_TIMEOUT_SEC);
-    List<String> argv = buildSshInvocation(discoverReachableHost(), remoteCmd);
+    List<String> argv = buildSshInvocation(discoverReachableHost(), remoteCmd, effectiveTimeout);
     ProcessResult res =
         processRunner.runToFile(List.copyOf(argv), null, localTargetFile, effectiveTimeout);
     return toExecResult(res);
@@ -383,14 +499,19 @@ public final class SshRobotTransport implements RobotTransport {
 
   private ExecResult runSshOnHost(String host, String remoteCmd, byte[] stdin, Duration timeout)
       throws IOException {
-    List<String> argv = buildSshInvocation(host, remoteCmd);
+    List<String> argv = buildSshInvocation(host, remoteCmd, timeout);
     return toExecResult(processRunner.run(List.copyOf(argv), stdin, timeout));
   }
 
-  private List<String> buildSshInvocation(String host, String remoteCmd) {
+  private List<String> buildSshInvocation(String host, String remoteCmd, Duration timeout) {
+    int connectTimeoutSec = 3;
+    if (timeout != null && !timeout.isNegative() && !timeout.isZero()) {
+      long secs = (timeout.toMillis() + 999L) / 1_000L;
+      connectTimeoutSec = (int) Math.max(1L, Math.min(3L, secs));
+    }
     List<String> cmd = new ArrayList<>();
     cmd.add("ssh");
-    cmd.addAll(buildSshOptions());
+    cmd.addAll(buildSshOptions(connectTimeoutSec));
     cmd.add(user + "@" + host);
     cmd.add(formatRemoteCommandForOs(remoteCmd, isWindowsOs()));
     return cmd;

@@ -8,6 +8,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -330,14 +331,110 @@ public final class RobotBootstrapper {
       Consumer<String> progress,
       BiConsumer<RobotSetupStateStore.SetupStep, String> onStepVerified)
       throws IOException {
+    return bootstrap(
+        rawRobotId,
+        robot,
+        deployer,
+        sshPrivateKeyPath,
+        skipSshKey,
+        stablePackageZip,
+        forceDeploy,
+        setupMode,
+        allowSerialReplacement,
+        expectedHardwareSerial,
+        beforeWrite,
+        progress,
+        onStepVerified,
+        RobotSetupStateStore.SetupGuardPolicy.strictUnapproved(null));
+  }
+
+  BootstrapResult bootstrap(
+      String rawRobotId,
+      RobotFileOps robot,
+      PackageDeployer deployer,
+      Path sshPrivateKeyPath,
+      boolean skipSshKey,
+      Path stablePackageZip,
+      boolean forceDeploy,
+      RobotSetupStateStore.SetupMode setupMode,
+      boolean allowSerialReplacement,
+      String expectedHardwareSerial,
+      PreWriteAction beforeWrite,
+      Consumer<String> progress,
+      BiConsumer<RobotSetupStateStore.SetupStep, String> onStepVerified,
+      RobotSetupStateStore.SetupGuardPolicy guardPolicy)
+      throws IOException {
     Objects.requireNonNull(robot, "robot must not be null");
     Consumer<String> emit = progress != null ? progress : msg -> {};
     BiConsumer<RobotSetupStateStore.SetupStep, String> emitStep =
         onStepVerified != null ? onStepVerified : (s, m) -> {};
+    RobotSetupStateStore.SetupGuardPolicy policy =
+        guardPolicy != null
+            ? guardPolicy
+            : RobotSetupStateStore.SetupGuardPolicy.strictUnapproved(null);
     String robotId = normalizeAndValidateRobotId(rawRobotId);
     RobotSetupStateStore.SetupMode mode =
         setupMode != null ? setupMode : RobotSetupStateStore.SetupMode.FULL_STABLE;
     RobotFileOps recoveryOps = robot.forRecoveryRestore();
+    RobotFileOps safetyOps =
+        policy.allowBlankControllerCommissioning()
+            ? recoveryOps
+            : robot.withStrictLiveSafetySignal();
+
+    boolean acquiredPin = (robot.transport().pinnedHost() == null);
+    boolean pinnedReachable = true;
+    if (acquiredPin) {
+      pinnedReachable =
+          robot.pinDiscoveredHost(Duration.ofSeconds(SshRobotTransport.COMMAND_TIMEOUT_SEC));
+    }
+    try {
+      if (acquiredPin && !pinnedReachable) {
+        throw new SshAccessRequiredException(
+            "Controller did not respond on TCP port 22 ("
+                + robot.candidateHosts()
+                + "). Verify the USB/Ethernet or robot radio connection and complete the separate"
+                + " mentor SSH prerequisite (--install-ssh-key) before initializing.");
+      }
+      return executePinnedBootstrap(
+          robotId,
+          recoveryOps,
+          safetyOps,
+          deployer,
+          sshPrivateKeyPath,
+          skipSshKey,
+          stablePackageZip,
+          forceDeploy,
+          mode,
+          allowSerialReplacement,
+          expectedHardwareSerial,
+          beforeWrite,
+          emit,
+          emitStep,
+          policy);
+    } finally {
+      if (acquiredPin) {
+        robot.unpinHost();
+      }
+    }
+  }
+
+  private BootstrapResult executePinnedBootstrap(
+      String robotId,
+      RobotFileOps recoveryOps,
+      RobotFileOps safetyOps,
+      PackageDeployer deployer,
+      Path sshPrivateKeyPath,
+      boolean skipSshKey,
+      Path stablePackageZip,
+      boolean forceDeploy,
+      RobotSetupStateStore.SetupMode mode,
+      boolean allowSerialReplacement,
+      String expectedHardwareSerial,
+      PreWriteAction beforeWrite,
+      Consumer<String> emit,
+      BiConsumer<RobotSetupStateStore.SetupStep, String> emitStep,
+      RobotSetupStateStore.SetupGuardPolicy policy)
+      throws IOException {
 
     if (mode == RobotSetupStateStore.SetupMode.FULL_STABLE) {
       if (stablePackageZip == null) {
@@ -370,6 +467,7 @@ public final class RobotBootstrapper {
     boolean sshKeyInstalled = false;
     boolean usedInteractive = false;
     String preSerial = "";
+    String preIdObserved = "";
     boolean beforeWriteRan = false;
     boolean alreadyVerifiedNoWrite = false;
     DeployStamp alreadyVerifiedStamp = null;
@@ -387,17 +485,20 @@ public final class RobotBootstrapper {
     {
       recoveryOps.assertRobotDisabledForTransfer("bootstrapRoboRio:" + robotId);
       preSerial = readSerialQuietly(recoveryOps);
-      assertSerialAndOwnershipBeforeWrite(
-          robotId,
-          preSerial,
-          allowSerialReplacement,
-          expectedHardwareSerial,
-          recoveryOps,
-          deployer,
-          forceDeploy);
       String preIdRaw = recoveryOps.readRemoteText(FluxContracts.ROBOT_IDENTITY_FILENAME);
       String preId =
           preIdRaw != null ? preIdRaw.replace("\uFEFF", "").replace("\0", "").trim() : "";
+      preIdObserved = preId;
+      boolean allowReplacement = allowSerialReplacement && policy.mentorApproved();
+      assertSerialAndOwnershipBeforeWrite(
+          robotId,
+          preSerial,
+          allowReplacement,
+          expectedHardwareSerial,
+          recoveryOps,
+          deployer,
+          forceDeploy,
+          policy.allowUnregisteredSerial());
       if (robotId.equals(preId)) {
         if (stablePackageZip != null) {
           Optional<DeployStamp> matched =
@@ -422,20 +523,54 @@ public final class RobotBootstrapper {
           }
         }
       }
+      if (!alreadyVerifiedNoWrite) {
+        if (!preId.isEmpty() && !robotId.equalsIgnoreCase(preId)) {
+          throw new IllegalStateException(
+              "STOP: Wrong robot identity on controller (expected "
+                  + robotId
+                  + ", saw "
+                  + preId
+                  + "). No writes performed.");
+        }
+        assertWriteAllowed(
+            robotId,
+            preSerial,
+            preIdObserved,
+            allowReplacement,
+            expectedHardwareSerial,
+            safetyOps,
+            deployer,
+            forceDeploy,
+            policy);
+      }
       if (beforeWrite != null && !alreadyVerifiedNoWrite) {
-        beforeWrite.run(recoveryOps);
+        beforeWrite.run(safetyOps);
         beforeWriteRan = true;
-        recoveryOps.assertRobotDisabledForTransfer("bootstrapRoboRio:" + robotId);
-        String postBackupSerial = readSerialQuietly(recoveryOps);
+        String postBackupSerial = readSerialQuietly(safetyOps);
+        String postBackupIdRaw = safetyOps.readRemoteText(FluxContracts.ROBOT_IDENTITY_FILENAME);
+        String postBackupId =
+            postBackupIdRaw != null
+                ? postBackupIdRaw.replace("\uFEFF", "").replace("\0", "").trim()
+                : "";
+        if (!preIdObserved.equals(postBackupId)) {
+          throw new IllegalStateException(
+              "STOP: Controller identity changed during backup ("
+                  + preIdObserved
+                  + " -> "
+                  + postBackupId
+                  + "). No writes performed.");
+        }
         String lockedSerial = !preSerial.isEmpty() ? preSerial : expectedHardwareSerial;
-        assertSerialAndOwnershipBeforeWrite(
+        assertWriteAllowed(
             robotId,
             postBackupSerial,
-            allowSerialReplacement,
+            postBackupId,
+            allowReplacement,
             lockedSerial,
-            recoveryOps,
+            safetyOps,
             deployer,
-            forceDeploy);
+            forceDeploy,
+            policy);
         preSerial = postBackupSerial;
       }
     }
@@ -545,7 +680,7 @@ public final class RobotBootstrapper {
       Path keyPath = sshPrivateKeyPath != null ? sshPrivateKeyPath : defaultEd25519KeyPath();
       String pubKey =
           RobotFileOps.validateSshPublicKeyLine(keyInstaller.ensureLocalEd25519PublicKey(keyPath));
-      recoveryOps.installSshPublicKey(pubKey);
+      safetyOps.installSshPublicKey(pubKey);
       emit.accept("    SSH key verified.");
       sshKeyInstalled = true;
       emitStep.accept(RobotSetupStateStore.SetupStep.SSH_KEY_VERIFIED, "SSH key verified.");
@@ -553,26 +688,36 @@ public final class RobotBootstrapper {
       emit.accept("[" + step + "/" + totalSteps + "] Skipping SSH key setup (--skip-ssh-key).");
     }
 
+    boolean allowReplacement = allowSerialReplacement && policy.mentorApproved();
     if (beforeWrite != null && !beforeWriteRan) {
-      beforeWrite.run(recoveryOps);
-      recoveryOps.assertRobotDisabledForTransfer("bootstrapRoboRio:" + robotId);
-      String postBackupSerial = readSerialQuietly(recoveryOps);
+      beforeWrite.run(safetyOps);
+      String postBackupSerial = readSerialQuietly(safetyOps);
       String lockedSerial = !preSerial.isEmpty() ? preSerial : expectedHardwareSerial;
-      assertSerialAndOwnershipBeforeWrite(
+      assertWriteAllowed(
           robotId,
           postBackupSerial,
-          allowSerialReplacement,
+          preIdObserved,
+          allowReplacement,
           lockedSerial,
-          recoveryOps,
+          safetyOps,
           deployer,
-          forceDeploy);
+          forceDeploy,
+          policy);
       preSerial = postBackupSerial;
     }
 
     step++;
-    String existingIdRaw = recoveryOps.readRemoteText(FluxContracts.ROBOT_IDENTITY_FILENAME);
+    String existingIdRaw = safetyOps.readRemoteText(FluxContracts.ROBOT_IDENTITY_FILENAME);
     String existingId =
         existingIdRaw != null ? existingIdRaw.replace("\uFEFF", "").replace("\0", "").trim() : "";
+    if (!preIdObserved.equals(existingId)) {
+      throw new IllegalStateException(
+          "STOP: Controller identity changed before write ("
+              + preIdObserved
+              + " -> "
+              + existingId
+              + "). No writes performed.");
+    }
     boolean identityChanged = !robotId.equals(existingId);
     if (identityChanged) {
       emit.accept(
@@ -585,8 +730,20 @@ public final class RobotBootstrapper {
               + " = "
               + robotId
               + "...");
-      recoveryOps.assertRobotDisabledForTransfer("bootstrapRoboRio:" + robotId);
-      recoveryOps.writeRemoteText(FluxContracts.ROBOT_IDENTITY_FILENAME, robotId + "\n");
+      String nowSerial = readSerialQuietly(safetyOps);
+      String lockedSerial = !preSerial.isEmpty() ? preSerial : expectedHardwareSerial;
+      assertWriteAllowed(
+          robotId,
+          nowSerial,
+          existingId,
+          allowReplacement,
+          lockedSerial,
+          safetyOps,
+          deployer,
+          forceDeploy,
+          policy);
+      safetyOps.writeRemoteText(FluxContracts.ROBOT_IDENTITY_FILENAME, robotId + "\n");
+      preIdObserved = robotId;
       emitStep.accept(
           RobotSetupStateStore.SetupStep.IDENTITY_WRITTEN,
           "Wrote " + FluxContracts.ROBOT_IDENTITY_FILENAME + " = " + robotId);
@@ -632,8 +789,20 @@ public final class RobotBootstrapper {
               + stablePackageZip.getFileName()
               + "...");
       Objects.requireNonNull(deployer, "deployer must not be null when --package is provided");
+      String preDeploySerial = readSerialQuietly(safetyOps);
+      String lockedSerial = !preSerial.isEmpty() ? preSerial : expectedHardwareSerial;
+      assertWriteAllowed(
+          robotId,
+          preDeploySerial,
+          preIdObserved,
+          allowReplacement,
+          lockedSerial,
+          safetyOps,
+          deployer,
+          forceDeploy,
+          policy);
       DeployStamp deployedStamp =
-          deployer.deployPackage(stablePackageZip, recoveryOps, forceDeploy, robotId);
+          deployer.deployPackage(stablePackageZip, safetyOps, forceDeploy, robotId);
       if (deployer.didLastDeployModifyController()) {
         installedOrRestarted = true;
       }
@@ -715,8 +884,20 @@ public final class RobotBootstrapper {
         heartbeatConfirmed = true;
       } else {
         step++;
+        String preRestartSerial = readSerialQuietly(safetyOps);
+        String lockedSerial = !preSerial.isEmpty() ? preSerial : expectedHardwareSerial;
+        assertWriteAllowed(
+            robotId,
+            preRestartSerial,
+            preIdObserved,
+            allowReplacement,
+            lockedSerial,
+            safetyOps,
+            deployer,
+            forceDeploy,
+            policy);
         emit.accept("[" + step + "/" + totalSteps + "] Restarting robot code...");
-        recoveryOps.restartRobotCode();
+        safetyOps.restartRobotCode();
         installedOrRestarted = true;
         emitStep.accept(RobotSetupStateStore.SetupStep.RESTARTED, "Restarted robot code.");
         step++;
@@ -778,6 +959,65 @@ public final class RobotBootstrapper {
     }
   }
 
+  private static void assertWriteAllowed(
+      String robotId,
+      String observedSerial,
+      String observedIdentity,
+      boolean allowSerialReplacement,
+      String expectedHardwareSerial,
+      RobotFileOps safetyOps,
+      PackageDeployer deployer,
+      boolean forceDeploy,
+      RobotSetupStateStore.SetupGuardPolicy policy)
+      throws IOException {
+    safetyOps.assertRobotDisabledForTransfer("bootstrapRoboRio:" + robotId);
+    if (observedIdentity != null
+        && !observedIdentity.isBlank()
+        && !robotId.equalsIgnoreCase(observedIdentity.trim())) {
+      throw new IllegalStateException(
+          "STOP: Wrong robot identity on controller (expected "
+              + robotId
+              + ", saw "
+              + observedIdentity
+              + "). No writes performed.");
+    }
+    assertSerialAndOwnershipBeforeWrite(
+        robotId,
+        observedSerial,
+        allowSerialReplacement,
+        expectedHardwareSerial,
+        safetyOps,
+        deployer,
+        forceDeploy,
+        policy.allowUnregisteredSerial());
+    if (!policy.mentorApproved()) {
+      throw new IllegalStateException(
+          "STOP: Missing mentor approval. Have a mentor approve controller initialization/repair"
+              + " before any robot write or restart.");
+    }
+    if (policy.requireHardwareClearance()) {
+      RobotSetupStateStore.HardwareClearance clearance =
+          policy.clearanceStore() != null
+              ? policy.clearanceStore().loadHardwareClearance(robotId)
+              : RobotSetupStateStore.HardwareClearance.unresolved(
+                  robotId, "No hardware clearance store configured (default hold).");
+      if (!clearance.isClearedFor(robotId, observedSerial)) {
+        String serialText =
+            (observedSerial == null || observedSerial.isBlank()) ? "unknown" : observedSerial;
+        throw new IllegalStateException(
+            "STOP: Hardware hold — "
+                + robotId
+                + " (serial "
+                + serialText
+                + ") is not cleared for robot writes ("
+                + clearance.status()
+                + ": "
+                + clearance.reason()
+                + "). Software repair cannot clear a hardware hold.");
+      }
+    }
+  }
+
   private static void assertSerialAndOwnershipBeforeWrite(
       String robotId,
       String observedSerial,
@@ -785,11 +1025,16 @@ public final class RobotBootstrapper {
       String expectedHardwareSerial,
       RobotFileOps recoveryOps,
       PackageDeployer deployer,
-      boolean forceDeploy)
+      boolean forceDeploy,
+      boolean allowUnregistered)
       throws IOException {
     String serialErr =
         RobotSetupStateStore.checkHardwareSerial(
-            robotId, observedSerial, allowSerialReplacement, expectedHardwareSerial);
+            robotId,
+            observedSerial,
+            allowSerialReplacement,
+            expectedHardwareSerial,
+            allowUnregistered);
     if (serialErr != null) {
       throw new IllegalStateException(serialErr);
     }

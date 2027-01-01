@@ -7,17 +7,28 @@ import frc.flux.tray.RunPullPipeline.FmsSyncResult;
 import frc.flux.tray.RunPullPipeline.PullOptions;
 import frc.lib.fluxfig.FluxContracts;
 import frc.lib.fluxfig.FluxFig;
+import frc.lib.fluxfig.FluxJson;
 import frc.lib.fluxfig.FluxSystemSnapshot;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongSupplier;
 
 /**
@@ -507,6 +518,9 @@ public final class FluxTrayMain {
         System.out.print(TrayLabels.toCatalogJson());
         return 0;
       }
+      case HARDWARE_CLEARANCE -> {
+        return executeHardwareClearance(cmd, clockMs);
+      }
       case CHECK_UPDATE -> {
         String repo =
             cmd.optionOrDefault("--update-repo", GitHubReleaseUpdater.resolveDefaultRepo());
@@ -812,14 +826,25 @@ public final class FluxTrayMain {
     String host = cmd.optionOrNull("--host");
     boolean isSystemCore = cmd.hasFlag("--systemcore");
     boolean allowMissingHeartbeat = cmd.hasFlag("--allow-missing-heartbeat");
+    String trimmedHost = host != null ? host.trim() : "";
     List<String> hosts =
-        (host != null && !host.isBlank())
-            ? List.of(host.trim())
+        (!trimmedHost.isEmpty() && !"auto".equalsIgnoreCase(trimmedHost))
+            ? List.of(trimmedHost)
             : (isSystemCore
                 ? SshRobotTransport.SYSTEMCORE_CANDIDATE_HOSTS
                 : SshRobotTransport.ROBORIO_CANDIDATE_HOSTS);
     SshRobotTransport transport = new SshRobotTransport(hosts, isSystemCore);
     return new RobotFileOps(transport, lockout, clockMs, allowMissingHeartbeat);
+  }
+
+  static String resolveLaptopId(ParsedCommand cmd) {
+    if (cmd != null) {
+      String cliLaptop = cmd.optionOrNull("--laptop-id");
+      if (cliLaptop != null && !cliLaptop.isBlank()) {
+        return cliLaptop.trim();
+      }
+    }
+    return resolveLaptopId();
   }
 
   static String resolveLaptopId() {
@@ -995,6 +1020,41 @@ public final class FluxTrayMain {
     }
   }
 
+  private static int executeHardwareClearance(ParsedCommand cmd, LongSupplier clockMs)
+      throws IOException {
+    boolean setCleared = cmd.hasFlag("--cleared");
+    boolean setHold = cmd.hasFlag("--hold");
+    if (!setCleared && !setHold) {
+      System.err.println("ERROR: --hardware-clearance requires either --cleared or --hold.");
+      return FluxTrayCli.USAGE_EXIT_CODE;
+    }
+    String robotId = cmd.verbArg();
+    String serial = cmd.optionOrDefault("--serial", "");
+    String mentor = cmd.optionOrDefault("--mentor", "");
+    String reason = cmd.optionOrDefault("--reason", "");
+    Path stateDir = resolveStateDir(cmd);
+    RobotSetupStateStore store = new RobotSetupStateStore(stateDir, clockMs);
+    try {
+      RobotSetupStateStore.HardwareClearance rec =
+          store.recordMentorHardwareClearance(robotId, serial, setCleared, reason, mentor);
+      System.out.println(
+          "Hardware clearance recorded for "
+              + rec.robotId()
+              + " (serial="
+              + (rec.hardwareSerial().isEmpty() ? "NONE" : rec.hardwareSerial())
+              + "): "
+              + rec.status()
+              + " by "
+              + rec.mentorName()
+              + " — "
+              + rec.reason());
+      return 0;
+    } catch (IllegalArgumentException ex) {
+      System.err.println("ERROR: " + ex.getMessage());
+      return FluxTrayCli.USAGE_EXIT_CODE;
+    }
+  }
+
   private static int executeBootstrapRoboRio(ParsedCommand cmd, LongSupplier clockMs)
       throws IOException {
     String robotId;
@@ -1012,6 +1072,8 @@ public final class FluxTrayMain {
     boolean force = cmd.hasFlag("--force");
     boolean identityOnly = cmd.hasFlag("--identity-only");
     boolean allowSerialReplacement = cmd.hasFlag("--allow-serial-replacement");
+    boolean mentorApproved = cmd.hasFlag("--mentor-approved");
+    boolean mentorCommissioning = cmd.hasFlag("--mentor-commissioning");
     String expectedSerial = cmd.optionOrNull("--expected-serial");
     String requestedAttemptId = cmd.optionOrNull("--attempt-id");
     if (requestedAttemptId != null
@@ -1037,9 +1099,13 @@ public final class FluxTrayMain {
 
     RobotSafetyLockout lockout = new RobotSafetyLockout();
     RobotFileOps robot = buildRobotFileOps(cmd, lockout, clockMs);
-    PackageDeployer deployer = new PackageDeployer(lockout, resolveLaptopId(), clockMs);
+    PackageDeployer deployer = new PackageDeployer(lockout, resolveLaptopId(cmd), clockMs);
     RobotBootstrapper bootstrapper = new RobotBootstrapper();
     Path stateDir = resolveStateDir(cmd);
+    RobotSetupStateStore clearanceStore = new RobotSetupStateStore(stateDir, clockMs);
+    RobotSetupStateStore.SetupGuardPolicy guardPolicy =
+        RobotSetupStateStore.SetupGuardPolicy.strict(
+            clearanceStore, mentorApproved, mentorCommissioning, allowSerialReplacement);
     String hubOpt = cmd.optionOrNull("--hub");
     String logsOpt = cmd.optionOrNull("--logs-dir");
     Path hubDir;
@@ -1098,7 +1164,8 @@ public final class FluxTrayMain {
         logsDir,
         dsLogDir,
         attempt,
-        clockMs);
+        clockMs,
+        guardPolicy);
   }
 
   static int executeBootstrapWith(
@@ -1196,6 +1263,51 @@ public final class FluxTrayMain {
       AttemptJournal.AttemptHandle attempt,
       LongSupplier clockMs)
       throws IOException {
+    RobotSetupStateStore clearanceStore =
+        stateDir != null ? new RobotSetupStateStore(stateDir, clockMs) : null;
+    return executeBootstrapWith(
+        robotId,
+        stablePkg,
+        sshKey,
+        skipSshKey,
+        force,
+        setupMode,
+        allowSerialReplacement,
+        expectedSerial,
+        parentAttemptId,
+        robot,
+        deployer,
+        bootstrapper,
+        stateDir,
+        hubDir,
+        logsDir,
+        dsLogDir,
+        attempt,
+        clockMs,
+        RobotSetupStateStore.SetupGuardPolicy.strictUnapproved(clearanceStore));
+  }
+
+  static int executeBootstrapWith(
+      String robotId,
+      Path stablePkg,
+      Path sshKey,
+      boolean skipSshKey,
+      boolean force,
+      RobotSetupStateStore.SetupMode setupMode,
+      boolean allowSerialReplacement,
+      String expectedSerial,
+      String parentAttemptId,
+      RobotFileOps robot,
+      PackageDeployer deployer,
+      RobotBootstrapper bootstrapper,
+      Path stateDir,
+      Path hubDir,
+      Path logsDir,
+      Path dsLogDir,
+      AttemptJournal.AttemptHandle attempt,
+      LongSupplier clockMs,
+      RobotSetupStateStore.SetupGuardPolicy guardPolicy)
+      throws IOException {
     if (attempt != null && !attempt.saveStatus().saved()) {
       String msg =
           "Robot check blocked — Local attempt record is not writable ("
@@ -1253,6 +1365,7 @@ public final class FluxTrayMain {
     Path effectiveHub = hubDir != null ? hubDir : stateDir;
     boolean preferOutboxOnly = (logsDir == null);
     RobotBootstrapper.BootstrapResult res;
+    boolean verifiedReadbackOk = false;
     try {
       RobotBootstrapper.PreWriteAction backupPendingLogs =
           recoveryOps -> {
@@ -1341,7 +1454,10 @@ public final class FluxTrayMain {
                           detail,
                           robotId,
                           "",
-                          ""));
+                          ""),
+              guardPolicy != null
+                  ? guardPolicy
+                  : RobotSetupStateStore.SetupGuardPolicy.strictUnapproved(setupStore));
       if (attempt != null) {
         attempt.setObservedRobot(res.robotId());
       }
@@ -1357,11 +1473,44 @@ public final class FluxTrayMain {
       boolean fullVerified =
           res.heartbeatConfirmed()
               && (mode == RobotSetupStateStore.SetupMode.IDENTITY_ONLY || res.stablePromoted());
+      String effectiveCfg = "";
+      PackageDeployer.RecoveryCopyStatus recoveryCopy = null;
+      String readbackFailure = "";
       if (fullVerified && mode == RobotSetupStateStore.SetupMode.FULL_STABLE) {
-        String effectiveCfg = RobotSetupStateStore.readEffectiveConfigSummary(robot);
-        PackageDeployer.RecoveryCopyStatus recoveryCopy =
-            PackageDeployer.inspectRecoveryCopy(robot);
+        effectiveCfg = RobotSetupStateStore.readEffectiveConfigSummary(robot);
+        recoveryCopy = PackageDeployer.inspectRecoveryCopy(robot);
+        boolean cfgKnown = RobotSetupStateStore.isEffectiveConfigKnown(effectiveCfg);
+        boolean recOk = recoveryCopy != null && recoveryCopy.isReadable();
+        if (!cfgKnown || !recOk || res.seededStableStamp() == null) {
+          fullVerified = false;
+          readbackFailure =
+              !cfgKnown
+                  ? "effective settings unreadable after install (" + effectiveCfg + ")"
+                  : (!recOk
+                      ? "recovery copy is "
+                          + (recoveryCopy == null
+                              ? "UNKNOWN"
+                              : recoveryCopy.state() + " (" + recoveryCopy.summary() + ")")
+                      : "deploy stamp missing after install");
+        }
+      }
+      if (fullVerified && mode == RobotSetupStateStore.SetupMode.FULL_STABLE) {
+        verifiedReadbackOk = true;
+        String laptopId = deployer != null ? deployer.laptopId() : resolveLaptopId();
+        String baselineWarn =
+            trySaveVerifiedBaseline(
+                setupStore,
+                laptopId,
+                res.robotId(),
+                res.hardwareSerial(),
+                robot,
+                stablePkg,
+                res.seededStableStamp(),
+                effectiveCfg,
+                clockMs.getAsLong());
         String serialPart = res.hardwareSerial().isBlank() ? "UNKNOWN" : res.hardwareSerial();
+        String nextAction =
+            RobotSetupStateStore.RUN_GET_READY_NOTICE + " " + RobotSetupStateStore.ENABLE_NOTICE;
         String msg =
             "Robot setup verified for "
                 + res.robotId()
@@ -1378,10 +1527,11 @@ public final class FluxTrayMain {
                 + (res.installedOrRestarted()
                     ? ""
                     : "; already up to date — no reinstall or restart")
+                + (baselineWarn.isEmpty() ? "" : "; baseline note: " + baselineWarn)
                 + ") [checked "
                 + checkedIso
                 + "]. "
-                + RobotSetupStateStore.ENABLE_NOTICE;
+                + nextAction;
         setupSession[0] =
             setupStore.advanceVerifiedStep(
                 setupSession[0],
@@ -1392,18 +1542,15 @@ public final class FluxTrayMain {
                 res.hardwareSerial(),
                 seededVer);
         if (attempt != null) {
-          attempt.setNextAction(RobotSetupStateStore.ENABLE_NOTICE);
+          attempt.setNextAction(nextAction);
           attempt.finish(AttemptJournal.AttemptResult.SUCCESS, "0", msg);
         }
         if (linkJournal != null) {
           linkJournal.recordLinkedOutcome(
-              cleanParent,
-              "initialize-complete",
-              "ROBOT_SETUP_VERIFIED",
-              RobotSetupStateStore.ENABLE_NOTICE,
-              msg);
+              cleanParent, "initialize-complete", "ROBOT_SETUP_VERIFIED", nextAction, msg);
         }
       } else if (fullVerified) {
+        verifiedReadbackOk = true;
         String msg =
             "Identity only for "
                 + res.robotId()
@@ -1430,9 +1577,11 @@ public final class FluxTrayMain {
         }
       } else if (res.installedOrRestarted()) {
         String detail =
-            (res.verificationDetail() != null && !res.verificationDetail().isBlank())
-                ? res.verificationDetail()
-                : "heartbeat and recovery copy are still unverified";
+            !readbackFailure.isBlank()
+                ? readbackFailure
+                : ((res.verificationDetail() != null && !res.verificationDetail().isBlank())
+                    ? res.verificationDetail()
+                    : "heartbeat and recovery copy are still unverified");
         String unv =
             PostRestartVerifier.UNVERIFIED_PREFIX
                 + ": did not verify "
@@ -1462,9 +1611,11 @@ public final class FluxTrayMain {
         }
       } else {
         String detail =
-            (res.verificationDetail() != null && !res.verificationDetail().isBlank())
-                ? res.verificationDetail()
-                : "verification did not pass";
+            !readbackFailure.isBlank()
+                ? readbackFailure
+                : ((res.verificationDetail() != null && !res.verificationDetail().isBlank())
+                    ? res.verificationDetail()
+                    : "verification did not pass");
         String blocked = "Robot check blocked — " + detail + " [checked " + checkedIso + "].";
         setupSession[0] =
             setupStore.advanceVerifiedStep(
@@ -1565,9 +1716,7 @@ public final class FluxTrayMain {
       throw ex;
     }
 
-    boolean ok =
-        res.heartbeatConfirmed()
-            && (mode == RobotSetupStateStore.SetupMode.IDENTITY_ONLY || res.stablePromoted());
+    boolean ok = verifiedReadbackOk;
     if (ok && mode == RobotSetupStateStore.SetupMode.FULL_STABLE) {
       System.out.println(
           "Setup Verdict     : Robot setup verified ("
@@ -1575,6 +1724,7 @@ public final class FluxTrayMain {
               + " @ "
               + res.host()
               + (res.installedOrRestarted() ? ")" : "; no reinstall or restart)"));
+      System.out.println("Next Action       : " + RobotSetupStateStore.RUN_GET_READY_NOTICE);
       System.out.println("Enable Notice     : " + RobotSetupStateStore.ENABLE_NOTICE);
     } else if (ok) {
       System.out.println(
@@ -1634,13 +1784,228 @@ public final class FluxTrayMain {
     return ok ? 0 : (res.installedOrRestarted() ? 3 : 1);
   }
 
+  static final int TIMEOUT_EXIT_CODE = 4;
+
+  /** Options controlling read-only {@link #printRobotStatus(RobotFileOps, StatusCheckOptions)}. */
+  record StatusCheckOptions(
+      String expectedRobot,
+      Path expectedPackageZip,
+      boolean quick,
+      Path stateDir,
+      String laptopId,
+      String attemptId,
+      long deadlineMs,
+      Path resultFile,
+      boolean jsonOutput,
+      boolean recordBaseline) {}
+
+  /** Structured machine-readable readiness verdict emitted to launchers and the tray. */
+  record ReadinessResult(
+      String attemptId,
+      String laptopStatus,
+      String robotStatus,
+      String verificationMode,
+      String verificationDepth,
+      String verificationDepthNote,
+      boolean overallPass,
+      boolean timedOut,
+      String hardwareClearanceStatus,
+      boolean hardwareHold,
+      String reason,
+      String nextAction,
+      String robotId,
+      String hardwareSerial,
+      String host,
+      long elapsedMs,
+      long robotReadMs,
+      String checkedAt) {
+
+    String toJson() {
+      StringBuilder sb = new StringBuilder(512);
+      sb.append("{\n");
+      sb.append("  \"schemaVersion\": 1,\n");
+      jsonStr(sb, "attemptId", attemptId, true);
+      jsonStr(sb, "laptopStatus", laptopStatus, true);
+      jsonStr(sb, "robotStatus", robotStatus, true);
+      jsonStr(sb, "verificationMode", verificationMode, true);
+      jsonStr(sb, "verificationDepth", verificationDepth, true);
+      jsonStr(sb, "verificationDepthNote", verificationDepthNote, true);
+      sb.append("  \"overallPass\": ").append(overallPass).append(",\n");
+      sb.append("  \"timedOut\": ").append(timedOut).append(",\n");
+      jsonStr(sb, "hardwareClearanceStatus", hardwareClearanceStatus, true);
+      sb.append("  \"hardwareHold\": ").append(hardwareHold).append(",\n");
+      jsonStr(sb, "reason", reason, true);
+      jsonStr(sb, "nextAction", nextAction, true);
+      jsonStr(sb, "robotId", robotId, true);
+      jsonStr(sb, "hardwareSerial", hardwareSerial, true);
+      jsonStr(sb, "host", host, true);
+      sb.append("  \"elapsedMs\": ").append(elapsedMs).append(",\n");
+      sb.append("  \"robotReadMs\": ").append(robotReadMs).append(",\n");
+      jsonStr(sb, "checkedAt", checkedAt, false);
+      sb.append("}\n");
+      return sb.toString();
+    }
+
+    private static void jsonStr(StringBuilder sb, String key, String value, boolean comma) {
+      sb.append("  \"")
+          .append(key)
+          .append("\": \"")
+          .append(FluxJson.escape(value == null ? "" : value))
+          .append(comma ? "\",\n" : "\"\n");
+    }
+  }
+
+  private record StatusRunOutcome(int exitCode, String stdout, ReadinessResult result) {}
+
+  static String trySaveVerifiedBaseline(
+      RobotSetupStateStore setupStore,
+      String laptopId,
+      String robotId,
+      String hardwareSerial,
+      RobotFileOps robot,
+      Path stablePkg,
+      PackageDeployer.DeployStamp stamp,
+      String effectiveCfg,
+      long verifiedAtEpochMs) {
+    return trySaveVerifiedBaseline(
+        setupStore,
+        laptopId,
+        robotId,
+        hardwareSerial,
+        robot,
+        stablePkg,
+        stamp,
+        effectiveCfg,
+        verifiedAtEpochMs,
+        null,
+        Long.MAX_VALUE,
+        null);
+  }
+
+  static String trySaveVerifiedBaseline(
+      RobotSetupStateStore setupStore,
+      String laptopId,
+      String robotId,
+      String hardwareSerial,
+      RobotFileOps robot,
+      Path stablePkg,
+      PackageDeployer.DeployStamp stamp,
+      String effectiveCfg,
+      long verifiedAtEpochMs,
+      RemoteStatusProbe.MetadataSnapshot preCapturedMeta,
+      long deadlineNs,
+      AtomicBoolean discarded) {
+    if (setupStore == null
+        || stablePkg == null
+        || stamp == null
+        || !Files.isRegularFile(stablePkg)
+        || isDeadlineExpired(deadlineNs, discarded)) {
+      return "";
+    }
+    String normSerial = RobotSetupStateStore.normalizeHardwareSerial(hardwareSerial);
+    if (normSerial.isEmpty()) {
+      return "baseline skipped (hardware serial unreadable)";
+    }
+    try {
+      String pkgDigest = DriveWatcher.sha256File(stablePkg);
+      if (isDeadlineExpired(deadlineNs, discarded)) {
+        return "";
+      }
+      RemoteStatusProbe.MetadataSnapshot meta = preCapturedMeta;
+      if (meta == null) {
+        meta =
+            deadlineNs != Long.MAX_VALUE
+                ? RemoteStatusProbe.captureMetadata(
+                        robot,
+                        remainingBudget(
+                            deadlineNs, Duration.ofSeconds(SshRobotTransport.COMMAND_TIMEOUT_SEC)))
+                    .orElse(null)
+                : RemoteStatusProbe.captureMetadata(robot).orElse(null);
+      }
+      PackageDeployer.DeployStamp prevStamp = meta != null ? meta.prevStableStamp() : null;
+      String lastStableSha = meta != null ? meta.lastStableConfigSha() : "";
+      boolean prevParamsOk = meta != null && meta.prevStableParamsReadable();
+      if (meta == null) {
+        String rawPrev =
+            robot.readRemoteText("jars/prev_stable_deploy/" + FluxContracts.DEPLOY_STAMP_FILENAME);
+        prevStamp = PackageDeployer.DeployStamp.fromJson(rawPrev);
+        String rawSha = robot.readRemoteText(ConfigSwitcher.LAST_STABLE_CONFIG_SHA_FILE);
+        lastStableSha = rawSha != null ? rawSha.trim() : "";
+        String rawParams = robot.readRemoteText("jars/prev_stable_deploy/configs/parameters.csv");
+        prevParamsOk = rawParams != null && !rawParams.isBlank();
+      }
+      String recoveryId =
+          PackageDeployer.buildRecoveryIdentity(prevStamp, lastStableSha, prevParamsOk);
+      if (recoveryId.isEmpty()) {
+        return "baseline skipped (recovery metadata unreadable)";
+      }
+      String effSummary =
+          (effectiveCfg != null && !effectiveCfg.isBlank())
+              ? effectiveCfg
+              : (meta != null
+                  ? RobotSetupStateStore.formatEffectiveConfigSummary(
+                      meta.activeProfileRaw(), meta.newestRunMeta())
+                  : "");
+      RobotSetupStateStore.VerifiedBaseline baseline =
+          new RobotSetupStateStore.VerifiedBaseline(
+              (laptopId != null && !laptopId.isBlank()) ? laptopId : resolveLaptopId(),
+              robotId,
+              normSerial,
+              robot.controllerPlatform(),
+              pkgDigest,
+              stamp.packageName(),
+              stamp.gitSha(),
+              stamp.configSha(),
+              effSummary,
+              recoveryId,
+              verifiedAtEpochMs);
+      if (isDeadlineExpired(deadlineNs, discarded)) {
+        return "";
+      }
+      setupStore.saveVerifiedBaseline(baseline);
+      return "";
+    } catch (IOException | RuntimeException ex) {
+      return "could not save baseline ("
+          + (ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName())
+          + ")";
+    }
+  }
+
   private static int printRobotStatus(ParsedCommand cmd, LongSupplier clockMs) throws IOException {
     RobotSafetyLockout lockout = new RobotSafetyLockout();
     RobotFileOps robot = buildRobotFileOps(cmd, lockout, clockMs);
     String pkgOpt = cmd.optionOrNull("--package");
     Path expectedPkg = (pkgOpt != null && !pkgOpt.isBlank()) ? Path.of(pkgOpt.trim()) : null;
-    return printRobotStatus(
-        robot, cmd.optionOrNull("--robot"), expectedPkg, cmd.hasFlag("--quick"));
+    Path stateDir = resolveStateDir(cmd);
+    String resultOpt = cmd.optionOrNull("--result-file");
+    Path resultFile =
+        (resultOpt != null && !resultOpt.isBlank()) ? Path.of(resultOpt.trim()) : null;
+    long deadlineMs = 0L;
+    String deadlineOpt = cmd.optionOrNull("--deadline-ms");
+    if (deadlineOpt != null && !deadlineOpt.isBlank()) {
+      try {
+        deadlineMs = Long.parseLong(deadlineOpt.trim());
+        if (deadlineMs <= 0L) {
+          throw new NumberFormatException("must be positive");
+        }
+      } catch (NumberFormatException ex) {
+        System.err.println("ERROR: Invalid --deadline-ms: '" + deadlineOpt + "'");
+        return FluxTrayCli.USAGE_EXIT_CODE;
+      }
+    }
+    StatusCheckOptions opts =
+        new StatusCheckOptions(
+            cmd.optionOrNull("--robot"),
+            expectedPkg,
+            cmd.hasFlag("--quick"),
+            stateDir,
+            resolveLaptopId(cmd),
+            cmd.optionOrDefault("--attempt-id", ""),
+            deadlineMs,
+            resultFile,
+            cmd.hasFlag("--json"),
+            cmd.hasFlag("--record-baseline"));
+    return printRobotStatusWithOptions(robot, opts);
   }
 
   static int printRobotStatus(RobotFileOps robot, String expectedRobot) throws IOException {
@@ -1655,26 +2020,266 @@ public final class FluxTrayMain {
   static int printRobotStatus(
       RobotFileOps robot, String expectedRobot, Path expectedPackageZip, boolean quick)
       throws IOException {
-    if (!robot.isReachable()) {
-      PackageDeployer.RobotCodeStatus unreachable =
-          new PackageDeployer.RobotCodeStatus(
-              PackageDeployer.CodeGeneration.UNREACHABLE,
-              robot.controllerPlatform(),
-              "",
-              RobotFileOps.HeartbeatStatus.absent(),
-              null,
-              false,
-              RobotFileOps.RobotDiagnostics.empty());
-      printStatusRecord(unreachable);
-      return 2;
+    return printRobotStatusWithOptions(
+        robot,
+        new StatusCheckOptions(
+            expectedRobot,
+            expectedPackageZip,
+            quick,
+            null,
+            resolveLaptopId(),
+            "",
+            0L,
+            null,
+            false,
+            false));
+  }
+
+  static int printRobotStatusWithOptions(RobotFileOps robot, StatusCheckOptions options)
+      throws IOException {
+    long startNs = System.nanoTime();
+    long deadlineMs = options.deadlineMs();
+    long deadlineNs =
+        deadlineMs > 0L ? startNs + TimeUnit.MILLISECONDS.toNanos(deadlineMs) : Long.MAX_VALUE;
+    AtomicBoolean discarded = new AtomicBoolean(false);
+    StatusRunOutcome outcome;
+    if (deadlineMs > 0L) {
+      ExecutorService exec =
+          Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "fluxtray-robot-status");
+            t.setDaemon(true);
+            return t;
+          });
+      try {
+        CompletableFuture<StatusRunOutcome> fut =
+            CompletableFuture.supplyAsync(
+                () -> {
+                  try {
+                    return executeRobotStatusCheck(robot, options, startNs, deadlineNs, discarded);
+                  } catch (IOException ex) {
+                    throw new java.io.UncheckedIOException(ex);
+                  }
+                },
+                exec);
+        try {
+          outcome = fut.get(deadlineMs, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException te) {
+          discarded.set(true);
+          robot.transport().abortActiveOperations();
+          fut.cancel(true);
+          outcome = buildTimeoutOutcome(robot, options, startNs);
+        } catch (InterruptedException ie) {
+          discarded.set(true);
+          robot.transport().abortActiveOperations();
+          fut.cancel(true);
+          Thread.currentThread().interrupt();
+          outcome = buildTimeoutOutcome(robot, options, startNs);
+        } catch (ExecutionException ee) {
+          Throwable cause = ee.getCause();
+          if (cause instanceof java.io.UncheckedIOException uio) {
+            throw uio.getCause();
+          }
+          if (cause instanceof IOException io) {
+            throw io;
+          }
+          if (cause instanceof RuntimeException re) {
+            throw re;
+          }
+          throw new IOException("Robot status check failed", cause);
+        }
+      } finally {
+        exec.shutdownNow();
+      }
+      if (outcome.exitCode() != TIMEOUT_EXIT_CODE && System.nanoTime() > deadlineNs) {
+        discarded.set(true);
+        outcome = buildTimeoutOutcome(robot, options, startNs);
+      }
+    } else {
+      outcome = executeRobotStatusCheck(robot, options, startNs, deadlineNs, discarded);
     }
-    RemoteStatusProbe.MetadataSnapshot meta = RemoteStatusProbe.captureMetadata(robot).orElse(null);
-    PackageDeployer.RobotCodeStatus status =
-        meta != null
-            ? meta.toRobotCodeStatus(robot.controllerPlatform())
-            : PackageDeployer.inspectRobotCode(robot);
-    printStatusRecord(status);
-    if (status.generation() != PackageDeployer.CodeGeneration.UNREACHABLE) {
+
+    if (options.resultFile() != null) {
+      LocalFileSupport.writeStringAtomic(options.resultFile(), outcome.result().toJson(), true);
+    }
+    if (options.jsonOutput()) {
+      System.out.print(outcome.result().toJson());
+    } else {
+      System.out.print(outcome.stdout());
+    }
+    return outcome.exitCode();
+  }
+
+  private static Duration remainingBudget(long deadlineNs, Duration fallback) {
+    if (deadlineNs == Long.MAX_VALUE) {
+      return fallback;
+    }
+    long remNs = deadlineNs - System.nanoTime();
+    if (remNs <= 0L) {
+      return Duration.ZERO;
+    }
+    long remMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remNs));
+    return fallback != null && fallback.toMillis() < remMs ? fallback : Duration.ofMillis(remMs);
+  }
+
+  private static boolean isDeadlineExpired(long deadlineNs, AtomicBoolean discarded) {
+    return (discarded != null && discarded.get())
+        || (deadlineNs != Long.MAX_VALUE && System.nanoTime() >= deadlineNs);
+  }
+
+  private static StatusRunOutcome buildTimeoutOutcome(
+      RobotFileOps robot, StatusCheckOptions options, long startNs) {
+    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(Math.max(0L, System.nanoTime() - startNs));
+    String checkedAt = Instant.ofEpochMilli(robot.clockMs().getAsLong()).toString();
+    String expectedRobot = options.expectedRobot() != null ? options.expectedRobot().trim() : "";
+    String reason =
+        "Robot check exceeded deadline (" + options.deadlineMs() + " ms); late results discarded.";
+    String next = "Reconnect and retry (or check cable/radio; do not start repair on timeout).";
+    ReadinessResult rr =
+        new ReadinessResult(
+            options.attemptId(),
+            "NOT_CHECKED",
+            "NOT_VERIFIED",
+            "TIMED_OUT",
+            "NONE",
+            "",
+            false,
+            true,
+            "UNRESOLVED",
+            true,
+            reason,
+            next,
+            expectedRobot,
+            "",
+            robot.activeHost(),
+            elapsedMs,
+            elapsedMs,
+            checkedAt);
+    StringBuilder sb = new StringBuilder(256);
+    sb.append("Verification Mode : TIMED_OUT\n");
+    sb.append("Verification Depth: NONE\n");
+    sb.append("Setup Verdict     : Not verified — ").append(reason).append('\n');
+    sb.append("Next Action       : ").append(next).append('\n');
+    sb.append("Elapsed Ms        : ").append(elapsedMs).append('\n');
+    return new StatusRunOutcome(TIMEOUT_EXIT_CODE, sb.toString(), rr);
+  }
+
+  private static StatusRunOutcome buildUnreachableOutcome(
+      RobotFileOps robot, StatusCheckOptions options, long startNs, long readMs) {
+    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(Math.max(0L, System.nanoTime() - startNs));
+    String checkedAt = Instant.ofEpochMilli(robot.clockMs().getAsLong()).toString();
+    String expectedRobot = options.expectedRobot() != null ? options.expectedRobot().trim() : "";
+    PackageDeployer.RobotCodeStatus unreachable =
+        new PackageDeployer.RobotCodeStatus(
+            PackageDeployer.CodeGeneration.UNREACHABLE,
+            robot.controllerPlatform(),
+            "",
+            RobotFileOps.HeartbeatStatus.absent(),
+            null,
+            false,
+            RobotFileOps.RobotDiagnostics.empty());
+    String reason = "Robot controller did not respond over USB or robot radio.";
+    String next = "Reconnect and retry (do not run Initialize/Repair for a disconnected robot).";
+    ReadinessResult rr =
+        new ReadinessResult(
+            options.attemptId(),
+            "NOT_CHECKED",
+            "UNREACHABLE",
+            "UNREACHABLE",
+            "NONE",
+            "",
+            false,
+            false,
+            "UNRESOLVED",
+            true,
+            reason,
+            next,
+            expectedRobot,
+            "",
+            robot.activeHost(),
+            elapsedMs,
+            readMs,
+            checkedAt);
+    StringBuilder sb = new StringBuilder(256);
+    sb.append(formatStatusRecord(unreachable));
+    sb.append("Verification Mode : UNREACHABLE\n");
+    sb.append("Setup Verdict     : Robot unreachable — ").append(reason).append('\n');
+    sb.append("Next Action       : ").append(next).append('\n');
+    return new StatusRunOutcome(2, sb.toString(), rr);
+  }
+
+  private static StatusRunOutcome executeRobotStatusCheck(
+      RobotFileOps robot,
+      StatusCheckOptions options,
+      long startNs,
+      long deadlineNs,
+      AtomicBoolean discarded)
+      throws IOException {
+    String expectedRobot = options.expectedRobot();
+    Path expectedPackageZip = options.expectedPackageZip();
+    boolean quick = options.quick();
+    boolean acquiredPin = (robot.transport().pinnedHost() == null);
+    long readStartNs = System.nanoTime();
+    try {
+      if (isDeadlineExpired(deadlineNs, discarded)) {
+        return buildTimeoutOutcome(robot, options, startNs);
+      }
+      boolean isSsh = (robot.transport() instanceof SshRobotTransport);
+      if (acquiredPin) {
+        Duration pinBudget = remainingBudget(deadlineNs, RobotFileOps.COMMAND_TIMEOUT);
+        if (!robot.pinDiscoveredHost(pinBudget)) {
+          if (isDeadlineExpired(deadlineNs, discarded)) {
+            return buildTimeoutOutcome(robot, options, startNs);
+          }
+          long readMs =
+              TimeUnit.NANOSECONDS.toMillis(Math.max(0L, System.nanoTime() - readStartNs));
+          return buildUnreachableOutcome(robot, options, startNs, readMs);
+        }
+      }
+      if (!isSsh) {
+        Duration reachBudget = remainingBudget(deadlineNs, RobotFileOps.COMMAND_TIMEOUT);
+        if (!robot.isReachable(reachBudget)) {
+          if (isDeadlineExpired(deadlineNs, discarded)) {
+            return buildTimeoutOutcome(robot, options, startNs);
+          }
+          long readMs =
+              TimeUnit.NANOSECONDS.toMillis(Math.max(0L, System.nanoTime() - readStartNs));
+          return buildUnreachableOutcome(robot, options, startNs, readMs);
+        }
+      }
+      if (isDeadlineExpired(deadlineNs, discarded)) {
+        return buildTimeoutOutcome(robot, options, startNs);
+      }
+      RemoteStatusProbe.MetadataSnapshot meta;
+      try {
+        meta =
+            RemoteStatusProbe.captureMetadata(
+                    robot, remainingBudget(deadlineNs, RobotFileOps.COMMAND_TIMEOUT))
+                .orElse(null);
+      } catch (IOException ioEx) {
+        if (isDeadlineExpired(deadlineNs, discarded)) {
+          return buildTimeoutOutcome(robot, options, startNs);
+        }
+        if (isSsh) {
+          long readMs =
+              TimeUnit.NANOSECONDS.toMillis(Math.max(0L, System.nanoTime() - readStartNs));
+          return buildUnreachableOutcome(robot, options, startNs, readMs);
+        }
+        throw ioEx;
+      }
+      if (isDeadlineExpired(deadlineNs, discarded)) {
+        return buildTimeoutOutcome(robot, options, startNs);
+      }
+      ByteArrayOutputStream outBytes = new ByteArrayOutputStream(2048);
+      PrintStream out = new PrintStream(outBytes, true, StandardCharsets.UTF_8);
+      PackageDeployer.RobotCodeStatus status =
+          meta != null
+              ? meta.toRobotCodeStatus(robot.controllerPlatform())
+              : PackageDeployer.inspectRobotCode(robot);
+      out.print(formatStatusRecord(status));
+      if (status.generation() == PackageDeployer.CodeGeneration.UNREACHABLE) {
+        long readMs = TimeUnit.NANOSECONDS.toMillis(Math.max(0L, System.nanoTime() - readStartNs));
+        return buildUnreachableOutcome(robot, options, startNs, readMs);
+      }
       String identity = "";
       String serial = "";
       if (meta != null) {
@@ -1699,18 +2304,18 @@ public final class FluxTrayMain {
               ? ""
               : rawExpected.toUpperCase(Locale.ROOT);
       var regSerial = RobotSetupStateStore.registeredSerialForRobot(robotForSerial);
-      System.out.println(
+      out.println(
           "Robot Identity    : "
               + (identity != null && !identity.isBlank() ? identity : "UNKNOWN"));
-      System.out.println(
+      out.println(
           "Hardware Serial   : " + (serial != null && !serial.isBlank() ? serial : "UNKNOWN"));
-      System.out.println(
+      out.println(
           "Expected Serial   : "
               + (regSerial.isPresent()
                   ? regSerial.get() + " (" + robotForSerial + ")"
                   : "UNREGISTERED"));
       String serialMatch = RobotSetupStateStore.formatSerialMatchStatus(robotForSerial, serial);
-      System.out.println("Serial Match      : " + serialMatch);
+      out.println("Serial Match      : " + serialMatch);
       String hbTag = "UNKNOWN";
       try {
         RobotHeartbeatGuard.HeartbeatSample sample;
@@ -1758,9 +2363,9 @@ public final class FluxTrayMain {
                   + sample.heartbeatPid()
                   + ")";
         }
-        System.out.println("Heartbeat Live    : " + liveSummary);
+        out.println("Heartbeat Live    : " + liveSummary);
       } catch (IOException ignored) {
-        System.out.println("Heartbeat Live    : UNKNOWN");
+        out.println("Heartbeat Live    : UNKNOWN");
       }
       boolean runMetaPresent = false;
       String metaRobot = "UNKNOWN";
@@ -1771,18 +2376,14 @@ public final class FluxTrayMain {
         metaFile =
             meta != null ? meta.newestRunMeta() : PostRestartVerifier.readNewestRunMeta(robot);
         if (metaFile.exists() && metaFile.content() != null && !metaFile.content().isBlank()) {
-          var parsedMeta = frc.lib.fluxfig.FluxJson.parseFlatObject(metaFile.content());
+          var parsedMeta = FluxJson.parseFlatObject(metaFile.content());
           runMetaPresent = !parsedMeta.isEmpty();
-          metaRobot = frc.lib.fluxfig.FluxJson.optionalString(parsedMeta, "robotId", "UNKNOWN");
-          metaGit = frc.lib.fluxfig.FluxJson.optionalString(parsedMeta, "gitSha", "UNKNOWN");
-          metaCfg =
-              frc.lib.fluxfig.FluxJson.optionalString(
-                  parsedMeta, FluxContracts.CONFIG_SHA256_KEY, "UNKNOWN");
-          String metaCh =
-              frc.lib.fluxfig.FluxJson.optionalString(parsedMeta, "configChannel", "UNKNOWN");
-          String metaPreset =
-              frc.lib.fluxfig.FluxJson.optionalString(parsedMeta, "configPreset", "default");
-          System.out.println(
+          metaRobot = FluxJson.optionalString(parsedMeta, "robotId", "UNKNOWN");
+          metaGit = FluxJson.optionalString(parsedMeta, "gitSha", "UNKNOWN");
+          metaCfg = FluxJson.optionalString(parsedMeta, FluxContracts.CONFIG_SHA256_KEY, "UNKNOWN");
+          String metaCh = FluxJson.optionalString(parsedMeta, "configChannel", "UNKNOWN");
+          String metaPreset = FluxJson.optionalString(parsedMeta, "configPreset", "default");
+          out.println(
               "Run Metadata      : robot="
                   + metaRobot
                   + " git="
@@ -1794,10 +2395,10 @@ public final class FluxTrayMain {
                   + " preset="
                   + metaPreset);
         } else {
-          System.out.println("Run Metadata      : UNKNOWN (absent)");
+          out.println("Run Metadata      : UNKNOWN (absent)");
         }
       } catch (IOException | IllegalArgumentException ex) {
-        System.out.println("Run Metadata      : UNKNOWN (unreadable)");
+        out.println("Run Metadata      : UNKNOWN (unreadable)");
       }
       String effectiveConfig =
           meta != null
@@ -1816,16 +2417,40 @@ public final class FluxTrayMain {
       } catch (IOException | IllegalArgumentException ex) {
         directiveError = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
       }
+      RobotSetupStateStore setupStore =
+          options.stateDir() != null
+              ? new RobotSetupStateStore(options.stateDir(), robot.clockMs())
+              : null;
+      Optional<String> interruptedOpt =
+          setupStore != null ? setupStore.findInterruptedSetup(robotForSerial) : Optional.empty();
+      RobotSetupStateStore.HardwareClearance clearance =
+          setupStore != null
+              ? setupStore.loadHardwareClearance(robotForSerial)
+              : RobotSetupStateStore.HardwareClearance.unresolved(
+                  robotForSerial, "No state directory provided; hardware clearance unresolved.");
+      boolean hwCleared = clearance.isClearedFor(robotForSerial, serial);
+
       RemoteStatusProbe.HashSnapshot hashes = null;
       PackageDeployer.RecoveryCopyStatus recoveryCopy;
+      String hashErr = null;
       if (quick && meta != null) {
         recoveryCopy = meta.toQuickRecoveryCopyStatus();
       } else {
-        String hashErr = null;
         if (meta != null) {
+          if (isDeadlineExpired(deadlineNs, discarded)) {
+            return buildTimeoutOutcome(robot, options, startNs);
+          }
           try {
-            hashes = RemoteStatusProbe.captureHashes(robot, meta.activeJarPath()).orElse(null);
+            hashes =
+                RemoteStatusProbe.captureHashes(
+                        robot,
+                        meta.activeJarPath(),
+                        remainingBudget(deadlineNs, RemoteStatusProbe.HASH_TIMEOUT))
+                    .orElse(null);
           } catch (IOException ex) {
+            if (isDeadlineExpired(deadlineNs, discarded)) {
+              return buildTimeoutOutcome(robot, options, startNs);
+            }
             hashErr = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
           }
         }
@@ -1839,25 +2464,27 @@ public final class FluxTrayMain {
                   : PackageDeployer.inspectRecoveryCopy(robot);
         }
       }
+      if (isDeadlineExpired(deadlineNs, discarded)) {
+        return buildTimeoutOutcome(robot, options, startNs);
+      }
       String checkedAt = Instant.ofEpochMilli(robot.clockMs().getAsLong()).toString();
-      System.out.println("Effective Config  : " + effectiveConfig);
-      System.out.println(
+      out.println("Effective Config  : " + effectiveConfig);
+      out.println(
           "Recovery Copy     : " + recoveryCopy.state() + " (" + recoveryCopy.summary() + ")");
-      System.out.println("Checked At        : " + checkedAt);
+      out.println("Checked At        : " + checkedAt);
       RobotFileOps.LogErrorScanResult scan =
           meta != null ? meta.logScan() : robot.readRecentRobotLogErrorsDetailed(5);
       boolean hasFwMismatch = false;
       if (scan.isOk()) {
-        System.out.println("Recent Log Errors : " + scan.lines().size());
+        out.println("Recent Log Errors : " + scan.lines().size());
         for (String err : scan.lines()) {
           if (err.contains("FirmwareVersNotCompatible")) {
             hasFwMismatch = true;
           }
-          System.out.println("  ! " + err);
+          out.println("  ! " + err);
         }
       } else {
-        System.out.println(
-            "Recent Log Errors : UNKNOWN (" + scan.status() + ": " + scan.detail() + ")");
+        out.println("Recent Log Errors : UNKNOWN (" + scan.status() + ": " + scan.detail() + ")");
       }
       String consistencyVerdict =
           computeReadOnlySetupVerdict(
@@ -1877,22 +2504,32 @@ public final class FluxTrayMain {
               scan,
               hasFwMismatch);
       String verificationMode;
+      String verificationDepth = quick ? "QUICK_METADATA" : "FULL_READBACK";
+      String verificationDepthNote =
+          quick ? "metadata match, not proof of every byte" : "full read-back hash check";
       String verdict;
+      String reason = "";
+      String robotStatus = "BLOCKED";
+      boolean bundleMatched = false;
       if (expectedPackageZip != null) {
         String pkgFileName = expectedPackageZip.getFileName().toString();
         if (!Files.isRegularFile(expectedPackageZip)) {
-          System.out.println("Approved Bundle   : MISSING (" + pkgFileName + ")");
+          out.println("Approved Bundle   : MISSING (" + pkgFileName + ")");
           verificationMode = "APPROVED_BUNDLE_INVALID";
+          verificationDepth = "NONE";
+          verificationDepthNote = "";
           verdict =
               "Robot check blocked — Selected approved bundle not found ("
                   + pkgFileName
                   + "); stage a clean STABLE package and retry.";
+          robotStatus = "NEEDS_REPAIR";
         } else {
           try {
             FluxContracts.PackageManifest manifest =
                 PackageDeployer.validatePackageArchiveLocally(
                     expectedPackageZip, robot.controllerPlatform());
-            System.out.println(
+            String pkgDigest = DriveWatcher.sha256File(expectedPackageZip);
+            out.println(
                 "Approved Bundle   : "
                     + pkgFileName
                     + " ("
@@ -1906,30 +2543,128 @@ public final class FluxTrayMain {
                     + ")");
             if (!"STABLE".equalsIgnoreCase(manifest.channel()) || manifest.gitDirty()) {
               verificationMode = "APPROVED_BUNDLE_INVALID";
+              verificationDepth = "NONE";
+              verificationDepthNote = "";
               verdict =
                   "Robot check blocked — Selected bundle "
                       + pkgFileName
                       + " is not a clean STABLE package.";
+              robotStatus = "NEEDS_REPAIR";
             } else if (!"CONSISTENCY_OK".equals(consistencyVerdict)) {
               verificationMode = "APPROVED_BUNDLE_CHECK_BLOCKED";
               verdict = consistencyVerdict;
+              robotStatus = classifyBlockedRobotStatus(hbTag, serialMatch, consistencyVerdict);
             } else if (quick && meta != null) {
-              Optional<PackageDeployer.DeployStamp> quickMatched =
-                  PackageDeployer.checkAlreadyVerifiedStableQuick(
-                      expectedPackageZip, robot, robotForSerial, meta);
-              if (quickMatched.isPresent()) {
-                verificationMode = "QUICK_STAMP_MATCH";
-                verdict = "Robot setup verified (quick stamp check)";
+              String effLaptop =
+                  (options.laptopId() != null && !options.laptopId().isBlank())
+                      ? options.laptopId()
+                      : resolveLaptopId();
+              RobotSetupStateStore.VerifiedBaseline baseline =
+                  setupStore != null
+                      ? setupStore.loadVerifiedBaseline(effLaptop, robotForSerial).orElse(null)
+                      : null;
+              boolean needsFullFirst =
+                  interruptedOpt.isPresent()
+                      || baseline == null
+                      || !baseline.approvedPackageDigest().equalsIgnoreCase(pkgDigest);
+              if (needsFullFirst) {
+                String cause =
+                    interruptedOpt.isPresent()
+                        ? interruptedOpt.get()
+                        : (baseline == null
+                            ? "No verified baseline for this laptop and robot."
+                            : "Pinned approved package changed since last full verification.");
+                out.println(
+                    "Baseline Check    : FULL_CHECK_REQUIRED ("
+                        + cause
+                        + " Running full read-back first; no install.)");
+                if (isDeadlineExpired(deadlineNs, discarded)) {
+                  return buildTimeoutOutcome(robot, options, startNs);
+                }
+                verificationDepth = "FULL_READBACK";
+                verificationDepthNote = "full read-back hash check (fallback from quick)";
+                try {
+                  hashes =
+                      RemoteStatusProbe.captureHashes(
+                              robot,
+                              meta.activeJarPath(),
+                              remainingBudget(deadlineNs, RemoteStatusProbe.HASH_TIMEOUT))
+                          .orElse(null);
+                } catch (IOException ex) {
+                  if (isDeadlineExpired(deadlineNs, discarded)) {
+                    return buildTimeoutOutcome(robot, options, startNs);
+                  }
+                  hashErr =
+                      ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
+                }
+                if (isDeadlineExpired(deadlineNs, discarded)) {
+                  return buildTimeoutOutcome(robot, options, startNs);
+                }
+                if (hashErr != null) {
+                  verificationMode = "APPROVED_BUNDLE_CHECK_BLOCKED";
+                  verdict =
+                      "Not verified — Full read-back hash check failed ("
+                          + hashErr
+                          + "); run full check in Initialize/Repair.";
+                  robotStatus = "NOT_VERIFIED";
+                } else {
+                  Optional<PackageDeployer.DeployStamp> fullMatched =
+                      PackageDeployer.checkAlreadyVerifiedStable(
+                          expectedPackageZip, robot, robotForSerial, meta, hashes);
+                  if (fullMatched.isPresent()) {
+                    verificationMode = "APPROVED_BUNDLE_MATCH";
+                    bundleMatched = true;
+                    verdict = "Robot setup verified";
+                    if (options.recordBaseline()
+                        && setupStore != null
+                        && interruptedOpt.isEmpty()
+                        && !serial.isBlank()
+                        && !isDeadlineExpired(deadlineNs, discarded)) {
+                      trySaveVerifiedBaseline(
+                          setupStore,
+                          effLaptop,
+                          robotForSerial,
+                          serial,
+                          robot,
+                          expectedPackageZip,
+                          fullMatched.get(),
+                          effectiveConfig,
+                          robot.clockMs().getAsLong(),
+                          meta,
+                          deadlineNs,
+                          discarded);
+                    }
+                  } else {
+                    verificationMode = "APPROVED_BUNDLE_MISMATCH";
+                    verdict =
+                        "Robot check blocked — Controller does not match selected approved bundle "
+                            + pkgFileName
+                            + " ("
+                            + manifest.packageName()
+                            + " git="
+                            + manifest.gitSha()
+                            + "); run Initialize/Repair.";
+                    robotStatus = "NEEDS_REPAIR";
+                  }
+                }
               } else {
-                verificationMode = "APPROVED_BUNDLE_MISMATCH";
-                verdict =
-                    "Robot check blocked — Controller does not match selected approved bundle "
-                        + pkgFileName
-                        + " ("
-                        + manifest.packageName()
-                        + " git="
-                        + manifest.gitSha()
-                        + "); run guided Initialize Robot.";
+                PackageDeployer.QuickMatchResult quickRes =
+                    PackageDeployer.checkAlreadyVerifiedStableQuickWithBaseline(
+                        expectedPackageZip, robot, robotForSerial, meta, baseline, pkgDigest);
+                if (quickRes.matched()) {
+                  verificationMode = "QUICK_STAMP_MATCH";
+                  verificationDepth = "QUICK_METADATA";
+                  verificationDepthNote = "metadata match, not proof of every byte";
+                  bundleMatched = true;
+                  verdict = "Robot setup verified (quick metadata match — not proof of every byte)";
+                } else {
+                  verificationMode = "APPROVED_BUNDLE_MISMATCH";
+                  verdict =
+                      "Robot check blocked — Quick metadata check failed ("
+                          + quickRes.reason()
+                          + "); run full check or Initialize/Repair.";
+                  robotStatus = "NEEDS_REPAIR";
+                }
               }
             } else {
               Optional<PackageDeployer.DeployStamp> matched =
@@ -1937,7 +2672,33 @@ public final class FluxTrayMain {
                       expectedPackageZip, robot, robotForSerial, meta, hashes);
               if (matched.isPresent()) {
                 verificationMode = "APPROVED_BUNDLE_MATCH";
+                verificationDepth = "FULL_READBACK";
+                verificationDepthNote = "full read-back hash check";
+                bundleMatched = true;
                 verdict = "Robot setup verified";
+                if (options.recordBaseline()
+                    && setupStore != null
+                    && interruptedOpt.isEmpty()
+                    && !serial.isBlank()
+                    && !isDeadlineExpired(deadlineNs, discarded)) {
+                  String effLaptop =
+                      (options.laptopId() != null && !options.laptopId().isBlank())
+                          ? options.laptopId()
+                          : resolveLaptopId();
+                  trySaveVerifiedBaseline(
+                      setupStore,
+                      effLaptop,
+                      robotForSerial,
+                      serial,
+                      robot,
+                      expectedPackageZip,
+                      matched.get(),
+                      effectiveConfig,
+                      robot.clockMs().getAsLong(),
+                      meta,
+                      deadlineNs,
+                      discarded);
+                }
               } else {
                 verificationMode = "APPROVED_BUNDLE_MISMATCH";
                 verdict =
@@ -1948,19 +2709,23 @@ public final class FluxTrayMain {
                         + " git="
                         + manifest.gitSha()
                         + "); run guided Initialize Robot.";
+                robotStatus = "NEEDS_REPAIR";
               }
             }
           } catch (IOException | RuntimeException pkgEx) {
-            System.out.println("Approved Bundle   : INVALID (" + pkgFileName + ")");
+            out.println("Approved Bundle   : INVALID (" + pkgFileName + ")");
             verificationMode = "APPROVED_BUNDLE_INVALID";
+            verificationDepth = "NONE";
+            verificationDepthNote = "";
             verdict =
                 "Robot check blocked — Selected approved bundle is invalid ("
                     + pkgEx.getMessage()
                     + ").";
+            robotStatus = "NEEDS_REPAIR";
           }
         }
       } else {
-        System.out.println(
+        out.println(
             "Approved Bundle   : NONE (pass --package <STABLE.fluxpkg.zip> to verify against an"
                 + " approved bundle)");
         verificationMode = "CONSISTENCY_CHECK_ONLY";
@@ -1968,18 +2733,120 @@ public final class FluxTrayMain {
           verdict =
               "Robot check blocked — Consistency check passed, but no approved bundle was supplied"
                   + " (pass --package <STABLE.fluxpkg.zip> to verify).";
+          robotStatus = "BLOCKED";
         } else {
           verdict = consistencyVerdict;
+          robotStatus = classifyBlockedRobotStatus(hbTag, serialMatch, consistencyVerdict);
         }
       }
-      System.out.println("Verification Mode : " + verificationMode);
-      System.out.println("Setup Verdict     : " + verdict);
-      System.out.println("Enable Notice     : " + RobotSetupStateStore.ENABLE_NOTICE);
-      System.out.println(
+
+      boolean overallPass = false;
+      int exitCode = 1;
+      String nextAction;
+      if (bundleMatched && interruptedOpt.isPresent()) {
+        robotStatus = "INTERRUPTED_SETUP";
+        reason =
+            interruptedOpt.get()
+                + " Full read-only check matched; finish verification in Initialize/Repair (no"
+                + " reinstall expected).";
+        verdict = "Robot check blocked — " + reason;
+        nextAction = "Open Initialize/Repair (full check first, not reinstall).";
+        exitCode = 1;
+      } else if (bundleMatched && hwCleared) {
+        robotStatus = "PASS";
+        overallPass = true;
+        exitCode = 0;
+        reason =
+            quick && "QUICK_METADATA".equals(verificationDepth)
+                ? "Quick metadata match against verified baseline (not proof of every byte)."
+                : "Full read-back verification matched approved STABLE package.";
+        nextAction = "Start pre-drive checks (never permission to enable).";
+      } else if (bundleMatched) {
+        robotStatus = "HARDWARE_HOLD";
+        reason = "Hardware hold (" + clearance.status() + "): " + clearance.reason();
+        verdict = verdict + " — Hardware hold (not cleared for practice)";
+        nextAction =
+            "Hardware hold — stay Disabled and get a mentor to record hardware clearance (software"
+                + " repair cannot clear a hardware hold).";
+        exitCode = 1;
+      } else {
+        reason = verdict;
+        if ("NEEDS_REPAIR".equals(robotStatus)) {
+          nextAction = "Open Initialize/Repair.";
+        } else if ("NOT_VERIFIED".equals(robotStatus)) {
+          nextAction = "Reconnect and retry (or run full verification in Initialize/Repair).";
+        } else {
+          nextAction = "Stop and get a mentor (do not reinstall).";
+        }
+        exitCode = 1;
+      }
+
+      out.println(
+          "Hardware Clearance: "
+              + (hwCleared
+                  ? "CLEARED (by " + clearance.mentorName() + ")"
+                  : "HOLD [" + clearance.status() + "] — " + clearance.reason()));
+      out.println("Verification Mode : " + verificationMode);
+      out.println(
+          "Verification Depth: "
+              + verificationDepth
+              + (verificationDepthNote.isEmpty() ? "" : " (" + verificationDepthNote + ")"));
+      out.println("Setup Verdict     : " + verdict);
+      out.println("Next Action       : " + nextAction);
+      out.println("Enable Notice     : " + RobotSetupStateStore.ENABLE_NOTICE);
+      out.println(
           "Not Checked Here  : battery condition, live config validity, all-device CAN firmware"
               + " (verify in Driver Station, Elastic, and Phoenix Tuner X)");
+      long nowNs = System.nanoTime();
+      long elapsedMs = TimeUnit.NANOSECONDS.toMillis(Math.max(0L, nowNs - startNs));
+      long readMs = TimeUnit.NANOSECONDS.toMillis(Math.max(0L, nowNs - readStartNs));
+      out.println("Elapsed Ms        : " + elapsedMs);
+      ReadinessResult rr =
+          new ReadinessResult(
+              options.attemptId(),
+              "NOT_CHECKED",
+              robotStatus,
+              verificationMode,
+              verificationDepth,
+              verificationDepthNote,
+              overallPass,
+              false,
+              hwCleared ? "CLEARED" : clearance.status(),
+              !hwCleared,
+              reason,
+              nextAction,
+              robotForSerial.isEmpty() ? (identity != null ? identity : "") : robotForSerial,
+              serial != null ? serial : "",
+              robot.activeHost(),
+              elapsedMs,
+              readMs,
+              checkedAt);
+      return new StatusRunOutcome(exitCode, outBytes.toString(StandardCharsets.UTF_8), rr);
+    } finally {
+      if (acquiredPin) {
+        robot.unpinHost();
+      }
     }
-    return status.generation() == PackageDeployer.CodeGeneration.UNREACHABLE ? 2 : 0;
+  }
+
+  private static String classifyBlockedRobotStatus(
+      String hbTag, String serialMatch, String consistencyVerdict) {
+    if ("FRESH_ENABLED".equals(hbTag)
+        || "FRESH_FMS".equals(hbTag)
+        || "STALE_OR_STOPPED".equals(hbTag)
+        || "ABSENT".equals(hbTag)
+        || "CORRUPT".equals(hbTag)
+        || "UNKNOWN".equals(hbTag)
+        || (serialMatch != null
+            && (serialMatch.startsWith("MISMATCH")
+                || serialMatch.startsWith("UNKNOWN")
+                || serialMatch.startsWith("UNREGISTERED")))
+        || (consistencyVerdict != null
+            && (consistencyVerdict.contains("Expected robot")
+                || consistencyVerdict.contains("CAN device firmware")))) {
+      return "BLOCKED";
+    }
+    return "NEEDS_REPAIR";
   }
 
   private static String computeReadOnlySetupVerdict(

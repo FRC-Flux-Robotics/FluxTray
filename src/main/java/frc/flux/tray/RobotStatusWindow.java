@@ -464,7 +464,10 @@ final class RobotStatusWindow {
       frame.revalidate();
     }
     nextActionLabel.setText("Next action: " + computeNextAction(snap));
-    openSetupHeaderBtn.setVisible(snap.missingHeartbeat() && onOpenSetup != null);
+    boolean interruptedSetup =
+        snap.setupSession() != null
+            && snap.setupSession().status() == RobotSetupStateStore.SessionStatus.INTERRUPTED;
+    openSetupHeaderBtn.setVisible(interruptedSetup && onOpenSetup != null);
     AttemptJournal.SaveStatus js = snap.lastJournalSaveStatus();
     journalWarnLabel.setText(js != null && !js.saved() ? js.warning() : "");
 
@@ -535,7 +538,7 @@ final class RobotStatusWindow {
     attemptsArea.setCaretPosition(0);
   }
 
-  private static String computeNextAction(LiveStatusSnapshot snap) {
+  static String computeNextAction(LiveStatusSnapshot snap) {
     if (!snap.attentionReceipts().isEmpty()) {
       RunReceipt first = snap.attentionReceipts().get(0);
       return first.retryWhen();
@@ -547,7 +550,8 @@ final class RobotStatusWindow {
       return "Connect off-FMS in the pit to sync " + snap.pendingFmsCount() + " pending match(es).";
     }
     if (snap.missingHeartbeat()) {
-      return "No robot heartbeat detected — open Initialize Robot for guided setup.";
+      return "No robot heartbeat detected — check cable or radio and retry, or ask a mentor (do"
+          + " not reinstall for a crash or disconnect).";
     }
     if (snap.laptopUpdate() != null) {
       LaptopUpdateStateStore.RelaunchStatus rs = snap.laptopUpdate().state().relaunchStatus();

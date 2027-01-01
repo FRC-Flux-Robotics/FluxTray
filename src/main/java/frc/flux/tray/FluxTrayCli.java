@@ -42,7 +42,8 @@ public final class FluxTrayCli {
     CHECK_UPDATE("--check-update", ArgKind.NONE),
     SELF_UPDATE("--self-update", ArgKind.NONE),
     PRINT_SSH_CAPTURE_CMD("--print-ssh-capture-cmd", ArgKind.NONE),
-    PRINT_UI_LABELS("--print-ui-labels", ArgKind.NONE);
+    PRINT_UI_LABELS("--print-ui-labels", ArgKind.NONE),
+    HARDWARE_CLEARANCE("--hardware-clearance", ArgKind.REQUIRED);
 
     private final String flag;
     private final ArgKind argKind;
@@ -83,7 +84,15 @@ public final class FluxTrayCli {
           "--no-auto-update",
           "--supervised-auto-apply",
           "--quick",
-          "--verify");
+          "--verify",
+          "--json",
+          "--record-baseline",
+          "--mentor-approved",
+          "--mentor-commissioning",
+          "--cleared",
+          "--hold",
+          "--get-ready",
+          "--init-repair");
 
   private static final Set<String> VALUE_FLAGS =
       Set.of(
@@ -111,7 +120,13 @@ public final class FluxTrayCli {
           "--update-repo",
           "--attempt-id",
           "--setup-request-id",
-          "--expected-serial");
+          "--expected-serial",
+          "--deadline-ms",
+          "--result-file",
+          "--laptop-id",
+          "--serial",
+          "--mentor",
+          "--reason");
 
   /** Raised for any CLI syntax, verb-count, or unknown-flag error (maps to exit code 2). */
   public static final class CliUsageException extends IllegalArgumentException {
@@ -225,6 +240,22 @@ public final class FluxTrayCli {
     if (flags.contains("--quick") && flags.contains("--verify")) {
       throw new CliUsageException("Cannot combine --quick and --verify.");
     }
+    if (flags.contains("--get-ready") && flags.contains("--init-repair")) {
+      throw new CliUsageException("Cannot combine --get-ready and --init-repair.");
+    }
+    if (flags.contains("--cleared") && flags.contains("--hold")) {
+      throw new CliUsageException("Cannot combine --cleared and --hold.");
+    }
+    if (flags.contains("--mentor-commissioning") && !flags.contains("--mentor-approved")) {
+      throw new CliUsageException(
+          "--mentor-commissioning requires --mentor-approved (mentor-only blank controller"
+              + " setup).");
+    }
+    if (flags.contains("--allow-serial-replacement") && !flags.contains("--mentor-approved")) {
+      throw new CliUsageException(
+          "--allow-serial-replacement requires --mentor-approved (mentor-only controller"
+              + " replacement).");
+    }
 
     return new ParsedCommand(
         foundVerb,
@@ -270,9 +301,10 @@ public final class FluxTrayCli {
       java -jar dist/FluxTray.jar --sync-pending [<FLUX-10413-Hub-dir>] [--hub <dir>] [--logs-dir <dir>] [--state-dir <dir>] [--host <ip>] [--roborio|--systemcore] [--allow-missing-heartbeat]
       java -jar dist/FluxTray.jar --check-update [--update-repo <owner/repo>]
       java -jar dist/FluxTray.jar --self-update [--update-repo <owner/repo>]
-      java -jar dist/FluxTray.jar --robot-status [--host <ip>] [--robot <id>] [--package <stable.fluxpkg.zip>] [--quick|--verify] [--state-dir <dir>] [--roborio|--systemcore]
+      java -jar dist/FluxTray.jar --robot-status [--host <ip>] [--robot <id>] [--package <stable.fluxpkg.zip>] [--quick|--verify] [--record-baseline] [--deadline-ms <ms>] [--result-file <path>] [--json] [--laptop-id <id>] [--attempt-id <id>] [--state-dir <dir>] [--roborio|--systemcore]
       java -jar dist/FluxTray.jar --install-ssh-key [--host <ip>] [--roborio|--systemcore] [--ssh-key <path>] [--state-dir <dir>] [--attempt-id <id>]
-      java -jar dist/FluxTray.jar --bootstrap-roborio <ROBOT_ID> [--host <ip>] [--roborio|--systemcore] [--package <stable.fluxpkg.zip> | --identity-only] [--allow-serial-replacement] [--expected-serial <hex>] [--hub <dir>] [--logs-dir <dir>] [--ds-logs <dir>] [--state-dir <dir>] [--attempt-id <id>] [--ssh-key <path>] [--skip-ssh-key] [--force]
+      java -jar dist/FluxTray.jar --bootstrap-roborio <ROBOT_ID> [--host <ip>] [--roborio|--systemcore] [--package <stable.fluxpkg.zip> | --identity-only] [--mentor-approved] [--mentor-commissioning] [--allow-serial-replacement] [--expected-serial <hex>] [--laptop-id <id>] [--hub <dir>] [--logs-dir <dir>] [--ds-logs <dir>] [--state-dir <dir>] [--attempt-id <id>] [--ssh-key <path>] [--skip-ssh-key] [--force]
+      java -jar dist/FluxTray.jar --hardware-clearance <ROBOT_ID> --serial <hex> (--cleared|--hold) --mentor <name> --reason <text> [--state-dir <dir>]
       java -jar dist/FluxTray.jar --version
       java -jar dist/FluxTray.jar --print-ssh-capture-cmd
       java -jar dist/FluxTray.jar --print-ui-labels

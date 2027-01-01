@@ -626,7 +626,9 @@ public final class TrayController implements Closeable {
             && status != TrayStatus.ENABLED
             && status != TrayStatus.FMS_CONNECTED;
     if (showMissingHb) {
-      guidance += " No robot heartbeat found — open Initialize Robot for guided setup.";
+      guidance +=
+          " No robot heartbeat found — check cable or radio and retry, or ask a mentor (do not"
+              + " reinstall for a crash or disconnect).";
     }
     long last = lastContactEpochMs.get();
     long age = last > 0L ? Math.max(0L, nowMs - last) : -1L;
@@ -2079,9 +2081,15 @@ public final class TrayController implements Closeable {
       progressTracker.beginPhase("probe", "Checking robot (read-only)", 1, 1, 0L, 15_000L);
       String prevHost = robot.activeHost();
       RobotSetupStateStore.TargetProbeResult result = null;
+      boolean acquiredPin = false;
       try {
         if (host != null && !host.isBlank() && TrayBootstrapConsole.isSafeHostOrBlank(host)) {
           robot.preferHost(host.trim());
+        }
+        if (robot.transport().pinnedHost() == null) {
+          robot.pinDiscoveredHost(
+              java.time.Duration.ofSeconds(SshRobotTransport.COMMAND_TIMEOUT_SEC));
+          acquiredPin = (robot.transport().pinnedHost() != null);
         }
         result =
             RobotSetupStateStore.probeTarget(
@@ -2147,6 +2155,9 @@ public final class TrayController implements Closeable {
                 "STOP: " + msg);
         return result;
       } finally {
+        if (acquiredPin) {
+          robot.unpinHost();
+        }
         if (prevHost != null && !prevHost.isBlank()) {
           robot.preferHost(prevHost);
         }
@@ -2318,6 +2329,42 @@ public final class TrayController implements Closeable {
       Consumer<RobotSetupStateStore.SetupSession> onDone,
       RobotBootstrapper customBootstrapper,
       Path sshKeyPath) {
+    return submitRunGuidedRobotSetup(
+        robotId,
+        host,
+        stablePackageZip,
+        skipSshKey,
+        forceDeploy,
+        autoDeployWasPausedBefore,
+        setupMode,
+        allowSerialReplacement,
+        expectedHardwareSerial,
+        parentAttemptId,
+        false,
+        false,
+        progressListener,
+        onDone,
+        customBootstrapper,
+        sshKeyPath);
+  }
+
+  Future<RobotSetupStateStore.SetupSession> submitRunGuidedRobotSetup(
+      String robotId,
+      String host,
+      Path stablePackageZip,
+      boolean skipSshKey,
+      boolean forceDeploy,
+      boolean autoDeployWasPausedBefore,
+      RobotSetupStateStore.SetupMode setupMode,
+      boolean allowSerialReplacement,
+      String expectedHardwareSerial,
+      String parentAttemptId,
+      boolean mentorApproved,
+      boolean allowBlankControllerCommissioning,
+      Consumer<String> progressListener,
+      Consumer<RobotSetupStateStore.SetupSession> onDone,
+      RobotBootstrapper customBootstrapper,
+      Path sshKeyPath) {
     RobotSetupStateStore.SetupMode mode =
         setupMode != null ? setupMode : RobotSetupStateStore.SetupMode.FULL_STABLE;
     return actionExecutor.submit(() -> {
@@ -2408,9 +2455,15 @@ public final class TrayController implements Closeable {
                 0L);
         return session;
       }
+      boolean acquiredPin = false;
       try {
         if (host != null && !host.isBlank() && TrayBootstrapConsole.isSafeHostOrBlank(host)) {
           robot.preferHost(host.trim());
+        }
+        if (robot.transport().pinnedHost() == null) {
+          robot.pinDiscoveredHost(
+              java.time.Duration.ofSeconds(SshRobotTransport.COMMAND_TIMEOUT_SEC));
+          acquiredPin = (robot.transport().pinnedHost() != null);
         }
         emit.accept(
             "Re-checking target controller, serial, package, and ownership before any write...");
@@ -2606,6 +2659,12 @@ public final class TrayController implements Closeable {
             !probe.hardwareSerial().isBlank() ? probe.hardwareSerial() : expectedHardwareSerial;
         RobotBootstrapper bootstrapper =
             customBootstrapper != null ? customBootstrapper : new RobotBootstrapper();
+        RobotSetupStateStore.SetupGuardPolicy guardPolicy =
+            RobotSetupStateStore.SetupGuardPolicy.strict(
+                setupStore,
+                mentorApproved,
+                allowBlankControllerCommissioning,
+                allowSerialReplacement);
         RobotBootstrapper.BootstrapResult res =
             bootstrapper.bootstrap(
                 probe.intendedRobotId(),
@@ -2645,7 +2704,8 @@ public final class TrayController implements Closeable {
                     progressTracker.beginPhase(
                         "verify", "Verifying setup", totalSetupSteps, totalSetupSteps, 0L, 30_000L);
                   }
-                });
+                },
+                guardPolicy);
         String seededVer =
             (res.stablePromoted() && res.seededStableStamp() != null)
                 ? res.seededStableStamp().packageName() + " git=" + res.seededStableStamp().gitSha()
@@ -2659,13 +2719,44 @@ public final class TrayController implements Closeable {
         boolean fullVerified =
             res.heartbeatConfirmed()
                 && (mode == RobotSetupStateStore.SetupMode.IDENTITY_ONLY || res.stablePromoted());
+        String effectiveCfg = "";
+        PackageDeployer.RecoveryCopyStatus recoveryCopy = null;
+        String readbackFailure = "";
+        if (fullVerified && mode == RobotSetupStateStore.SetupMode.FULL_STABLE) {
+          effectiveCfg = RobotSetupStateStore.readEffectiveConfigSummary(robot);
+          recoveryCopy = PackageDeployer.inspectRecoveryCopy(robot);
+          boolean cfgKnown = RobotSetupStateStore.isEffectiveConfigKnown(effectiveCfg);
+          boolean recOk = recoveryCopy != null && recoveryCopy.isReadable();
+          if (!cfgKnown || !recOk || res.seededStableStamp() == null) {
+            fullVerified = false;
+            readbackFailure =
+                !cfgKnown
+                    ? "effective settings unreadable after install (" + effectiveCfg + ")"
+                    : (!recOk
+                        ? "recovery copy is "
+                            + (recoveryCopy == null
+                                ? "UNKNOWN"
+                                : recoveryCopy.state() + " (" + recoveryCopy.summary() + ")")
+                        : "deploy stamp missing after install");
+          }
+        }
         if (fullVerified && mode == RobotSetupStateStore.SetupMode.FULL_STABLE) {
           keepTargetHost = true;
           missingHeartbeatDetected = false;
-          String effectiveCfg = RobotSetupStateStore.readEffectiveConfigSummary(robot);
-          PackageDeployer.RecoveryCopyStatus recoveryCopy =
-              PackageDeployer.inspectRecoveryCopy(robot);
+          String baselineWarn =
+              FluxTrayMain.trySaveVerifiedBaseline(
+                  setupStore,
+                  deployer.laptopId(),
+                  res.robotId(),
+                  res.hardwareSerial(),
+                  robot,
+                  stablePackageZip,
+                  res.seededStableStamp(),
+                  effectiveCfg,
+                  clockMs.getAsLong());
           String serialPart = res.hardwareSerial().isBlank() ? "UNKNOWN" : res.hardwareSerial();
+          String nextAction =
+              RobotSetupStateStore.RUN_GET_READY_NOTICE + " " + RobotSetupStateStore.ENABLE_NOTICE;
           String doneMsg =
               "Robot setup verified for "
                   + res.robotId()
@@ -2682,10 +2773,11 @@ public final class TrayController implements Closeable {
                   + (res.installedOrRestarted()
                       ? ""
                       : "; already up to date — no reinstall or restart")
+                  + (baselineWarn.isEmpty() ? "" : "; baseline note: " + baselineWarn)
                   + ") [checked "
                   + checkedIso
                   + "]. "
-                  + RobotSetupStateStore.ENABLE_NOTICE;
+                  + nextAction;
           session =
               setupStore.advanceVerifiedStep(
                   box[0],
@@ -2700,15 +2792,11 @@ public final class TrayController implements Closeable {
                   ? res.seededStableStamp().configSha()
                   : "unknown";
           applyDrivingVerification(true, verifiedCfgSha, "STABLE", null);
-          attempt.setNextAction(RobotSetupStateStore.ENABLE_NOTICE);
+          attempt.setNextAction(nextAction);
           attempt.finish(AttemptJournal.AttemptResult.SUCCESS, "0", doneMsg);
           if (!cleanParent.isEmpty()) {
             attemptJournal.recordLinkedOutcome(
-                cleanParent,
-                "initialize-complete",
-                "ROBOT_SETUP_VERIFIED",
-                RobotSetupStateStore.ENABLE_NOTICE,
-                doneMsg);
+                cleanParent, "initialize-complete", "ROBOT_SETUP_VERIFIED", nextAction, doneMsg);
           }
           emit.accept("Effective config : " + effectiveCfg);
           emit.accept(
@@ -2748,9 +2836,11 @@ public final class TrayController implements Closeable {
           keepTargetHost = true;
           missingHeartbeatDetected = true;
           String detail =
-              (res.verificationDetail() != null && !res.verificationDetail().isBlank())
-                  ? res.verificationDetail()
-                  : "new program instance and recovery copy are still unverified";
+              !readbackFailure.isBlank()
+                  ? readbackFailure
+                  : ((res.verificationDetail() != null && !res.verificationDetail().isBlank())
+                      ? res.verificationDetail()
+                      : "new program instance and recovery copy are still unverified");
           String unvMsg =
               PostRestartVerifier.UNVERIFIED_PREFIX
                   + ": setup did not verify "
@@ -2904,6 +2994,9 @@ public final class TrayController implements Closeable {
         recordUserAlert("ERROR", "Initialize Robot Failed", msg);
         return session;
       } finally {
+        if (acquiredPin) {
+          robot.unpinHost();
+        }
         if (!keepTargetHost && prevHost != null && !prevHost.isBlank()) {
           robot.preferHost(prevHost);
         }

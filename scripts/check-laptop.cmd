@@ -3,6 +3,7 @@ chcp 65001 >nul <nul
 setlocal DisableDelayedExpansion
 
 set "SCRIPT_DIR=%~dp0"
+set "SELF_PATH=%~f0"
 set "FIRST_ARG=%~1"
 set "PS1=%SCRIPT_DIR%setup-ct-laptop.ps1"
 
@@ -21,6 +22,8 @@ set "PTR_FILE=%WORK_DIR%\report-%RUN_TAG%.txt"
 set "SYNC_FILE=%WORK_DIR%\sync-%RUN_TAG%.txt"
 set "ROBOT_FILE=%WORK_DIR%\robot-%RUN_TAG%.txt"
 set "WIZ_FILE=%WORK_DIR%\wizard-%RUN_TAG%.txt"
+set "RESULT_FILE=%WORK_DIR%\result-%RUN_TAG%.txt"
+set "RESULT_JSON=%WORK_DIR%\readiness-%RUN_TAG%.json"
 set "VERIFY_OUT=%WORK_DIR%\verify-%RUN_TAG%.txt"
 set "VERIFY_PS1=%WORK_DIR%\verify-bundle-%RUN_TAG%.ps1"
 set "BUNDLE_FILE=%WORK_DIR%\bundle-%RUN_TAG%.txt"
@@ -30,6 +33,9 @@ set "LAST_SYNC="
 set "LAST_ROBOT="
 set "LAST_WIZ="
 set "EXTRA_FLAGS="
+set "OPT_GETREADY=0"
+set "OPT_INITREPAIR=0"
+set "OPT_REPAIR=0"
 set "OPT_CHECK=0"
 set "OPT_DEV=0"
 set "OPT_NOLAUNCH=0"
@@ -38,8 +44,10 @@ set "OPT_OPENSETUP=0"
 set "OPT_QUICK=0"
 set "OPT_VERIFY=0"
 set "OPT_LAPTOP_ID="
+set "OPT_DEADLINE="
 set "BUNDLE_DIR="
 set "BATCH_MODE=0"
+set "STAY_INTERACTIVE=0"
 set "PS_RC=0"
 set "ATTEMPT_ID="
 set "ATTEMPT_DIR="
@@ -48,12 +56,7 @@ set "NEED_NEW_ATTEMPT=0"
 
 call :init_attempt
 
-set "PS_EXE=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
-if not exist "%PS_EXE%" call :find_pwsh
-if not defined PS_EXE goto :missing_ps
-
-if exist "%SCRIPT_DIR%bundles\" goto :verify_bundle
-goto :check_ps1
+goto :parse_args
 
 :find_pwsh
 where pwsh.exe >nul 2>&1 <nul
@@ -67,16 +70,480 @@ goto :eof
 :missing_ps
 call :record_attempt "FAILED" "find-powershell" "2" "PowerShell was not found on this laptop." "Ask a mentor or admin to restore Windows PowerShell, then retry."
 echo ====================================================================
-echo  FLUX 10413 - Start Practice / Check This Laptop
+echo  FLUX 10413 - Get Ready / Initialize-Repair
 echo ====================================================================
 echo.
 echo ERROR: PowerShell was not found on this laptop.
 echo Laptop blocked -- Ask a mentor or admin to restore Windows PowerShell, then retry.
 call :print_attempt_pointer
 echo.
-if "%FIRST_ARG%"=="" pause
+call :pause_if_interactive
 call :cleanup_files
 endlocal & exit /b 2
+
+:parse_args
+if "%~1"=="" goto :args_done
+if /i "%~1"=="--get-ready" (
+  set "OPT_GETREADY=1"
+  set "BATCH_MODE=1"
+  shift
+  goto :parse_args
+)
+if /i "%~1"=="--init-repair" (
+  set "OPT_INITREPAIR=1"
+  set "BATCH_MODE=1"
+  shift
+  goto :parse_args
+)
+if /i "%~1"=="--check" (
+  set "OPT_CHECK=1"
+  set "BATCH_MODE=1"
+  shift
+  goto :parse_args
+)
+if /i "%~1"=="--repair" (
+  set "OPT_REPAIR=1"
+  set "BATCH_MODE=1"
+  shift
+  goto :parse_args
+)
+if /i "%~1"=="--developer" (
+  set "OPT_DEV=1"
+  set "BATCH_MODE=1"
+  shift
+  goto :parse_args
+)
+if /i "%~1"=="--no-launch" (
+  set "OPT_NOLAUNCH=1"
+  set "BATCH_MODE=1"
+  shift
+  goto :parse_args
+)
+if /i "%~1"=="--skip-robot" (
+  set "OPT_SKIPROBOT=1"
+  set "BATCH_MODE=1"
+  shift
+  goto :parse_args
+)
+if /i "%~1"=="--open-setup" (
+  set "OPT_OPENSETUP=1"
+  set "BATCH_MODE=1"
+  shift
+  goto :parse_args
+)
+if /i "%~1"=="--quick" (
+  set "OPT_QUICK=1"
+  set "BATCH_MODE=1"
+  shift
+  goto :parse_args
+)
+if /i "%~1"=="--verify" (
+  set "OPT_VERIFY=1"
+  set "BATCH_MODE=1"
+  shift
+  goto :parse_args
+)
+if /i "%~1"=="--interactive" (
+  set "STAY_INTERACTIVE=1"
+  shift
+  goto :parse_args
+)
+if /i "%~1"=="--laptop-id" goto :parse_laptop_id
+if /i "%~1"=="--retry" goto :parse_retry
+if /i "%~1"=="--deadline-sec" goto :parse_deadline
+call :record_attempt "FAILED" "parse-args" "2" "Unknown launcher command-line option." "Run without extra flags or check usage."
+echo ERROR: Unknown option: "%~1"
+echo Usage: check-laptop.cmd [--get-ready ^| --init-repair] [--check] [--repair] [--developer] [--no-launch] [--skip-robot] [--open-setup] [--quick] [--verify] [--deadline-sec N] [--laptop-id id] [--retry id1,id2]
+call :print_attempt_pointer
+call :cleanup_files
+endlocal & exit /b 2
+
+:parse_laptop_id
+shift
+if "%~1"=="" goto :bad_laptop_id
+set "OPT_LAPTOP_ID=%~1"
+if "%OPT_LAPTOP_ID:~0,1%"=="-" goto :bad_laptop_id
+set "BATCH_MODE=1"
+shift
+goto :parse_args
+
+:bad_laptop_id
+call :record_attempt "FAILED" "parse-args" "2" "Missing or invalid --laptop-id value." "Pass a short non-PII identifier such as ct-ds-01."
+echo ERROR: --laptop-id requires a short non-PII identifier such as ct-ds-01.
+call :print_attempt_pointer
+call :cleanup_files
+endlocal & exit /b 2
+
+:parse_retry
+shift
+if "%~1"=="" goto :bad_retry
+set "LAST_FAILED=%~1"
+if "%LAST_FAILED:~0,1%"=="-" goto :bad_retry
+set "BATCH_MODE=1"
+shift
+goto :parse_args
+
+:bad_retry
+call :record_attempt "FAILED" "parse-args" "2" "Missing or invalid --retry value." "Pass a comma-separated list of check IDs."
+echo ERROR: --retry requires a comma-separated list of check IDs.
+call :print_attempt_pointer
+call :cleanup_files
+endlocal & exit /b 2
+
+:parse_deadline
+shift
+if "%~1"=="" goto :bad_deadline
+set "OPT_DEADLINE=%~1"
+echo %OPT_DEADLINE%| findstr /r "^[0-9][0-9]*$" >nul 2>&1
+if errorlevel 1 goto :bad_deadline
+if "%OPT_DEADLINE%"=="0" goto :bad_deadline
+set "BATCH_MODE=1"
+shift
+goto :parse_args
+
+:bad_deadline
+call :record_attempt "FAILED" "parse-args" "2" "Missing or invalid --deadline-sec value." "Pass a positive integer number of seconds, such as 15."
+echo ERROR: --deadline-sec requires a positive integer number of seconds.
+call :print_attempt_pointer
+call :cleanup_files
+endlocal & exit /b 2
+
+:conflict_error
+set "CONFLICT_MSG=%~1"
+call :record_attempt "FAILED" "parse-args" "2" "%CONFLICT_MSG%" "Choose either --get-ready, --check, or --init-repair without conflicting switches."
+echo ERROR: Conflicting options: %CONFLICT_MSG%
+call :print_attempt_pointer
+call :cleanup_files
+endlocal & exit /b 2
+
+:args_done
+if "%OPT_GETREADY%"=="1" (
+  if "%OPT_INITREPAIR%"=="1" call :conflict_error "Cannot combine --get-ready and --init-repair." & exit /b 2
+  if "%OPT_REPAIR%"=="1" call :conflict_error "Cannot combine --get-ready and --repair." & exit /b 2
+  if "%OPT_DEV%"=="1" call :conflict_error "Cannot combine --get-ready and --developer." & exit /b 2
+  if "%OPT_VERIFY%"=="1" call :conflict_error "Cannot combine --get-ready and --verify." & exit /b 2
+  if "%OPT_OPENSETUP%"=="1" call :conflict_error "Cannot combine --get-ready and --open-setup." & exit /b 2
+  if defined LAST_FAILED call :conflict_error "Cannot combine --get-ready and --retry." & exit /b 2
+)
+if "%OPT_CHECK%"=="1" (
+  if "%OPT_INITREPAIR%"=="1" call :conflict_error "Cannot combine --check and --init-repair." & exit /b 2
+  if "%OPT_REPAIR%"=="1" call :conflict_error "Cannot combine --check and --repair." & exit /b 2
+  if "%OPT_DEV%"=="1" call :conflict_error "Cannot combine --check and --developer." & exit /b 2
+  if "%OPT_OPENSETUP%"=="1" call :conflict_error "Cannot combine --check and --open-setup." & exit /b 2
+)
+if "%OPT_QUICK%"=="1" (
+  if "%OPT_VERIFY%"=="1" call :conflict_error "Cannot combine --quick and --verify." & exit /b 2
+)
+
+set "PS_EXE=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+if not exist "%PS_EXE%" call :find_pwsh
+if not defined PS_EXE goto :missing_ps
+
+if "%BATCH_MODE%"=="0" goto :menu
+
+if "%OPT_GETREADY%"=="1" (
+  set "OPT_CHECK=1"
+  set "EXTRA_FLAGS=-GetReady"
+) else if "%OPT_INITREPAIR%"=="1" (
+  set "OPT_CHECK=0"
+  set "EXTRA_FLAGS=-InitRepair"
+) else if "%OPT_CHECK%"=="1" (
+  set "EXTRA_FLAGS=-CheckOnly"
+) else if "%OPT_REPAIR%"=="1" (
+  set "OPT_CHECK=0"
+  set "OPT_INITREPAIR=1"
+  set "EXTRA_FLAGS=-InitRepair"
+)
+if "%OPT_DEV%"=="1" (
+  if defined EXTRA_FLAGS (
+    set "EXTRA_FLAGS=%EXTRA_FLAGS% -IncludeSourceCheckout"
+  ) else (
+    set "EXTRA_FLAGS=-IncludeSourceCheckout"
+  )
+)
+if "%OPT_NOLAUNCH%"=="1" (
+  if defined EXTRA_FLAGS (
+    set "EXTRA_FLAGS=%EXTRA_FLAGS% -NoLaunch"
+  ) else (
+    set "EXTRA_FLAGS=-NoLaunch"
+  )
+)
+if "%OPT_SKIPROBOT%"=="1" (
+  if defined EXTRA_FLAGS (
+    set "EXTRA_FLAGS=%EXTRA_FLAGS% -SkipRobotCheck"
+  ) else (
+    set "EXTRA_FLAGS=-SkipRobotCheck"
+  )
+)
+if "%OPT_OPENSETUP%"=="1" (
+  if defined EXTRA_FLAGS (
+    set "EXTRA_FLAGS=%EXTRA_FLAGS% -OpenSetup"
+  ) else (
+    set "EXTRA_FLAGS=-OpenSetup"
+  )
+)
+if "%OPT_QUICK%"=="1" (
+  if not "%OPT_GETREADY%"=="1" (
+    if defined EXTRA_FLAGS (
+      set "EXTRA_FLAGS=%EXTRA_FLAGS% -Quick"
+    ) else (
+      set "EXTRA_FLAGS=-Quick"
+    )
+  )
+)
+if "%OPT_VERIFY%"=="1" (
+  if defined EXTRA_FLAGS (
+    set "EXTRA_FLAGS=%EXTRA_FLAGS% -Verify"
+  ) else (
+    set "EXTRA_FLAGS=-Verify"
+  )
+)
+if "%OPT_GETREADY%"=="1" goto :prepare_get_ready
+goto :prepare_kit_or_local
+
+:menu
+echo.
+echo ====================================================================
+echo  FLUX 10413 - Prepare for Practice
+echo  (No Java or robot source checkout required)
+echo ====================================================================
+echo.
+echo  [1] Get Ready - check this laptop and robot for practice (default, no changes)
+echo  [2] Initialize/Repair - set up a new laptop/robot or fix a problem
+echo  [A] Advanced - check only, developer setup, or full verify
+echo  [Q] Quit
+echo.
+set "PICK="
+set /p "PICK=Choose an option [1/2/A/Q] (default 1): "
+if not defined PICK set "PICK=1"
+if /i "%PICK%"=="1" (
+  set "OPT_GETREADY=1"
+  set "OPT_INITREPAIR=0"
+  set "OPT_REPAIR=0"
+  set "OPT_CHECK=1"
+  set "OPT_DEV=0"
+  set "OPT_OPENSETUP=0"
+  set "OPT_QUICK=0"
+  set "OPT_VERIFY=0"
+  set "EXTRA_FLAGS=-GetReady"
+  set "LAST_FAILED="
+  goto :prepare_get_ready
+)
+if /i "%PICK%"=="2" (
+  set "OPT_GETREADY=0"
+  set "OPT_INITREPAIR=1"
+  set "OPT_REPAIR=1"
+  set "OPT_CHECK=0"
+  set "OPT_DEV=0"
+  set "OPT_OPENSETUP=0"
+  set "OPT_QUICK=0"
+  set "OPT_VERIFY=0"
+  set "EXTRA_FLAGS=-InitRepair"
+  set "LAST_FAILED="
+  goto :prepare_kit_or_local
+)
+if /i "%PICK%"=="A" goto :advanced_menu
+if /i "%PICK%"=="Q" goto :cleanup_ok
+echo Unrecognized choice.
+goto :menu
+
+:advanced_menu
+echo.
+echo ====================================================================
+echo  FLUX 10413 - Advanced Options
+echo ====================================================================
+echo.
+echo  [1] Check only (make no changes)
+echo  [2] Developer setup (also clone/update robot source repo)
+echo  [4] Full Initialize Robot - prepare laptop, inspect robot, open guided setup
+echo  [V] Full Verify and Repair - deep SHA-256 check of laptop and robot
+echo  [B] Back to main menu
+echo  [Q] Quit
+echo.
+set "APICK="
+set /p "APICK=Choose an option [1/2/4/V/B/Q] (default B): "
+if not defined APICK set "APICK=B"
+if /i "%APICK%"=="1" (
+  set "OPT_GETREADY=0"
+  set "OPT_INITREPAIR=0"
+  set "OPT_REPAIR=0"
+  set "OPT_CHECK=1"
+  set "OPT_DEV=0"
+  set "OPT_OPENSETUP=0"
+  set "OPT_QUICK=0"
+  set "OPT_VERIFY=0"
+  set "EXTRA_FLAGS=-CheckOnly"
+  set "LAST_FAILED="
+  goto :prepare_kit_or_local
+)
+if /i "%APICK%"=="2" (
+  set "OPT_GETREADY=0"
+  set "OPT_INITREPAIR=1"
+  set "OPT_REPAIR=0"
+  set "OPT_CHECK=0"
+  set "OPT_DEV=1"
+  set "OPT_OPENSETUP=0"
+  set "OPT_QUICK=0"
+  set "OPT_VERIFY=0"
+  set "EXTRA_FLAGS=-IncludeSourceCheckout"
+  set "LAST_FAILED="
+  goto :prepare_kit_or_local
+)
+if /i "%APICK%"=="4" (
+  set "OPT_GETREADY=0"
+  set "OPT_INITREPAIR=1"
+  set "OPT_REPAIR=0"
+  set "OPT_CHECK=0"
+  set "OPT_DEV=0"
+  set "OPT_OPENSETUP=1"
+  set "OPT_QUICK=0"
+  set "OPT_VERIFY=0"
+  set "EXTRA_FLAGS=-InitRepair -OpenSetup"
+  set "LAST_FAILED="
+  goto :prepare_kit_or_local
+)
+if /i "%APICK%"=="V" (
+  set "OPT_GETREADY=0"
+  set "OPT_INITREPAIR=1"
+  set "OPT_REPAIR=1"
+  set "OPT_CHECK=0"
+  set "OPT_DEV=0"
+  set "OPT_OPENSETUP=0"
+  set "OPT_QUICK=0"
+  set "OPT_VERIFY=1"
+  set "EXTRA_FLAGS=-InitRepair -Verify"
+  set "LAST_FAILED="
+  goto :prepare_kit_or_local
+)
+if /i "%APICK%"=="B" goto :menu
+if /i "%APICK%"=="Q" goto :cleanup_ok
+echo Unrecognized choice.
+goto :advanced_menu
+
+:prepare_get_ready
+rem Get Ready stays strictly local and never inspects Drive bundles\.
+set "BUNDLE_DIR="
+set "PS1=%SCRIPT_DIR%setup-ct-laptop.ps1"
+if not exist "%PS1%" (
+  if defined FLUX_INSTALL_DIR (
+    set "LOCAL_GR_DIR=%FLUX_INSTALL_DIR%"
+  ) else (
+    set "LOCAL_GR_DIR=C:\Flux10413"
+  )
+  goto :handoff_local_get_ready
+)
+if exist "%SCRIPT_DIR%installed-manifest.sha256" goto :verify_local_manifest
+if exist "%SCRIPT_DIR%bundle-manifest.sha256" goto :verify_flat_bundle_manifest
+goto :check_ps1
+
+:handoff_local_get_ready
+if "%LOCAL_GR_DIR:~-1%"=="\" set "LOCAL_GR_DIR=%LOCAL_GR_DIR:~0,-1%"
+set "LOCAL_GR_CMD=%LOCAL_GR_DIR%\check-laptop.cmd"
+if /i "%LOCAL_GR_CMD%"=="%SELF_PATH%" goto :check_ps1
+if not exist "%LOCAL_GR_CMD%" goto :get_ready_not_installed
+set "HANDOFF_ARGS=--get-ready"
+if "%BATCH_MODE%"=="0" set "HANDOFF_ARGS=%HANDOFF_ARGS% --interactive"
+if "%BATCH_MODE%"=="1" if "%STAY_INTERACTIVE%"=="1" set "HANDOFF_ARGS=%HANDOFF_ARGS% --interactive"
+if "%OPT_NOLAUNCH%"=="1" set "HANDOFF_ARGS=%HANDOFF_ARGS% --no-launch"
+if "%OPT_SKIPROBOT%"=="1" set "HANDOFF_ARGS=%HANDOFF_ARGS% --skip-robot"
+if defined OPT_DEADLINE set "HANDOFF_ARGS=%HANDOFF_ARGS% --deadline-sec %OPT_DEADLINE%"
+if defined OPT_LAPTOP_ID set "HANDOFF_ARGS=%HANDOFF_ARGS% --laptop-id %OPT_LAPTOP_ID%"
+echo Handing off Get Ready to local install: "%LOCAL_GR_CMD%"
+call "%LOCAL_GR_CMD%" %HANDOFF_ARGS%
+set "PS_RC=%ERRORLEVEL%"
+if "%PS_RC%"=="0" (
+  call :record_attempt "SUCCESS" "handoff-local" "0" "Local Get Ready launcher finished with exit 0." "Review the local Get Ready report."
+) else (
+  call :record_attempt "FAILED" "handoff-local" "%PS_RC%" "Local Get Ready launcher exited with code %PS_RC%." "Review the local Get Ready report."
+)
+goto :cleanup_exit
+
+:get_ready_not_installed
+call :record_attempt "FAILED" "not-installed" "1" "Local Get Ready install not found." "Run [2] Initialize/Repair from a verified practice kit first."
+echo ====================================================================
+echo  FLUX 10413 - Get Ready Not Installed Yet
+echo ====================================================================
+echo.
+echo Local Get Ready is not installed at "%LOCAL_GR_DIR%\check-laptop.cmd".
+echo Laptop blocked -- Run [2] Initialize/Repair first to install and verify tools.
+echo No installed files were changed.
+call :print_attempt_pointer
+echo.
+call :pause_if_interactive
+set "PS_RC=1"
+goto :cleanup_exit
+
+:prepare_kit_or_local
+set "BUNDLE_DIR="
+set "PS1=%SCRIPT_DIR%setup-ct-laptop.ps1"
+if exist "%SCRIPT_DIR%bundles\" goto :verify_bundle
+if exist "%SCRIPT_DIR%bundle-manifest.sha256" goto :verify_flat_bundle_manifest
+if exist "%SCRIPT_DIR%installed-manifest.sha256" goto :verify_local_manifest
+goto :check_ps1
+
+:verify_local_manifest
+call :verify_single_manifest "%SCRIPT_DIR%installed-manifest.sha256" "%SCRIPT_DIR:~0,-1%" "installed-manifest.sha256"
+if not "%V_RC%"=="0" goto :manifest_bad
+goto :check_ps1
+
+:verify_flat_bundle_manifest
+call :verify_single_manifest "%SCRIPT_DIR%bundle-manifest.sha256" "%SCRIPT_DIR:~0,-1%" "bundle-manifest.sha256"
+if not "%V_RC%"=="0" goto :bundle_bad
+set "BUNDLE_DIR=%SCRIPT_DIR:~0,-1%"
+goto :check_ps1
+
+:verify_single_manifest
+set "M_FILE=%~1"
+set "M_DIR=%~2"
+set "M_LABEL=%~3"
+if exist "%VERIFY_OUT%" del /f /q "%VERIFY_OUT%" >nul 2>&1
+> "%VERIFY_PS1%" echo $ErrorActionPreference = 'Stop'
+>> "%VERIFY_PS1%" echo $mPath = $args[0]
+>> "%VERIFY_PS1%" echo $bDir = $args[1]
+>> "%VERIFY_PS1%" echo if (-not (Test-Path -LiteralPath $mPath -PathType Leaf)) { Write-Host ('Missing manifest: ' + $mPath); exit 3 }
+>> "%VERIFY_PS1%" echo $hasSetup = $false
+>> "%VERIFY_PS1%" echo $count = 0
+>> "%VERIFY_PS1%" echo foreach ($raw in @(Get-Content -LiteralPath $mPath -Encoding UTF8)) {
+>> "%VERIFY_PS1%" echo   $line = ''; if ($null -ne $raw) { $line = $raw.Trim() }
+>> "%VERIFY_PS1%" echo   if ([string]::IsNullOrEmpty($line) -or $line.StartsWith('#')) { continue }
+>> "%VERIFY_PS1%" echo   if ($line -notmatch '^^([0-9a-fA-F]{64})\s+\*?(.+)$') { Write-Host 'Malformed manifest line'; exit 3 }
+>> "%VERIFY_PS1%" echo   $exp = $matches[1].ToUpperInvariant()
+>> "%VERIFY_PS1%" echo   $rel = $matches[2].Trim()
+>> "%VERIFY_PS1%" echo   if ($rel.Contains('..') -or $rel.Contains('\') -or $rel.Contains('/') -or $rel.Contains(':')) { Write-Host ('Invalid path: ' + $rel); exit 3 }
+>> "%VERIFY_PS1%" echo   $fp = [System.IO.Path]::Combine($bDir, $rel)
+>> "%VERIFY_PS1%" echo   if (-not (Test-Path -LiteralPath $fp -PathType Leaf)) { Write-Host ('Missing file: ' + $rel); exit 3 }
+>> "%VERIFY_PS1%" echo   if ($rel -ieq 'setup-ct-laptop.ps1') {
+>> "%VERIFY_PS1%" echo     $act = (Get-FileHash -LiteralPath $fp -Algorithm SHA256).Hash.ToUpperInvariant()
+>> "%VERIFY_PS1%" echo     if ($act -ne $exp) { Write-Host ('Checksum mismatch: ' + $rel); exit 3 }
+>> "%VERIFY_PS1%" echo     $hasSetup = $true
+>> "%VERIFY_PS1%" echo   }
+>> "%VERIFY_PS1%" echo   $count++
+>> "%VERIFY_PS1%" echo }
+>> "%VERIFY_PS1%" echo if ($count -eq 0 -or (-not $hasSetup)) { Write-Host 'Manifest missing setup-ct-laptop.ps1'; exit 3 }
+"%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%VERIFY_PS1%" "%M_FILE%" "%M_DIR%" > "%VERIFY_OUT%" 2>&1 <nul
+set "V_RC=%ERRORLEVEL%"
+if exist "%VERIFY_OUT%" type "%VERIFY_OUT%"
+if exist "%VERIFY_PS1%" del /f /q "%VERIFY_PS1%" >nul 2>&1
+if "%V_RC%"=="0" if exist "%VERIFY_OUT%" del /f /q "%VERIFY_OUT%" >nul 2>&1
+goto :eof
+
+:manifest_bad
+if "%ATTEMPT_WRITABLE%"=="1" (
+  if exist "%VERIFY_OUT%" type "%VERIFY_OUT%" >> "%ATTEMPT_DIR%\events.log" 2>nul
+)
+call :record_attempt "FAILED" "manifest-verify" "1" "Installed local tools failed manifest verification." "Run Initialize/Repair from a verified practice kit. No installed files were changed."
+echo ====================================================================
+echo  FLUX 10413 - Get Ready Blocked
+echo ====================================================================
+echo.
+echo ERROR: Installed local tools are missing or mismatched against installed-manifest.sha256.
+echo Laptop blocked -- Run Initialize/Repair from a verified practice kit.
+echo No installed files were changed.
+call :print_attempt_pointer
+echo.
+call :pause_if_interactive
+set "PS_RC=1"
+goto :cleanup_exit
 
 :verify_bundle
 if exist "%BUNDLE_FILE%" del /f /q "%BUNDLE_FILE%" >nul 2>&1
@@ -137,247 +604,65 @@ if exist "%BUNDLE_FILE%" del /f /q "%BUNDLE_FILE%" >nul 2>&1
 if "%ATTEMPT_WRITABLE%"=="1" (
   if exist "%VERIFY_OUT%" type "%VERIFY_OUT%" >> "%ATTEMPT_DIR%\events.log" 2>nul
 )
-call :record_attempt "FAILED" "bundle-verify" "1" "Practice bundle is incomplete or mismatched." "Wait for Google Drive to finish syncing, then run Start Practice again."
+call :record_attempt "FAILED" "bundle-verify" "1" "Practice bundle is incomplete or mismatched." "Wait for Google Drive to finish syncing, then run Initialize/Repair again."
 echo ====================================================================
-echo  FLUX 10413 - Start Practice / Check This Laptop
+echo  FLUX 10413 - Bundle Verification Blocked
 echo ====================================================================
 echo.
 echo ERROR: Practice bundle is incomplete or mismatched.
-echo Laptop blocked -- Wait for Google Drive to finish syncing, then run Start Practice again.
+echo Laptop blocked -- Wait for Google Drive to finish syncing, then run Initialize/Repair again.
 echo No installed files were changed.
 call :print_attempt_pointer
 echo.
-if "%FIRST_ARG%"=="" pause
+call :pause_if_interactive
 set "PS_RC=1"
 goto :cleanup_exit
 
 :check_ps1
-if exist "%PS1%" goto :parse_args
-call :record_attempt "FAILED" "find-helper" "2" "Missing setup-ct-laptop.ps1 next to this launcher." "Keep Start-Practice.cmd and setup-ct-laptop.ps1 in the same folder, then retry."
+if exist "%PS1%" goto :run_checks
+call :record_attempt "FAILED" "find-helper" "2" "Missing setup-ct-laptop.ps1 next to this launcher." "Run Initialize/Repair from a verified practice kit, or keep check-laptop.cmd and setup-ct-laptop.ps1 together."
 echo ====================================================================
-echo  FLUX 10413 - Start Practice / Check This Laptop
+echo  FLUX 10413 - Missing Setup Helper
 echo ====================================================================
 echo.
 echo ERROR: Missing setup-ct-laptop.ps1 next to this launcher.
-echo Laptop blocked -- Keep Start-Practice.cmd and setup-ct-laptop.ps1 in the same folder, then retry.
+echo Laptop blocked -- Run Initialize/Repair from a verified practice kit, or keep check-laptop.cmd and setup-ct-laptop.ps1 together.
 call :print_attempt_pointer
 echo.
-if "%FIRST_ARG%"=="" pause
+call :pause_if_interactive
 call :cleanup_files
 endlocal & exit /b 2
-
-:parse_args
-if "%~1"=="" goto :args_done
-if /i "%~1"=="--check" (
-  set "OPT_CHECK=1"
-  set "BATCH_MODE=1"
-  shift
-  goto :parse_args
-)
-if /i "%~1"=="--repair" (
-  set "OPT_CHECK=0"
-  set "BATCH_MODE=1"
-  shift
-  goto :parse_args
-)
-if /i "%~1"=="--developer" (
-  set "OPT_DEV=1"
-  set "BATCH_MODE=1"
-  shift
-  goto :parse_args
-)
-if /i "%~1"=="--no-launch" (
-  set "OPT_NOLAUNCH=1"
-  set "BATCH_MODE=1"
-  shift
-  goto :parse_args
-)
-if /i "%~1"=="--skip-robot" (
-  set "OPT_SKIPROBOT=1"
-  set "BATCH_MODE=1"
-  shift
-  goto :parse_args
-)
-if /i "%~1"=="--open-setup" (
-  set "OPT_OPENSETUP=1"
-  set "BATCH_MODE=1"
-  shift
-  goto :parse_args
-)
-if /i "%~1"=="--quick" (
-  set "OPT_QUICK=1"
-  set "OPT_VERIFY=0"
-  set "BATCH_MODE=1"
-  shift
-  goto :parse_args
-)
-if /i "%~1"=="--verify" (
-  set "OPT_VERIFY=1"
-  set "OPT_QUICK=0"
-  set "BATCH_MODE=1"
-  shift
-  goto :parse_args
-)
-if /i "%~1"=="--laptop-id" goto :parse_laptop_id
-if /i "%~1"=="--retry" goto :parse_retry
-call :record_attempt "FAILED" "parse-args" "2" "Unknown launcher command-line option." "Run Start Practice without extra flags or check usage."
-echo ERROR: Unknown option: "%~1"
-echo Usage: check-laptop.cmd [--check] [--repair] [--developer] [--no-launch] [--skip-robot] [--open-setup] [--quick] [--verify] [--laptop-id id] [--retry id1,id2]
-call :print_attempt_pointer
-call :cleanup_files
-endlocal & exit /b 2
-
-:parse_laptop_id
-shift
-if "%~1"=="" goto :bad_laptop_id
-set "OPT_LAPTOP_ID=%~1"
-if "%OPT_LAPTOP_ID:~0,1%"=="-" goto :bad_laptop_id
-set "BATCH_MODE=1"
-shift
-goto :parse_args
-
-:bad_laptop_id
-call :record_attempt "FAILED" "parse-args" "2" "Missing or invalid --laptop-id value." "Pass a short non-PII identifier such as ct-ds-01."
-echo ERROR: --laptop-id requires a short non-PII identifier such as ct-ds-01.
-call :print_attempt_pointer
-call :cleanup_files
-endlocal & exit /b 2
-
-:parse_retry
-shift
-if "%~1"=="" goto :bad_retry
-set "LAST_FAILED=%~1"
-if "%LAST_FAILED:~0,1%"=="-" goto :bad_retry
-set "BATCH_MODE=1"
-shift
-goto :parse_args
-
-:bad_retry
-call :record_attempt "FAILED" "parse-args" "2" "Missing or invalid --retry value." "Pass a comma-separated list of check IDs."
-echo ERROR: --retry requires a comma-separated list of check IDs.
-call :print_attempt_pointer
-call :cleanup_files
-endlocal & exit /b 2
-
-:args_done
-if "%OPT_CHECK%"=="1" set "EXTRA_FLAGS=-CheckOnly"
-if "%OPT_DEV%"=="1" (
-  if defined EXTRA_FLAGS (
-    set "EXTRA_FLAGS=-CheckOnly -IncludeSourceCheckout"
-  ) else (
-    set "EXTRA_FLAGS=-IncludeSourceCheckout"
-  )
-)
-if "%OPT_NOLAUNCH%"=="1" (
-  if defined EXTRA_FLAGS (
-    set "EXTRA_FLAGS=%EXTRA_FLAGS% -NoLaunch"
-  ) else (
-    set "EXTRA_FLAGS=-NoLaunch"
-  )
-)
-if "%OPT_SKIPROBOT%"=="1" (
-  if defined EXTRA_FLAGS (
-    set "EXTRA_FLAGS=%EXTRA_FLAGS% -SkipRobotCheck"
-  ) else (
-    set "EXTRA_FLAGS=-SkipRobotCheck"
-  )
-)
-if "%OPT_OPENSETUP%"=="1" (
-  if defined EXTRA_FLAGS (
-    set "EXTRA_FLAGS=%EXTRA_FLAGS% -OpenSetup"
-  ) else (
-    set "EXTRA_FLAGS=-OpenSetup"
-  )
-)
-if "%OPT_QUICK%"=="1" (
-  if defined EXTRA_FLAGS (
-    set "EXTRA_FLAGS=%EXTRA_FLAGS% -Quick"
-  ) else (
-    set "EXTRA_FLAGS=-Quick"
-  )
-)
-if "%OPT_VERIFY%"=="1" (
-  if defined EXTRA_FLAGS (
-    set "EXTRA_FLAGS=%EXTRA_FLAGS% -Verify"
-  ) else (
-    set "EXTRA_FLAGS=-Verify"
-  )
-)
-if "%BATCH_MODE%"=="1" goto :run_checks
-
-:menu
-echo.
-echo ====================================================================
-echo  FLUX 10413 - Start Practice / Check This Laptop
-echo  (No Java or robot source checkout required)
-echo ====================================================================
-echo.
-echo  [1] Start Practice - quick check/repair laptop and inspect robot (recommended)
-echo  [2] Check only (make no changes)
-echo  [3] Developer setup (also clone/update robot source repo)
-echo  [4] Full Initialize Robot - prepare laptop, inspect robot, open guided setup
-echo  [V] Full Verify and Repair - deep SHA-256 check of laptop and robot
-echo  [Q] Quit
-echo.
-set "PICK="
-set /p "PICK=Choose an option [1/2/3/4/V/Q] (default 1): "
-if not defined PICK set "PICK=1"
-if /i "%PICK%"=="1" (
-  set "OPT_CHECK=0"
-  set "OPT_QUICK=1"
-  set "OPT_VERIFY=0"
-  set "EXTRA_FLAGS=-Quick"
-  set "LAST_FAILED="
-  goto :run_checks
-)
-if /i "%PICK%"=="2" (
-  set "OPT_CHECK=1"
-  set "OPT_QUICK=0"
-  set "OPT_VERIFY=0"
-  set "EXTRA_FLAGS=-CheckOnly"
-  set "LAST_FAILED="
-  goto :run_checks
-)
-if /i "%PICK%"=="3" (
-  set "OPT_CHECK=0"
-  set "OPT_QUICK=0"
-  set "OPT_VERIFY=0"
-  set "EXTRA_FLAGS=-IncludeSourceCheckout"
-  set "LAST_FAILED="
-  goto :run_checks
-)
-if /i "%PICK%"=="4" (
-  set "OPT_CHECK=0"
-  set "OPT_QUICK=0"
-  set "OPT_VERIFY=0"
-  set "EXTRA_FLAGS=-OpenSetup"
-  set "LAST_FAILED="
-  goto :run_checks
-)
-if /i "%PICK%"=="V" (
-  set "OPT_CHECK=0"
-  set "OPT_QUICK=0"
-  set "OPT_VERIFY=1"
-  set "EXTRA_FLAGS=-Verify"
-  set "LAST_FAILED="
-  goto :run_checks
-)
-if /i "%PICK%"=="Q" goto :cleanup_ok
-echo Unrecognized choice.
-goto :menu
 
 :run_checks
 if "%NEED_NEW_ATTEMPT%"=="1" (
   call :init_attempt
   set "NEED_NEW_ATTEMPT=0"
 )
+if "%OPT_GETREADY%"=="1" (
+  set "OPT_CHECK=1"
+  set "LAST_FAILED="
+  set "RUN_FLAGS=-GetReady"
+  if "%OPT_NOLAUNCH%"=="1" set "RUN_FLAGS=-GetReady -NoLaunch"
+  if "%OPT_SKIPROBOT%"=="1" set "RUN_FLAGS=-GetReady -SkipRobotCheck"
+  if "%OPT_NOLAUNCH%"=="1" if "%OPT_SKIPROBOT%"=="1" set "RUN_FLAGS=-GetReady -NoLaunch -SkipRobotCheck"
+) else (
+  set "RUN_FLAGS=%EXTRA_FLAGS%"
+)
+if defined OPT_DEADLINE (
+  if defined RUN_FLAGS (
+    set "RUN_FLAGS=%RUN_FLAGS% -DeadlineSec %OPT_DEADLINE%"
+  ) else (
+    set "RUN_FLAGS=-DeadlineSec %OPT_DEADLINE%"
+  )
+)
+
 if "%ATTEMPT_WRITABLE%"=="0" (
   if not "%OPT_CHECK%"=="1" (
     echo ERROR: Report not saved - cannot write local attempt record to "%STATE_DIR%\attempts".
     echo Laptop blocked -- Free disk space or fix write permissions on "%STATE_DIR%", then retry.
     echo No laptop or robot changes were made.
     set "PS_RC=1"
-    if "%BATCH_MODE%"=="0" pause
+    call :pause_if_interactive
     goto :cleanup_exit
   )
   echo WARNING: Report not saved - cannot write local attempt record to "%STATE_DIR%\attempts". Continuing in check-only mode.
@@ -388,8 +673,9 @@ if exist "%PTR_FILE%" del /f /q "%PTR_FILE%" >nul 2>&1
 if exist "%SYNC_FILE%" del /f /q "%SYNC_FILE%" >nul 2>&1
 if exist "%ROBOT_FILE%" del /f /q "%ROBOT_FILE%" >nul 2>&1
 if exist "%WIZ_FILE%" del /f /q "%WIZ_FILE%" >nul 2>&1
+if exist "%RESULT_FILE%" del /f /q "%RESULT_FILE%" >nul 2>&1
+if exist "%RESULT_JSON%" del /f /q "%RESULT_JSON%" >nul 2>&1
 
-set "RUN_FLAGS=%EXTRA_FLAGS%"
 if "%ATTEMPT_WRITABLE%"=="1" (
   2>nul >> "%ATTEMPT_DIR%\events.log" echo %DATE% %TIME% [PHASE] run-start: Starting setup helper after menu selection.
 )
@@ -398,17 +684,17 @@ if defined OPT_LAPTOP_ID (
   if defined LAST_FAILED (
     echo.
     echo Retrying failed checks: %LAST_FAILED%
-    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %RUN_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -StateDir "%STATE_DIR%" -LaptopId "%OPT_LAPTOP_ID%" -OnlyChecks "%LAST_FAILED%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" <nul
+    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %RUN_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -StateDir "%STATE_DIR%" -LaptopId "%OPT_LAPTOP_ID%" -OnlyChecks "%LAST_FAILED%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" -ReadinessSummaryFile "%RESULT_FILE%" -ResultFile "%RESULT_JSON%" <nul
   ) else (
-    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %RUN_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -StateDir "%STATE_DIR%" -LaptopId "%OPT_LAPTOP_ID%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" <nul
+    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %RUN_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -StateDir "%STATE_DIR%" -LaptopId "%OPT_LAPTOP_ID%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" -ReadinessSummaryFile "%RESULT_FILE%" -ResultFile "%RESULT_JSON%" <nul
   )
 ) else (
   if defined LAST_FAILED (
     echo.
     echo Retrying failed checks: %LAST_FAILED%
-    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %RUN_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -StateDir "%STATE_DIR%" -OnlyChecks "%LAST_FAILED%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" <nul
+    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %RUN_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -StateDir "%STATE_DIR%" -OnlyChecks "%LAST_FAILED%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" -ReadinessSummaryFile "%RESULT_FILE%" -ResultFile "%RESULT_JSON%" <nul
   ) else (
-    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %RUN_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -StateDir "%STATE_DIR%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" <nul
+    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %RUN_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -StateDir "%STATE_DIR%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" -ReadinessSummaryFile "%RESULT_FILE%" -ResultFile "%RESULT_JSON%" <nul
   )
 )
 set "PS_RC=%ERRORLEVEL%"
@@ -431,7 +717,7 @@ if exist "%ROBOT_FILE%" set /p LAST_ROBOT=<"%ROBOT_FILE%"
 set "LAST_WIZ="
 if exist "%WIZ_FILE%" set /p LAST_WIZ=<"%WIZ_FILE%"
 
-if "%BATCH_MODE%"=="1" (
+if "%BATCH_MODE%"=="1" if not "%STAY_INTERACTIVE%"=="1" (
   if not "%PS_RC%"=="0" (
     if not exist "%PTR_FILE%" call :print_attempt_pointer
   )
@@ -441,6 +727,7 @@ if "%BATCH_MODE%"=="1" (
 echo.
 echo --------------------------------------------------------------------
 echo Attempt ID         : %ATTEMPT_ID%
+if exist "%RESULT_FILE%" type "%RESULT_FILE%"
 if defined LAST_REPORT echo Shareable report   : "%LAST_REPORT%"
 if defined LAST_SYNC (
   setlocal EnableDelayedExpansion
@@ -458,6 +745,21 @@ if defined LAST_WIZ (
   endlocal
 )
 set "POST_TRIES=0"
+if "%OPT_GETREADY%"=="1" (
+  if "%PS_RC%"=="0" (
+    echo Get Ready passed -- Start pre-drive checks ^(never permission to enable^).
+  ) else (
+    echo Get Ready did not pass -- No files or robot settings were changed.
+  )
+  echo.
+  echo  [R] Retry Get Ready ^(no changes^)
+  echo  [O] Open shareable report in Notepad
+  echo  [A] Back to menu ^(choose Initialize/Repair there if needed^)
+  echo  [Q] Quit
+  set "POST="
+  set /p "POST=Choose an option [R/O/A/Q]: "
+  goto :post_dispatch
+)
 if defined LAST_FAILED (
   if /i "%LAST_FAILED%"=="setup_wizard" (
     echo Laptop checks passed
@@ -468,12 +770,12 @@ if defined LAST_FAILED (
   echo.
   echo  [R] Retry failed checks only
   echo  [O] Open shareable report in Notepad
-  echo  [A] Run full check again
+  echo  [A] Back to menu
   echo  [Q] Quit
   set "POST="
   set /p "POST=Choose an option [R/O/A/Q]: "
 ) else if not "%PS_RC%"=="0" (
-  echo Laptop blocked -- Setup stopped unexpectedly with exit code %PS_RC%. Open the report and retry.
+  echo Laptop blocked -- Setup stopped with exit code %PS_RC%. Open the report and retry.
   echo.
   echo  [O] Open shareable report in Notepad
   echo  [A] Back to menu
@@ -482,29 +784,50 @@ if defined LAST_FAILED (
   set /p "POST=Choose an option [O/A/Q]: "
 ) else (
   echo Laptop checks passed
+  if "%OPT_INITREPAIR%"=="1" (
+    echo Next action: Run Get Ready before starting pre-drive checks.
+  )
   echo Review robot status. Robot setup verified is not permission to enable.
   echo.
+  if "%OPT_INITREPAIR%"=="1" echo  [G] Run Get Ready now ^(check only^)
   echo  [I] Open guided Initialize Robot wizard ^(no writes until confirmed^)
   echo  [O] Open shareable report in Notepad
   echo  [A] Back to menu
   echo  [Q] Quit
   set "POST="
-  set /p "POST=Choose an option [I/O/A/Q]: "
+  if "%OPT_INITREPAIR%"=="1" (
+    set /p "POST=Choose an option [G/I/O/A/Q]: "
+  ) else (
+    set /p "POST=Choose an option [I/O/A/Q]: "
+  )
 )
 
 :post_dispatch
+if /i "%POST%"=="G" (
+  if "%OPT_INITREPAIR%"=="1" if "%PS_RC%"=="0" (
+    set "OPT_GETREADY=1"
+    set "OPT_INITREPAIR=0"
+    set "OPT_REPAIR=0"
+    set "OPT_CHECK=1"
+    set "EXTRA_FLAGS=-GetReady"
+    set "LAST_FAILED="
+    goto :prepare_get_ready
+  )
+)
 if /i "%POST%"=="I" (
-  if "%PS_RC%"=="0" (
-    if not defined LAST_FAILED (
-      echo Opening guided Initialize Robot wizard...
-      if exist "%WIZ_FILE%" del /f /q "%WIZ_FILE%" >nul 2>&1
-      call :run_open_setup
-      set "POST_TRIES=0"
-      goto :post_prompt_again
-    )
+  if not "%OPT_GETREADY%"=="1" if "%PS_RC%"=="0" if not defined LAST_FAILED (
+    echo Opening guided Initialize Robot wizard...
+    if exist "%WIZ_FILE%" del /f /q "%WIZ_FILE%" >nul 2>&1
+    call :run_open_setup
+    set "POST_TRIES=0"
+    goto :post_prompt_again
   )
 )
 if /i "%POST%"=="R" (
+  if "%OPT_GETREADY%"=="1" (
+    set "LAST_FAILED="
+    goto :run_checks
+  )
   if defined LAST_FAILED goto :run_checks
   goto :menu
 )
@@ -568,12 +891,18 @@ goto :eof
 
 :post_prompt_again
 set "POST="
-if defined LAST_FAILED (
+if "%OPT_GETREADY%"=="1" (
+  set /p "POST=Choose an option [R/O/A/Q]: "
+) else if defined LAST_FAILED (
   set /p "POST=Choose an option [R/O/A/Q]: "
 ) else if not "%PS_RC%"=="0" (
   set /p "POST=Choose an option [O/A/Q]: "
 ) else (
-  set /p "POST=Choose an option [I/O/A/Q]: "
+  if "%OPT_INITREPAIR%"=="1" (
+    set /p "POST=Choose an option [G/I/O/A/Q]: "
+  ) else (
+    set /p "POST=Choose an option [I/O/A/Q]: "
+  )
 )
 goto :post_dispatch
 
@@ -660,8 +989,10 @@ goto :eof
 
 :finalize_stale_child
 set "STALE_RC=%~1"
+rem Never treat exit 0 without a finalized attempt record as success.
 if "%STALE_RC%"=="0" (
-  call :record_attempt_at "%WIZ_ATT_DIR%" "%WIZ_ATT_ID%" "%ATTEMPT_ID%" "SUCCESS" "wizard-exit" "0" "Wizard helper exited with code 0." "Continue in FluxTray."
+  call :record_attempt_at "%WIZ_ATT_DIR%" "%WIZ_ATT_ID%" "%ATTEMPT_ID%" "FAILED" "wizard-exit" "1" "Not verified - wizard helper exited 0 without recording a final result." "Open the child wizard report or retry."
+  set "INIT_RC=1"
 ) else (
   call :record_attempt_at "%WIZ_ATT_DIR%" "%WIZ_ATT_ID%" "%ATTEMPT_ID%" "FAILED" "wizard-exit" "%STALE_RC%" "Wizard helper exited unexpectedly." "Open the child wizard report or retry."
 )
@@ -683,10 +1014,20 @@ goto :eof
 
 :finalize_stale_attempt
 set "STALE_RC=%~1"
+rem Never treat exit 0 without a finalized attempt record as readiness.
 if "%STALE_RC%"=="0" (
-  call :record_attempt "SUCCESS" "helper-exit" "0" "Helper completed with exit code 0." "Review robot status before enabling."
+  call :record_attempt "FAILED" "helper-exit" "1" "Not verified - helper exited 0 without recording a final result." "Open the attempt report or retry."
+  set "PS_RC=1"
 ) else (
-  call :record_attempt "FAILED" "helper-exit" "%STALE_RC%" "Helper exited unexpectedly." "Open the attempt report or re-run Start Practice."
+  call :record_attempt "FAILED" "helper-exit" "%STALE_RC%" "Helper exited unexpectedly." "Open the attempt report or retry."
+)
+goto :eof
+
+:pause_if_interactive
+if "%BATCH_MODE%"=="0" (
+  pause
+) else if "%STAY_INTERACTIVE%"=="1" (
+  pause
 )
 goto :eof
 
@@ -702,7 +1043,7 @@ goto :eof
 :cleanup_ok
 if "%NEED_NEW_ATTEMPT%"=="0" (
   if "%ATTEMPT_WRITABLE%"=="1" (
-    call :record_attempt "CANCELLED" "menu-quit" "0" "Exited launcher menu before running checks." "Run Start Practice when ready."
+    call :record_attempt "CANCELLED" "menu-quit" "0" "Exited launcher menu before running checks." "Run Get Ready when ready."
   )
 )
 set "PS_RC=0"
@@ -717,6 +1058,8 @@ if exist "%PTR_FILE%" del /f /q "%PTR_FILE%" >nul 2>&1
 if exist "%SYNC_FILE%" del /f /q "%SYNC_FILE%" >nul 2>&1
 if exist "%ROBOT_FILE%" del /f /q "%ROBOT_FILE%" >nul 2>&1
 if exist "%WIZ_FILE%" del /f /q "%WIZ_FILE%" >nul 2>&1
+if exist "%RESULT_FILE%" del /f /q "%RESULT_FILE%" >nul 2>&1
+if exist "%RESULT_JSON%" del /f /q "%RESULT_JSON%" >nul 2>&1
 if exist "%VERIFY_OUT%" del /f /q "%VERIFY_OUT%" >nul 2>&1
 if exist "%VERIFY_PS1%" del /f /q "%VERIFY_PS1%" >nul 2>&1
 if exist "%BUNDLE_FILE%" del /f /q "%BUNDLE_FILE%" >nul 2>&1

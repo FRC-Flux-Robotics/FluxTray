@@ -550,7 +550,8 @@ public final class TrayUi {
                           reqHost,
                           attId,
                           setAutoDeployPausedUi,
-                          controller::recordUserAlert);
+                          controller::recordUserAlert,
+                          () -> launchGetReadyFromTray(runningJarPath, hubDir, controller));
                   setupDialogRef.set(created);
                   created.showAndPauseAutoDeploy();
                   opened = created.isOpen();
@@ -585,19 +586,23 @@ public final class TrayUi {
               }
             });
     Runnable openSetupDialog = () -> openSetupWithRequest.accept(null);
+    Runnable openGetReady =
+        () -> runOnEdt(() -> launchGetReadyFromTray(runningJarPath, hubDir, controller));
     Runnable openCheckLaptop =
         () ->
             runOnEdt(() -> {
-              var found = TrayBootstrapConsole.findLaptopCheckLauncher(runningJarPath, hubDir);
+              var found =
+                  TrayBootstrapConsole.findLaptopCheckLauncher(runningJarPath, hubDir, false);
               if (TrayBootstrapConsole.isWindows() && found.isPresent()) {
                 try {
-                  TrayBootstrapConsole.launchLaptopCheckInWindowsConsole(found.get());
+                  TrayBootstrapConsole.launchLaptopCheckInWindowsConsole(
+                      found.get(), "--init-repair");
                   return;
                 } catch (Exception ex) {
                   controller.recordUserAlert(
                       "ERROR",
-                      "Check Laptop Failed",
-                      "Could not launch checker: " + ex.getMessage());
+                      "Initialize/Repair Failed",
+                      "Could not launch Initialize/Repair: " + ex.getMessage());
                 }
               }
               String loc =
@@ -608,10 +613,10 @@ public final class TrayUi {
                   "Check or Repair This Laptop",
                   "Double-click "
                       + TrayBootstrapConsole.LAPTOP_CHECK_LAUNCHER_NAME
-                      + " (with setup-ct-laptop.ps1 in the same folder) to check or repair this"
-                      + " Windows laptop without Java or a source checkout:\n\n"
+                      + " (with setup-ct-laptop.ps1 in the same folder) and choose"
+                      + " Initialize/Repair, or run:\n\n\""
                       + loc
-                      + "\n");
+                      + "\" --init-repair\n");
             });
     Runnable openProblemReport =
         () -> runOnEdt(() -> RobotStatusWindow.showProblemReportDialog(controller, hubDir));
@@ -711,6 +716,7 @@ public final class TrayUi {
           TimeUnit.SECONDS);
     }
 
+    MenuItem getReadyItem = new MenuItem(TrayLabels.ITEM_GET_READY);
     MenuItem openRobotItem = new MenuItem(TrayLabels.ITEM_OPEN_ROBOT_WINDOW);
     MenuItem reportProblemItem = new MenuItem(TrayLabels.ITEM_REPORT_PROBLEM);
     MenuItem checkCodeItem = new MenuItem(TrayLabels.ITEM_CHECK_ROBOT_STATUS);
@@ -751,6 +757,7 @@ public final class TrayUi {
                 win.showWindow(clockMs.getAsLong());
               }
             });
+    getReadyItem.addActionListener(e -> openGetReady.run());
     openRobotItem.addActionListener(e -> showRobotWindow.run());
     icon.addActionListener(e -> showRobotWindow.run());
     reportProblemItem.addActionListener(e -> openProblemReport.run());
@@ -786,6 +793,7 @@ public final class TrayUi {
       System.exit(0);
     });
 
+    menu.add(getReadyItem);
     menu.add(openRobotItem);
     menu.add(applyStagedItem);
     menu.add(pullLogsItem);
@@ -838,6 +846,29 @@ public final class TrayUi {
             + ")");
     System.out.println("FluxTray running in system tray (log: " + logFile + ").");
     return 0;
+  }
+
+  private static void launchGetReadyFromTray(
+      Path runningJarPath, Path hubDir, TrayController controller) {
+    var found = TrayBootstrapConsole.findLaptopCheckLauncher(runningJarPath, hubDir, true);
+    if (TrayBootstrapConsole.isWindows() && found.isPresent()) {
+      try {
+        TrayBootstrapConsole.launchLaptopCheckInWindowsConsole(found.get(), "--get-ready");
+        return;
+      } catch (Exception ex) {
+        controller.recordUserAlert(
+            "ERROR", "Get Ready Failed", "Could not launch Get Ready: " + ex.getMessage());
+      }
+    }
+    TrayDialogs.showCopyableText(
+        "Get Ready (Local Only)",
+        "Local launcher "
+            + TrayBootstrapConsole.LAPTOP_CHECK_LAUNCHER_NAME
+            + " was not found next to FluxTray.jar. Run Initialize/Repair from the practice kit"
+            + " first, then run:\n\n"
+            + "C:\\Flux10413\\"
+            + TrayBootstrapConsole.LAPTOP_CHECK_LAUNCHER_NAME
+            + " --get-ready\n");
   }
 
   private static Menu buildCodeMenu(

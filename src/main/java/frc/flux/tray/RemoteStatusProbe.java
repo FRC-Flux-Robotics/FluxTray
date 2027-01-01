@@ -261,10 +261,19 @@ final class RemoteStatusProbe {
    * reads); throws {@link IOException} on transport error, nonce mismatch, or truncated output.
    */
   static Optional<MetadataSnapshot> captureMetadata(RobotFileOps robot) throws IOException {
+    return captureMetadata(robot, RobotFileOps.COMMAND_TIMEOUT);
+  }
+
+  static Optional<MetadataSnapshot> captureMetadata(RobotFileOps robot, Duration timeout)
+      throws IOException {
+    Duration effective =
+        (timeout != null && !timeout.isNegative() && !timeout.isZero())
+            ? timeout
+            : RobotFileOps.COMMAND_TIMEOUT;
     String nonce = newNonce();
     String script =
         buildMetadataScript(robot.transport().remoteHomeDir(), robot.heartbeatFilePath(), nonce);
-    ExecResult res = robot.transport().exec(script, null, RobotFileOps.COMMAND_TIMEOUT);
+    ExecResult res = robot.transport().exec(script, null, effective);
     if (res.exitCode() != 0) {
       throw new IOException(
           "Batched robot status probe exited " + res.exitCode() + ": " + res.stderr().trim());
@@ -282,6 +291,13 @@ final class RemoteStatusProbe {
    */
   static Optional<HashSnapshot> captureHashes(RobotFileOps robot, String activeJarRelativeOrFull)
       throws IOException {
+    return captureHashes(robot, activeJarRelativeOrFull, HASH_TIMEOUT);
+  }
+
+  static Optional<HashSnapshot> captureHashes(
+      RobotFileOps robot, String activeJarRelativeOrFull, Duration timeout) throws IOException {
+    Duration effective =
+        (timeout != null && !timeout.isNegative() && !timeout.isZero()) ? timeout : HASH_TIMEOUT;
     String nonce = newNonce();
     String activeFull =
         (activeJarRelativeOrFull != null
@@ -290,7 +306,7 @@ final class RemoteStatusProbe {
             ? robot.resolveRemotePath(activeJarRelativeOrFull)
             : "";
     String script = buildHashScript(robot.transport().remoteHomeDir(), activeFull, nonce);
-    ExecResult res = robot.transport().exec(script, null, HASH_TIMEOUT);
+    ExecResult res = robot.transport().exec(script, null, effective);
     if (res.exitCode() != 0) {
       throw new IOException(
           "Batched robot hash probe exited " + res.exitCode() + ": " + res.stderr().trim());

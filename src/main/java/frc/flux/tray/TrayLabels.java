@@ -16,6 +16,7 @@ public final class TrayLabels {
   public static final int CATALOG_SCHEMA_VERSION = 1;
 
   public static final String MENU_ROOT_TITLE = "FLUX 10413 Tray";
+  public static final String ITEM_GET_READY = "Get Ready...";
   public static final String ITEM_OPEN_ROBOT_WINDOW = "Open Robot Window";
   public static final String ITEM_REVIEW_STAGED_UPDATE = "Review & Apply Staged Update...";
   public static final String ITEM_PULL_LOGS_NOW = "Pull Logs Now";
@@ -90,6 +91,7 @@ public final class TrayLabels {
   public static final String BTN_OPEN_SSH_CONSOLE = "Open SSH Password Console (Mentor)...";
   public static final String BTN_REFRESH_SAVED = "Refresh Saved Progress";
   public static final String BTN_START_FRESH = "Start Fresh";
+  public static final String BTN_RUN_GET_READY = "Run Get Ready";
   public static final String BTN_CANCEL_CLOSE = "Cancel / Close";
   public static final String BTN_DONE_CLOSE = "Done / Close";
 
@@ -145,6 +147,7 @@ public final class TrayLabels {
         sb,
         "topLevel",
         List.of(
+            ITEM_GET_READY,
             ITEM_OPEN_ROBOT_WINDOW,
             ITEM_REVIEW_STAGED_UPDATE,
             ITEM_PULL_LOGS_NOW,
@@ -248,6 +251,7 @@ public final class TrayLabels {
             BTN_OPEN_SSH_CONSOLE,
             BTN_REFRESH_SAVED,
             BTN_START_FRESH,
+            BTN_RUN_GET_READY,
             BTN_CANCEL_CLOSE,
             BTN_DONE_CLOSE),
         false);

@@ -72,12 +72,13 @@ java -jar dist/FluxTray.jar --promote-tuning path/to/code/configs --author alex 
 java -jar dist/FluxTray.jar --restore-stable
 java -jar dist/FluxTray.jar --rollback 1
 java -jar dist/FluxTray.jar --sync-pending C:\Users\DriverStation\FLUX-10413-Hub
-java -jar dist/FluxTray.jar --robot-status [--quick|--verify]
-java -jar dist/FluxTray.jar --bootstrap-roborio CHASSIS_3 --host 172.22.11.2 --package STABLE_v2027.1.0_roborio-2026_fluxpkg.zip
+java -jar dist/FluxTray.jar --robot-status [--quick|--verify] [--deadline-ms 15000] [--result-file readiness.json]
+java -jar dist/FluxTray.jar --bootstrap-roborio CHASSIS_3 --package STABLE_v2027.1.0_roborio-2026_fluxpkg.zip --mentor-approved
+java -jar dist/FluxTray.jar --hardware-clearance CHASSIS_3 --serial 025CDDCC [--cleared|--hold] --mentor <name> --reason "<note>"
 ```
 
 ### Windows Driver Station Preflight (`scripts/setup-ct-laptop.ps1`)
-On a Windows Driver Station laptop, double-click **`G:\My Drive\FLUX-10413-Hub\Start-Practice.cmd`** (which checks `bundle-manifest.sha256` and SHA-256-verifies `bundles/vX.Y.Z-<sha>/setup-ct-laptop.ps1` before running; `setup-ct-laptop.ps1` then SHA-256-verifies each bundle file once before staging) — choose `[1]` for quick L1 start/repair, `[3]` (`--developer`) to also clone/warm `Flux-RoboRIO-2027`, `[4]` to open the guided 4-step Initialize Robot wizard, or `[V]` (`--verify`) for full L2 SHA-256 verification. *(Legacy root copies of `setup-ct-laptop.ps1`, `FluxTray.jar`, and `STABLE` ZIP remain only until `v2027.1.5` cutover.)*
+For routine practice on a previously set-up laptop, open the local **`Get Ready (FLUX 10413)`** shortcut (or `check-laptop.cmd --get-ready --interactive`) — it runs locally without touching Google Drive, performs zero installs/repairs or robot writes, and finishes with separate laptop and robot results (`Start pre-drive checks` only when both pass and no hardware hold is open). For a new laptop, new robot, or setup problem, double-click **`G:\My Drive\FLUX-10413-Hub\Start-Practice.cmd`** (or choose `[2] Initialize/Repair` / `--init-repair`; it checks `bundle-manifest.sha256` and SHA-256-verifies `bundles/vX.Y.Z-<sha>/setup-ct-laptop.ps1` before running, and `setup-ct-laptop.ps1` SHA-256-verifies each bundle file once before staging and installs the local `Get Ready` shortcut + `installed-manifest.sha256`). Diagnostic and developer modes live under **`[A] Advanced`** (`[1]` check only, `[2]` `--developer` to clone/warm `Flux-RoboRIO-2027`, `[4]` full Initialize Robot, `[V]` `--verify` full L2 SHA-256 verification). *(Legacy root copies of `setup-ct-laptop.ps1`, `FluxTray.jar`, and `STABLE` ZIP remain only until `v2027.1.5` cutover.)*
 ```cmd
 "G:\My Drive\FLUX-10413-Hub\Start-Practice.cmd" --developer
 ```

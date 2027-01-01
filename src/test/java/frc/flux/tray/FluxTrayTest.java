@@ -197,7 +197,8 @@ public final class FluxTrayTest {
               TraySetupAndLaptopTest::testUt05PlatformAndPostHeartbeatPrevStablePromotion,
               TraySetupAndLaptopTest::testReview13FullInitializationAndDiagnostics,
               TraySetupAndLaptopTest::testGetReadyRepairPlanGates,
-              TraySetupAndLaptopTest::testSessionNotesWizardProgressAndBatchedL1L2);
+              TraySetupAndLaptopTest::testSessionNotesWizardProgressAndBatchedL1L2,
+              TraySetupAndLaptopTest::testCuj1aGetReadyAndCuj1bInitRepairContracts);
       int ran = 0;
       for (RunnableTest suite : suites) {
         suite.run();
@@ -8118,8 +8119,29 @@ public final class FluxTrayTest {
         !Files.exists(rio.rootDir().resolve("robot-identity.txt")),
         "Mentor prerequisite leaves robot-identity.txt untouched");
 
+    RobotSetupStateStore bootStore = new RobotSetupStateStore(temp.resolve("boot-state"), CLOCK);
+    bootStore.recordMentorHardwareClearance(
+        "CHASSIS_3", "025CDDCC", true, "Test clearance", "mentor");
+    RobotSetupStateStore.SetupGuardPolicy commissioningPolicy =
+        RobotSetupStateStore.SetupGuardPolicy.strict(bootStore, true, true, false);
+    RobotSetupStateStore.SetupGuardPolicy approvedPolicy =
+        RobotSetupStateStore.SetupGuardPolicy.strict(bootStore, true, false, false);
     RobotBootstrapper.BootstrapResult first =
-        bootstrapper.bootstrap("chassis_3", rioOps, deployer, localKey, false, stableZip, false);
+        bootstrapper.bootstrap(
+            "chassis_3",
+            rioOps,
+            deployer,
+            localKey,
+            false,
+            stableZip,
+            false,
+            RobotSetupStateStore.SetupMode.FULL_STABLE,
+            false,
+            "025CDDCC",
+            null,
+            null,
+            null,
+            commissioningPolicy);
 
     assertEquals("CHASSIS_3", first.robotId(), "Bootstrap normalized robotId");
     assertTrue(first.sshKeyInstalled(), "SSH key installed");
@@ -8141,7 +8163,21 @@ public final class FluxTrayTest {
     // Re-running bootstrap once passwordless SSH is working skips interactive fallback and dedupes
     // authorized_keys cleanly.
     RobotBootstrapper.BootstrapResult second =
-        bootstrapper.bootstrap("CHASSIS_3", rioOps, deployer, localKey, false, null, false);
+        bootstrapper.bootstrap(
+            "CHASSIS_3",
+            rioOps,
+            deployer,
+            localKey,
+            false,
+            null,
+            false,
+            RobotSetupStateStore.SetupMode.IDENTITY_ONLY,
+            false,
+            "025CDDCC",
+            null,
+            null,
+            null,
+            approvedPolicy);
     assertTrue(!second.usedInteractiveKeyInstall(), "Second run uses passwordless SSH directly");
     assertEquals(1, interactiveInstalls.get(), "Interactive install not called again");
     assertEquals(

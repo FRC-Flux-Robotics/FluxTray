@@ -39,9 +39,13 @@ public final class RobotSetupStateStore {
 
   public static final String SESSION_FILE_NAME = "setup-session.json";
   public static final String SETUP_HISTORY_DIR_NAME = "setup-history";
+  public static final String VERIFIED_BASELINES_DIR_NAME = "verified-baselines";
+  public static final String HARDWARE_CLEARANCE_DIR_NAME = "hardware-clearance";
   public static final String OPEN_SETUP_REQUEST_FILE = "open-setup.request";
   public static final String OPEN_SETUP_ACK_FILE = "open-setup.ack";
   public static final String ENABLE_NOTICE = "Robot setup verified is not permission to enable.";
+  public static final String RUN_GET_READY_NOTICE =
+      "Run Get Ready before starting pre-drive checks.";
   private static final DateTimeFormatter ARCHIVE_TS_FMT =
       DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS", Locale.ROOT).withZone(ZoneOffset.UTC);
 
@@ -610,6 +614,137 @@ public final class RobotSetupStateStore {
     }
   }
 
+  /**
+   * Atomic per-laptop and per-robot baseline created only after a successful full read-back
+   * verification. Never inferred from an old setup session, wizard launch, or laptop bundle cache.
+   */
+  public record VerifiedBaseline(
+      String laptopId,
+      String robotId,
+      String hardwareSerial,
+      String platform,
+      String approvedPackageDigest,
+      String approvedPackageName,
+      String buildGitSha,
+      String effectiveConfigSha,
+      String effectiveSettingsSummary,
+      String recoveryIdentity,
+      long verifiedAtEpochMs) {
+
+    public VerifiedBaseline {
+      laptopId = safe(laptopId);
+      robotId = safe(robotId).toUpperCase(Locale.ROOT);
+      hardwareSerial = normalizeHardwareSerial(hardwareSerial);
+      platform = safe(platform);
+      approvedPackageDigest = safe(approvedPackageDigest).toLowerCase(Locale.ROOT);
+      approvedPackageName = safe(approvedPackageName);
+      buildGitSha = safe(buildGitSha);
+      effectiveConfigSha = safe(effectiveConfigSha);
+      effectiveSettingsSummary = safe(effectiveSettingsSummary);
+      recoveryIdentity = safe(recoveryIdentity);
+    }
+
+    public boolean isComplete() {
+      return !laptopId.isEmpty()
+          && !robotId.isEmpty()
+          && !hardwareSerial.isEmpty()
+          && !platform.isEmpty()
+          && !approvedPackageDigest.isEmpty()
+          && !approvedPackageName.isEmpty()
+          && !buildGitSha.isEmpty()
+          && !recoveryIdentity.isEmpty()
+          && verifiedAtEpochMs > 0L;
+    }
+  }
+
+  /**
+   * Separate mentor-recorded physical hardware clearance for a controller. Absent or unresolved
+   * clearance blocks practice and robot writes; software repair never writes or clears it.
+   */
+  public record HardwareClearance(
+      String robotId,
+      String hardwareSerial,
+      boolean cleared,
+      String status,
+      String reason,
+      String mentorName,
+      long recordedAtEpochMs) {
+
+    public HardwareClearance {
+      robotId = safe(robotId).toUpperCase(Locale.ROOT);
+      hardwareSerial = normalizeHardwareSerial(hardwareSerial);
+      status = safe(status).toUpperCase(Locale.ROOT);
+      if (status.isEmpty()) {
+        status = cleared ? "CLEARED" : "UNRESOLVED";
+      }
+      reason = sanitize(reason);
+      mentorName = sanitize(mentorName);
+    }
+
+    public static HardwareClearance unresolved(String robotId, String reason) {
+      return new HardwareClearance(
+          robotId,
+          "",
+          false,
+          "UNRESOLVED",
+          (reason == null || reason.isBlank())
+              ? "No mentor hardware clearance recorded (default hold)."
+              : reason,
+          "",
+          0L);
+    }
+
+    public boolean isClearedFor(String expectedRobotId, String observedSerial) {
+      if (!cleared
+          || !"CLEARED".equals(status)
+          || mentorName.isEmpty()
+          || recordedAtEpochMs <= 0L) {
+        return false;
+      }
+      String normRobot = safe(expectedRobotId).toUpperCase(Locale.ROOT);
+      String normSerial = normalizeHardwareSerial(observedSerial);
+      return !normRobot.isEmpty()
+          && normRobot.equals(robotId)
+          && !normSerial.isEmpty()
+          && normSerial.equals(hardwareSerial);
+    }
+  }
+
+  /**
+   * Fail-closed write/restart policy enforced in code by Initialize/Repair. Mentor-only overrides
+   * (blank-controller commissioning and unregistered serial replacement) are clamped to {@code
+   * false} unless {@code mentorApproved} is also {@code true}.
+   */
+  public record SetupGuardPolicy(
+      boolean mentorApproved,
+      boolean allowBlankControllerCommissioning,
+      boolean allowUnregisteredSerial,
+      boolean requireHardwareClearance,
+      RobotSetupStateStore clearanceStore) {
+
+    public SetupGuardPolicy {
+      allowBlankControllerCommissioning = mentorApproved && allowBlankControllerCommissioning;
+      allowUnregisteredSerial = mentorApproved && allowUnregisteredSerial;
+    }
+
+    public static SetupGuardPolicy strict(
+        RobotSetupStateStore clearanceStore,
+        boolean mentorApproved,
+        boolean allowBlankControllerCommissioning,
+        boolean allowUnregisteredSerial) {
+      return new SetupGuardPolicy(
+          mentorApproved,
+          allowBlankControllerCommissioning,
+          allowUnregisteredSerial,
+          true,
+          clearanceStore);
+    }
+
+    public static SetupGuardPolicy strictUnapproved(RobotSetupStateStore clearanceStore) {
+      return new SetupGuardPolicy(false, false, false, true, clearanceStore);
+    }
+  }
+
   /** Saved checkpoint persisted to {@value #SESSION_FILE_NAME}. */
   public record SetupSession(
       String intendedRobotId,
@@ -741,8 +876,11 @@ public final class RobotSetupStateStore {
     }
   }
 
+  private final Path stateDir;
   private final Path sessionFile;
   private final Path historyDir;
+  private final Path verifiedBaselinesDir;
+  private final Path hardwareClearanceDir;
   private final LongSupplier clockMs;
   private final LocalFileSupport.WritePort writer;
   private volatile boolean lastSaveSucceeded = true;
@@ -753,10 +891,17 @@ public final class RobotSetupStateStore {
 
   RobotSetupStateStore(Path stateDir, LongSupplier clockMs, LocalFileSupport.WritePort writer) {
     Objects.requireNonNull(stateDir, "stateDir must not be null");
+    this.stateDir = stateDir;
     this.sessionFile = stateDir.resolve(SESSION_FILE_NAME);
     this.historyDir = stateDir.resolve(SETUP_HISTORY_DIR_NAME);
+    this.verifiedBaselinesDir = stateDir.resolve(VERIFIED_BASELINES_DIR_NAME);
+    this.hardwareClearanceDir = stateDir.resolve(HARDWARE_CLEARANCE_DIR_NAME);
     this.clockMs = Objects.requireNonNull(clockMs, "clockMs must not be null");
     this.writer = writer != null ? writer : LocalFileSupport.DEFAULT_WRITER;
+  }
+
+  public Path stateDir() {
+    return stateDir;
   }
 
   public Path sessionFile() {
@@ -845,6 +990,21 @@ public final class RobotSetupStateStore {
       String observedSerial,
       boolean allowSerialReplacement,
       String expectedSerial) {
+    return checkHardwareSerial(
+        intendedRobotId, observedSerial, allowSerialReplacement, expectedSerial, true);
+  }
+
+  /**
+   * Validates {@code observedSerial} against the registered serial table and an optional previously
+   * previewed {@code expectedSerial}. When {@code allowUnregistered} is {@code false} (enforced for
+   * Initialize/Repair writes), unregistered robots or unreadable serials block with zero writes.
+   */
+  public static String checkHardwareSerial(
+      String intendedRobotId,
+      String observedSerial,
+      boolean allowSerialReplacement,
+      String expectedSerial,
+      boolean allowUnregistered) {
     String normIntended = safe(intendedRobotId).toUpperCase(Locale.ROOT);
     String obs = normalizeHardwareSerial(observedSerial);
     String exp = normalizeHardwareSerial(expectedSerial);
@@ -889,6 +1049,13 @@ public final class RobotSetupStateStore {
             + ". Check cables or use supervised controller replacement (mentor); no writes"
             + " performed.";
       }
+    } else if (!allowUnregistered) {
+      return "STOP: Unregistered controller or robot identity ("
+          + (normIntended.isEmpty() ? "unknown" : normIntended)
+          + ", serial "
+          + (obs.isEmpty() ? "unreadable" : obs)
+          + "). Register the spare controller or have a mentor authorize supervised controller"
+          + " replacement; no writes performed.";
     }
     return null;
   }
@@ -1817,6 +1984,243 @@ public final class RobotSetupStateStore {
         .append("\": \"")
         .append(FluxJson.escape(value == null ? "" : value))
         .append(comma ? "\",\n" : "\"\n");
+  }
+
+  public Path verifiedBaselineFile(String laptopId, String robotId) {
+    return verifiedBaselinesDir.resolve(
+        safeFileToken(laptopId, "laptop")
+            + "__"
+            + safeFileToken(safe(robotId).toUpperCase(Locale.ROOT), "robot")
+            + ".json");
+  }
+
+  /** Atomically writes a full-verification baseline for {@code (laptopId, robotId)}. */
+  public void saveVerifiedBaseline(VerifiedBaseline baseline) throws IOException {
+    Objects.requireNonNull(baseline, "baseline must not be null");
+    if (!baseline.isComplete()) {
+      throw new IllegalArgumentException(
+          "Refusing to save incomplete VerifiedBaseline (requires laptop, robot, serial, platform,"
+              + " package digest/name, build, recovery identity, and timestamp).");
+    }
+    Path file = verifiedBaselineFile(baseline.laptopId(), baseline.robotId());
+    writer.createDirectories(verifiedBaselinesDir);
+    StringBuilder sb = new StringBuilder(512);
+    sb.append("{\n");
+    field(sb, "schemaVersion", "1", true);
+    field(sb, "laptopId", baseline.laptopId(), true);
+    field(sb, "robotId", baseline.robotId(), true);
+    field(sb, "hardwareSerial", baseline.hardwareSerial(), true);
+    field(sb, "platform", baseline.platform(), true);
+    field(sb, "approvedPackageDigest", baseline.approvedPackageDigest(), true);
+    field(sb, "approvedPackageName", baseline.approvedPackageName(), true);
+    field(sb, "buildGitSha", baseline.buildGitSha(), true);
+    field(sb, "effectiveConfigSha", baseline.effectiveConfigSha(), true);
+    field(sb, "effectiveSettingsSummary", baseline.effectiveSettingsSummary(), true);
+    field(sb, "recoveryIdentity", baseline.recoveryIdentity(), true);
+    sb.append("  \"verifiedAtEpochMs\": ").append(baseline.verifiedAtEpochMs()).append('\n');
+    sb.append("}\n");
+    writer.writeStringAtomic(file, sb.toString(), true);
+  }
+
+  /** Loads the verified baseline for {@code (laptopId, robotId)}, or empty if absent/corrupt. */
+  public Optional<VerifiedBaseline> loadVerifiedBaseline(String laptopId, String robotId) {
+    if (laptopId == null || laptopId.isBlank() || robotId == null || robotId.isBlank()) {
+      return Optional.empty();
+    }
+    Path file = verifiedBaselineFile(laptopId, robotId);
+    if (!Files.isRegularFile(file)) {
+      return Optional.empty();
+    }
+    try {
+      String raw = Files.readString(file, StandardCharsets.UTF_8);
+      Map<String, String> m = FluxJson.parseFlatObject(raw);
+      long verifiedAt = Long.parseLong(m.getOrDefault("verifiedAtEpochMs", "0").trim());
+      VerifiedBaseline b =
+          new VerifiedBaseline(
+              FluxJson.optionalString(m, "laptopId", ""),
+              FluxJson.optionalString(m, "robotId", ""),
+              FluxJson.optionalString(m, "hardwareSerial", ""),
+              FluxJson.optionalString(m, "platform", ""),
+              FluxJson.optionalString(m, "approvedPackageDigest", ""),
+              FluxJson.optionalString(m, "approvedPackageName", ""),
+              FluxJson.optionalString(m, "buildGitSha", ""),
+              FluxJson.optionalString(m, "effectiveConfigSha", ""),
+              FluxJson.optionalString(m, "effectiveSettingsSummary", ""),
+              FluxJson.optionalString(m, "recoveryIdentity", ""),
+              verifiedAt);
+      if (!b.isComplete()) {
+        return Optional.empty();
+      }
+      if (!b.laptopId().equals(safe(laptopId))
+          || !b.robotId().equals(safe(robotId).toUpperCase(Locale.ROOT))) {
+        return Optional.empty();
+      }
+      return Optional.of(b);
+    } catch (IOException | RuntimeException ex) {
+      return Optional.empty();
+    }
+  }
+
+  public Path hardwareClearanceFile(String robotId) {
+    return hardwareClearanceDir.resolve(
+        safeFileToken(safe(robotId).toUpperCase(Locale.ROOT), "robot") + ".json");
+  }
+
+  /**
+   * Loads the separate mentor hardware clearance for {@code robotId}. Missing, corrupt, or
+   * unreadable records fail closed as {@code UNRESOLVED} (blocking practice and robot writes).
+   */
+  public HardwareClearance loadHardwareClearance(String robotId) {
+    String normRobot = safe(robotId).toUpperCase(Locale.ROOT);
+    if (normRobot.isEmpty()) {
+      return HardwareClearance.unresolved("", "Robot identity unknown; hardware clearance held.");
+    }
+    Path file = hardwareClearanceFile(normRobot);
+    if (!Files.isRegularFile(file)) {
+      return HardwareClearance.unresolved(
+          normRobot, "No mentor hardware clearance recorded (default hold).");
+    }
+    try {
+      String raw = Files.readString(file, StandardCharsets.UTF_8);
+      Map<String, String> m = FluxJson.parseFlatObject(raw);
+      boolean cleared = "true".equalsIgnoreCase(FluxJson.optionalString(m, "cleared", "false"));
+      String status = FluxJson.optionalString(m, "status", cleared ? "CLEARED" : "HOLD");
+      long recordedAt = Long.parseLong(m.getOrDefault("recordedAtEpochMs", "0").trim());
+      HardwareClearance c =
+          new HardwareClearance(
+              FluxJson.optionalString(m, "robotId", ""),
+              FluxJson.optionalString(m, "hardwareSerial", ""),
+              cleared,
+              status,
+              FluxJson.optionalString(m, "reason", ""),
+              FluxJson.optionalString(m, "mentorName", ""),
+              recordedAt);
+      if (!normRobot.equals(c.robotId())) {
+        return HardwareClearance.unresolved(
+            normRobot, "Hardware clearance record robot mismatch; holding.");
+      }
+      return c;
+    } catch (IOException | RuntimeException ex) {
+      return HardwareClearance.unresolved(
+          normRobot, "Hardware clearance record unreadable or corrupt; holding.");
+    }
+  }
+
+  /**
+   * Records a separate mentor hardware clearance decision (never called by software repair or
+   * bootstrap paths). Clearing requires a non-blank normalized serial, mentor name, and reason.
+   */
+  public HardwareClearance recordMentorHardwareClearance(
+      String robotId, String hardwareSerial, boolean cleared, String reason, String mentorName)
+      throws IOException {
+    String normRobot = RobotBootstrapper.normalizeAndValidateRobotId(robotId);
+    String normSerial = normalizeHardwareSerial(hardwareSerial);
+    String cleanMentor = sanitize(mentorName);
+    String cleanReason = sanitize(reason);
+    if (cleanMentor.isEmpty()) {
+      throw new IllegalArgumentException("Mentor name is required to record hardware clearance.");
+    }
+    if (cleanReason.isEmpty()) {
+      throw new IllegalArgumentException("Reason is required to record hardware clearance.");
+    }
+    if (cleared && normSerial.isEmpty()) {
+      throw new IllegalArgumentException(
+          "Controller hardware serial is required to mark hardware clearance CLEARED.");
+    }
+    HardwareClearance record =
+        new HardwareClearance(
+            normRobot,
+            normSerial,
+            cleared,
+            cleared ? "CLEARED" : "HOLD",
+            cleanReason,
+            cleanMentor,
+            clockMs.getAsLong());
+    writer.createDirectories(hardwareClearanceDir);
+    StringBuilder sb = new StringBuilder(384);
+    sb.append("{\n");
+    field(sb, "schemaVersion", "1", true);
+    field(sb, "robotId", record.robotId(), true);
+    field(sb, "hardwareSerial", record.hardwareSerial(), true);
+    sb.append("  \"cleared\": ").append(record.cleared()).append(",\n");
+    field(sb, "status", record.status(), true);
+    field(sb, "reason", record.reason(), true);
+    field(sb, "mentorName", record.mentorName(), true);
+    sb.append("  \"recordedAtEpochMs\": ").append(record.recordedAtEpochMs()).append('\n');
+    sb.append("}\n");
+    writer.writeStringAtomic(hardwareClearanceFile(normRobot), sb.toString(), true);
+    return record;
+  }
+
+  /**
+   * Returns a human-readable description if the saved setup session for {@code robotId} (or any
+   * robot when blank) is interrupted, in progress, or installed without verification.
+   */
+  public Optional<String> findInterruptedSetup(String robotId) {
+    Optional<SetupSession> opt = load();
+    if (opt.isEmpty()) {
+      return Optional.empty();
+    }
+    SetupSession s = opt.get();
+    String normRobot = safe(robotId).toUpperCase(Locale.ROOT);
+    if (!normRobot.isEmpty()
+        && !s.intendedRobotId().isBlank()
+        && !normRobot.equalsIgnoreCase(s.intendedRobotId().trim())) {
+      return Optional.empty();
+    }
+    SessionStatus st = s.status();
+    if (st == SessionStatus.IN_PROGRESS
+        || st == SessionStatus.INTERRUPTED
+        || st == SessionStatus.COMPLETE_UNVERIFIED) {
+      return Optional.of(
+          "Prior setup for "
+              + (s.intendedRobotId().isBlank() ? "robot" : s.intendedRobotId())
+              + " is "
+              + st.name()
+              + " (last verified step: "
+              + s.lastVerifiedStep().label()
+              + ").");
+    }
+    return Optional.empty();
+  }
+
+  private static String safeFileToken(String raw, String fallback) {
+    String clean = safe(raw);
+    if (clean.isEmpty()) {
+      return fallback;
+    }
+    StringBuilder out = new StringBuilder(Math.min(clean.length(), 48));
+    boolean changed = false;
+    for (int i = 0; i < clean.length() && out.length() < 40; i++) {
+      char c = clean.charAt(i);
+      if ((c >= 'A' && c <= 'Z')
+          || (c >= 'a' && c <= 'z')
+          || (c >= '0' && c <= '9')
+          || c == '-'
+          || c == '_') {
+        out.append(c);
+      } else {
+        out.append('_');
+        changed = true;
+      }
+    }
+    if (out.isEmpty()) {
+      out.append(fallback);
+      changed = true;
+    }
+    if (changed || clean.length() > 40) {
+      String hash = Integer.toHexString(clean.hashCode());
+      out.append('-').append(hash);
+    }
+    return out.toString();
+  }
+
+  /** Returns {@code true} when an effective-config summary was actually read (not UNKNOWN). */
+  public static boolean isEffectiveConfigKnown(String summary) {
+    if (summary == null || summary.isBlank()) {
+      return false;
+    }
+    return !summary.trim().toUpperCase(Locale.ROOT).startsWith("UNKNOWN");
   }
 
   private static String safe(String s) {

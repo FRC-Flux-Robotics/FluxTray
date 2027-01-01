@@ -47,6 +47,11 @@ class DelegatingRobotTransport implements RobotTransport {
   }
 
   @Override
+  public boolean isReachable(Duration timeout) {
+    return delegate().isReachable(timeout);
+  }
+
+  @Override
   public String activeHost() {
     return delegate().activeHost();
   }
@@ -59,6 +64,26 @@ class DelegatingRobotTransport implements RobotTransport {
   @Override
   public void preferHost(String host) {
     delegate().preferHost(host);
+  }
+
+  @Override
+  public boolean pinDiscoveredHost(Duration timeout) {
+    return delegate().pinDiscoveredHost(timeout);
+  }
+
+  @Override
+  public void pinHost(String host) {
+    delegate().pinHost(host);
+  }
+
+  @Override
+  public void unpinHost() {
+    delegate().unpinHost();
+  }
+
+  @Override
+  public String pinnedHost() {
+    return delegate().pinnedHost();
   }
 
   @Override
