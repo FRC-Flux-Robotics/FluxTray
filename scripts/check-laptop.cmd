@@ -74,22 +74,28 @@ set "STATE_DIR=%USERPROFILE%\.fluxtray"
 if defined CFG_STATE_DIR set "STATE_DIR=%CFG_STATE_DIR%"
 if defined FLUX_STATE_DIR set "STATE_DIR=%FLUX_STATE_DIR%"
 if defined CLI_STATE_DIR set "STATE_DIR=%CLI_STATE_DIR%"
-if "%STATE_DIR:~-1%"=="\" set "STATE_DIR=%STATE_DIR:~0,-1%"
+call :strip_trailing_slash STATE_DIR "%STATE_DIR%"
 set "INSTALL_DIR="
-if exist "%SCRIPT_DIR%installed-manifest.sha256" if not exist "%SCRIPT_DIR%bundles\" set "INSTALL_DIR=%SCRIPT_DIR:~0,-1%"
+if exist "%SCRIPT_DIR%installed-manifest.sha256" if not exist "%SCRIPT_DIR%bundles\" set "INSTALL_DIR=%SCRIPT_DIR%"
 if defined CFG_INSTALL_DIR set "INSTALL_DIR=%CFG_INSTALL_DIR%"
 if defined FLUX_INSTALL_DIR set "INSTALL_DIR=%FLUX_INSTALL_DIR%"
 if defined CLI_INSTALL_DIR set "INSTALL_DIR=%CLI_INSTALL_DIR%"
-if defined INSTALL_DIR if "%INSTALL_DIR:~-1%"=="\" set "INSTALL_DIR=%INSTALL_DIR:~0,-1%"
+if defined INSTALL_DIR call :strip_trailing_slash INSTALL_DIR "%INSTALL_DIR%"
 set "HUB_DIR="
 if defined CFG_HUB_DIR set "HUB_DIR=%CFG_HUB_DIR%"
 if defined FLUX_HUB_DIR set "HUB_DIR=%FLUX_HUB_DIR%"
 if defined CLI_HUB_DIR set "HUB_DIR=%CLI_HUB_DIR%"
-if defined HUB_DIR if "%HUB_DIR:~-1%"=="\" set "HUB_DIR=%HUB_DIR:~0,-1%"
+if defined HUB_DIR call :strip_trailing_slash HUB_DIR "%HUB_DIR%"
 set "FLUX_STATE_DIR=%STATE_DIR%"
 if defined INSTALL_DIR set "FLUX_INSTALL_DIR=%INSTALL_DIR%"
 if defined HUB_DIR set "FLUX_HUB_DIR=%HUB_DIR%"
 set "PATHS_RESOLVED=1"
+goto :eof
+
+:strip_trailing_slash
+set "STS_VAL=%~2"
+if not defined STS_VAL goto :eof
+if "%STS_VAL:~-1%"=="\" if not "%STS_VAL:~3%"=="" set "%~1=%STS_VAL:~0,-1%"
 goto :eof
 
 :load_paths_env
@@ -103,11 +109,12 @@ goto :eof
 :ensure_attempt
 if defined ATTEMPT_ID goto :eof
 call :resolve_paths
-if "%OPT_GETREADY%"=="1" (
-  call :init_attempt "win-gr"
-) else (
-  call :init_attempt
-)
+if "%OPT_GETREADY%"=="1" goto :ensure_attempt_gr
+call :init_attempt
+goto :eof
+
+:ensure_attempt_gr
+call :init_attempt "win-gr"
 goto :eof
 
 :find_pwsh
@@ -301,6 +308,40 @@ call :pause_if_interactive
 call :cleanup_files
 endlocal & exit /b 2
 
+:c_gr_ir
+set "CONFLICT_MSG=Cannot combine --get-ready and --init-repair."
+goto :conflict_error
+:c_gr_rep
+set "CONFLICT_MSG=Cannot combine --get-ready and --repair."
+goto :conflict_error
+:c_gr_dev
+set "CONFLICT_MSG=Cannot combine --get-ready and --developer."
+goto :conflict_error
+:c_gr_ver
+set "CONFLICT_MSG=Cannot combine --get-ready and --verify."
+goto :conflict_error
+:c_gr_open
+set "CONFLICT_MSG=Cannot combine --get-ready and --open-setup."
+goto :conflict_error
+:c_gr_retry
+set "CONFLICT_MSG=Cannot combine --get-ready and --retry."
+goto :conflict_error
+:c_chk_ir
+set "CONFLICT_MSG=Cannot combine --check and --init-repair."
+goto :conflict_error
+:c_chk_rep
+set "CONFLICT_MSG=Cannot combine --check and --repair."
+goto :conflict_error
+:c_chk_dev
+set "CONFLICT_MSG=Cannot combine --check and --developer."
+goto :conflict_error
+:c_chk_open
+set "CONFLICT_MSG=Cannot combine --check and --open-setup."
+goto :conflict_error
+:c_qk_ver
+set "CONFLICT_MSG=Cannot combine --quick and --verify."
+goto :conflict_error
+
 :conflict_error
 call :record_attempt "FAILED" "parse-args" "2" "%CONFLICT_MSG%" "Choose either --get-ready, --check, or --init-repair without conflicting switches."
 echo ERROR: Conflicting options: %CONFLICT_MSG%
@@ -311,56 +352,21 @@ endlocal & exit /b 2
 
 :args_done
 call :ensure_attempt
-if "%OPT_GETREADY%"=="1" (
-  if "%OPT_INITREPAIR%"=="1" (
-    set "CONFLICT_MSG=Cannot combine --get-ready and --init-repair."
-    goto :conflict_error
-  )
-  if "%OPT_REPAIR%"=="1" (
-    set "CONFLICT_MSG=Cannot combine --get-ready and --repair."
-    goto :conflict_error
-  )
-  if "%OPT_DEV%"=="1" (
-    set "CONFLICT_MSG=Cannot combine --get-ready and --developer."
-    goto :conflict_error
-  )
-  if "%OPT_VERIFY%"=="1" (
-    set "CONFLICT_MSG=Cannot combine --get-ready and --verify."
-    goto :conflict_error
-  )
-  if "%OPT_OPENSETUP%"=="1" (
-    set "CONFLICT_MSG=Cannot combine --get-ready and --open-setup."
-    goto :conflict_error
-  )
-  if defined LAST_FAILED (
-    set "CONFLICT_MSG=Cannot combine --get-ready and --retry."
-    goto :conflict_error
-  )
-)
-if "%OPT_CHECK%"=="1" (
-  if "%OPT_INITREPAIR%"=="1" (
-    set "CONFLICT_MSG=Cannot combine --check and --init-repair."
-    goto :conflict_error
-  )
-  if "%OPT_REPAIR%"=="1" (
-    set "CONFLICT_MSG=Cannot combine --check and --repair."
-    goto :conflict_error
-  )
-  if "%OPT_DEV%"=="1" (
-    set "CONFLICT_MSG=Cannot combine --check and --developer."
-    goto :conflict_error
-  )
-  if "%OPT_OPENSETUP%"=="1" (
-    set "CONFLICT_MSG=Cannot combine --check and --open-setup."
-    goto :conflict_error
-  )
-)
-if "%OPT_QUICK%"=="1" (
-  if "%OPT_VERIFY%"=="1" (
-    set "CONFLICT_MSG=Cannot combine --quick and --verify."
-    goto :conflict_error
-  )
-)
+if not "%OPT_GETREADY%"=="1" goto :chk_conflict_check
+if "%OPT_INITREPAIR%"=="1" goto :c_gr_ir
+if "%OPT_REPAIR%"=="1" goto :c_gr_rep
+if "%OPT_DEV%"=="1" goto :c_gr_dev
+if "%OPT_VERIFY%"=="1" goto :c_gr_ver
+if "%OPT_OPENSETUP%"=="1" goto :c_gr_open
+if defined LAST_FAILED goto :c_gr_retry
+:chk_conflict_check
+if not "%OPT_CHECK%"=="1" goto :chk_conflict_quick
+if "%OPT_INITREPAIR%"=="1" goto :c_chk_ir
+if "%OPT_REPAIR%"=="1" goto :c_chk_rep
+if "%OPT_DEV%"=="1" goto :c_chk_dev
+if "%OPT_OPENSETUP%"=="1" goto :c_chk_open
+:chk_conflict_quick
+if "%OPT_QUICK%"=="1" if "%OPT_VERIFY%"=="1" goto :c_qk_ver
 
 set "PS_EXE=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
 if not exist "%PS_EXE%" call :find_pwsh
@@ -579,7 +585,7 @@ if "%NEED_NEW_ATTEMPT%"=="1" (
   call :init_attempt "win-gr"
   set "NEED_NEW_ATTEMPT=0"
 )
-if "%LOCAL_GR_DIR:~-1%"=="\" set "LOCAL_GR_DIR=%LOCAL_GR_DIR:~0,-1%"
+if defined LOCAL_GR_DIR call :strip_trailing_slash LOCAL_GR_DIR "%LOCAL_GR_DIR%"
 set "LOCAL_GR_CMD=%LOCAL_GR_DIR%\check-laptop.cmd"
 if /i "%LOCAL_GR_CMD%"=="%SELF_PATH%" goto :check_ps1
 if not exist "%LOCAL_GR_CMD%" goto :get_ready_not_installed
@@ -865,23 +871,28 @@ if "%ATTEMPT_WRITABLE%"=="1" (
 
 set "PASS_CMD_START="
 if "%OPT_GETREADY%"=="1" set "PASS_CMD_START=%CMD_START_TIME%"
-if defined OPT_LAPTOP_ID (
-  if defined LAST_FAILED (
-    echo.
-    echo Retrying failed checks: %LAST_FAILED%
-    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %RUN_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -ParentAttemptId "%PARENT_ATTEMPT_ID%" -InstallDir "%INSTALL_DIR%" -StateDir "%STATE_DIR%" -HubDir "%HUB_DIR%" -CmdStartTime "%PASS_CMD_START%" -LaptopId "%OPT_LAPTOP_ID%" -OnlyChecks "%LAST_FAILED%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" -ReadinessSummaryFile "%RESULT_FILE%" -ResultFile "%RESULT_JSON%" <nul
-  ) else (
-    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %RUN_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -ParentAttemptId "%PARENT_ATTEMPT_ID%" -InstallDir "%INSTALL_DIR%" -StateDir "%STATE_DIR%" -HubDir "%HUB_DIR%" -CmdStartTime "%PASS_CMD_START%" -LaptopId "%OPT_LAPTOP_ID%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" -ReadinessSummaryFile "%RESULT_FILE%" -ResultFile "%RESULT_JSON%" <nul
-  )
-) else (
-  if defined LAST_FAILED (
-    echo.
-    echo Retrying failed checks: %LAST_FAILED%
-    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %RUN_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -ParentAttemptId "%PARENT_ATTEMPT_ID%" -InstallDir "%INSTALL_DIR%" -StateDir "%STATE_DIR%" -HubDir "%HUB_DIR%" -CmdStartTime "%PASS_CMD_START%" -OnlyChecks "%LAST_FAILED%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" -ReadinessSummaryFile "%RESULT_FILE%" -ResultFile "%RESULT_JSON%" <nul
-  ) else (
-    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %RUN_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -ParentAttemptId "%PARENT_ATTEMPT_ID%" -InstallDir "%INSTALL_DIR%" -StateDir "%STATE_DIR%" -HubDir "%HUB_DIR%" -CmdStartTime "%PASS_CMD_START%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" -ReadinessSummaryFile "%RESULT_FILE%" -ResultFile "%RESULT_JSON%" <nul
-  )
-)
+if defined OPT_LAPTOP_ID if defined LAST_FAILED goto :run_ps_lid_retry
+if defined OPT_LAPTOP_ID goto :run_ps_lid
+if defined LAST_FAILED goto :run_ps_retry
+"%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %RUN_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -ParentAttemptId "%PARENT_ATTEMPT_ID%" -InstallDir "%INSTALL_DIR%" -StateDir "%STATE_DIR%" -HubDir "%HUB_DIR%" -CmdStartTime "%PASS_CMD_START%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" -ReadinessSummaryFile "%RESULT_FILE%" -ResultFile "%RESULT_JSON%" <nul
+goto :run_ps_done
+
+:run_ps_retry
+echo.
+echo Retrying failed checks: %LAST_FAILED%
+"%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %RUN_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -ParentAttemptId "%PARENT_ATTEMPT_ID%" -InstallDir "%INSTALL_DIR%" -StateDir "%STATE_DIR%" -HubDir "%HUB_DIR%" -CmdStartTime "%PASS_CMD_START%" -OnlyChecks "%LAST_FAILED%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" -ReadinessSummaryFile "%RESULT_FILE%" -ResultFile "%RESULT_JSON%" <nul
+goto :run_ps_done
+
+:run_ps_lid
+"%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %RUN_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -ParentAttemptId "%PARENT_ATTEMPT_ID%" -InstallDir "%INSTALL_DIR%" -StateDir "%STATE_DIR%" -HubDir "%HUB_DIR%" -CmdStartTime "%PASS_CMD_START%" -LaptopId "%OPT_LAPTOP_ID%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" -ReadinessSummaryFile "%RESULT_FILE%" -ResultFile "%RESULT_JSON%" <nul
+goto :run_ps_done
+
+:run_ps_lid_retry
+echo.
+echo Retrying failed checks: %LAST_FAILED%
+"%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %RUN_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -ParentAttemptId "%PARENT_ATTEMPT_ID%" -InstallDir "%INSTALL_DIR%" -StateDir "%STATE_DIR%" -HubDir "%HUB_DIR%" -CmdStartTime "%PASS_CMD_START%" -LaptopId "%OPT_LAPTOP_ID%" -OnlyChecks "%LAST_FAILED%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" -ReadinessSummaryFile "%RESULT_FILE%" -ResultFile "%RESULT_JSON%" <nul
+
+:run_ps_done
 set "PS_RC=%ERRORLEVEL%"
 set "NEED_NEW_ATTEMPT=1"
 
@@ -1133,7 +1144,7 @@ set "ATTEMPT_ID=%ATT_PREFIX%-%ATT_TS%-%RANDOM%%RANDOM%"
 set "ATTEMPT_DIR=%STATE_DIR%\attempts\%ATTEMPT_ID%"
 if not exist "%STATE_DIR%\attempts" mkdir "%STATE_DIR%\attempts" >nul 2>&1
 mkdir "%ATTEMPT_DIR%" >nul 2>&1
-call :record_attempt "IN_PROGRESS" "launcher-start" "" "Launcher started." "Wait for laptop and robot checks to finish."
+call :record_attempt_at "%ATTEMPT_DIR%" "%ATTEMPT_ID%" "%PARENT_ATTEMPT_ID%" "IN_PROGRESS" "launcher-start" "" "Launcher started." "Wait for laptop and robot checks to finish."
 if exist "%ATTEMPT_DIR%\attempt.json" if exist "%ATTEMPT_DIR%\report.txt" set "ATTEMPT_WRITABLE=1"
 if "%ATTEMPT_WRITABLE%"=="1" set "LAST_REPORT=%ATTEMPT_DIR%\report.txt"
 goto :eof

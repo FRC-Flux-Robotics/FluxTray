@@ -542,11 +542,18 @@ final class TrayLaptopUpdateTest {
     Path s1 = Files.writeString(px1.resolve("FluxTray.jar.new"), "BAD_NEW");
     Path b1 = Files.writeString(px1.resolve("FluxTray.jar.bak"), "OLD");
     Path log1 = px1.resolve("launch.log");
+    Path log1Tmp = px1.resolve("launch.log.tmp");
     Path failVerify = writeExec(px1.resolve("verify.sh"), "#!/bin/sh\nexit 1\n");
     Path recJava =
         writeExec(
             px1.resolve("java.sh"),
-            "#!/bin/sh\ncat \"$2\" > " + RobotFileOps.shQuote(log1.toString()) + "\n");
+            "#!/bin/sh\ncat \"$2\" > "
+                + RobotFileOps.shQuote(log1Tmp.toString())
+                + " && mv "
+                + RobotFileOps.shQuote(log1Tmp.toString())
+                + " "
+                + RobotFileOps.shQuote(log1.toString())
+                + "\n");
     runPosixScript(
         px1.resolve("swap.sh"),
         UpdateSwapLauncher.buildPosixSwapScript(
