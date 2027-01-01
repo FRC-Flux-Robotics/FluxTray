@@ -200,12 +200,7 @@ public final class TrayUi {
       return 0;
     }
 
-    Path hubDir =
-        Path.of(
-            nonBlankOption(
-                cmd,
-                "--hub",
-                System.getProperty("flux.hub.dir", RunPullPipeline.DEFAULT_HUB_DIR_NAME)));
+    Path hubDir = Path.of(nonBlankOption(cmd, "--hub", FluxTrayMain.resolveDefaultHubDirString()));
     Path codeDir =
         Path.of(
             nonBlankOption(
@@ -285,7 +280,7 @@ public final class TrayUi {
     RobotSafetyLockout lockout = new RobotSafetyLockout();
     RobotFileOps robot = FluxTrayMain.buildRobotFileOps(cmd, lockout, clockMs);
     PackageDeployer deployer =
-        new PackageDeployer(lockout, FluxTrayMain.resolveLaptopId(), clockMs);
+        new PackageDeployer(lockout, FluxTrayMain.resolveLaptopId(cmd), clockMs);
     MultiMicAudioRecorder audio = new MultiMicAudioRecorder(clockMs);
 
     SystemTray tray = SystemTray.getSystemTray();
@@ -551,7 +546,16 @@ public final class TrayUi {
                           attId,
                           setAutoDeployPausedUi,
                           controller::recordUserAlert,
-                          () -> launchGetReadyFromTray(runningJarPath, hubDir, controller));
+                          () ->
+                              launchGetReadyFromTray(
+                                  runningJarPath,
+                                  (runningJarPath != null && runningJarPath.getParent() != null)
+                                      ? runningJarPath.toAbsolutePath().getParent()
+                                      : null,
+                                  stateDir,
+                                  hubDir,
+                                  deployer.laptopId(),
+                                  controller));
                   setupDialogRef.set(created);
                   created.showAndPauseAutoDeploy();
                   opened = created.isOpen();
@@ -586,8 +590,15 @@ public final class TrayUi {
               }
             });
     Runnable openSetupDialog = () -> openSetupWithRequest.accept(null);
+    Path installDir =
+        (runningJarPath != null && runningJarPath.getParent() != null)
+            ? runningJarPath.toAbsolutePath().getParent()
+            : null;
     Runnable openGetReady =
-        () -> runOnEdt(() -> launchGetReadyFromTray(runningJarPath, hubDir, controller));
+        () ->
+            runOnEdt(() ->
+                launchGetReadyFromTray(
+                    runningJarPath, installDir, stateDir, hubDir, deployer.laptopId(), controller));
     Runnable openCheckLaptop =
         () ->
             runOnEdt(() -> {
@@ -596,7 +607,12 @@ public final class TrayUi {
               if (TrayBootstrapConsole.isWindows() && found.isPresent()) {
                 try {
                   TrayBootstrapConsole.launchLaptopCheckInWindowsConsole(
-                      found.get(), "--init-repair");
+                      found.get(),
+                      "--init-repair",
+                      installDir,
+                      stateDir,
+                      hubDir,
+                      deployer.laptopId());
                   return;
                 } catch (Exception ex) {
                   controller.recordUserAlert(
@@ -849,26 +865,35 @@ public final class TrayUi {
   }
 
   private static void launchGetReadyFromTray(
-      Path runningJarPath, Path hubDir, TrayController controller) {
+      Path runningJarPath,
+      Path installDir,
+      Path stateDir,
+      Path hubDir,
+      String laptopId,
+      TrayController controller) {
     var found = TrayBootstrapConsole.findLaptopCheckLauncher(runningJarPath, hubDir, true);
     if (TrayBootstrapConsole.isWindows() && found.isPresent()) {
       try {
-        TrayBootstrapConsole.launchLaptopCheckInWindowsConsole(found.get(), "--get-ready");
+        TrayBootstrapConsole.launchLaptopCheckInWindowsConsole(
+            found.get(), "--get-ready", installDir, stateDir, hubDir, laptopId);
         return;
       } catch (Exception ex) {
         controller.recordUserAlert(
             "ERROR", "Get Ready Failed", "Could not launch Get Ready: " + ex.getMessage());
       }
     }
+    String hintPath =
+        installDir != null
+            ? installDir.resolve(TrayBootstrapConsole.LAPTOP_CHECK_LAUNCHER_NAME).toString()
+            : "C:\\Flux10413\\" + TrayBootstrapConsole.LAPTOP_CHECK_LAUNCHER_NAME;
     TrayDialogs.showCopyableText(
         "Get Ready (Local Only)",
         "Local launcher "
             + TrayBootstrapConsole.LAPTOP_CHECK_LAUNCHER_NAME
             + " was not found next to FluxTray.jar. Run Initialize/Repair from the practice kit"
             + " first, then run:\n\n"
-            + "C:\\Flux10413\\"
-            + TrayBootstrapConsole.LAPTOP_CHECK_LAUNCHER_NAME
-            + " --get-ready\n");
+            + hintPath
+            + " --get-ready --interactive\n");
   }
 
   private static Menu buildCodeMenu(

@@ -3773,7 +3773,10 @@ final class TraySetupAndLaptopTest {
       ByteArrayOutputStream qBad = new ByteArrayOutputStream();
       try {
         System.setOut(new PrintStream(qBad, true, StandardCharsets.UTF_8));
-        FluxTrayMain.printRobotStatus(ops, "CHASSIS_3", stableZip, true);
+        FluxTrayMain.printRobotStatusWithOptions(
+            ops,
+            new FluxTrayMain.StatusCheckOptions(
+                "CHASSIS_3", stableZip, true, stL12, "ct", "att-qbad", 5_000L, null, false, false));
       } finally {
         System.setOut(origOut);
       }
@@ -5246,7 +5249,7 @@ final class TraySetupAndLaptopTest {
             .isClearedFor("CHASSIS_3", "025CDDCC"),
         "Software repair/repeat never clears hardware hold");
 
-    // Get Ready: missing baseline refuses QUICK_STAMP_MATCH even with prior COMPLETE session.
+    // Get Ready: missing baseline blocks and routes to Initialize/Repair without full fallback.
     Path noBaseState = Files.createDirectories(temp.resolve("no-base-state"));
     RobotSetupStateStore noBaseStore = new RobotSetupStateStore(noBaseState, clock);
     noBaseStore.recordMentorHardwareClearance("CHASSIS_3", "025CDDCC", true, "ok", "coach");
@@ -5277,10 +5280,16 @@ final class TraySetupAndLaptopTest {
                 false,
                 false),
             out);
-    assertEquals(0, nbRc, "Missing baseline falls back to full read-back and passes when cleared");
-    assertEquals(2, execCount.get(), "Missing baseline runs 2 exec calls (meta + hashes)");
+    assertEquals(1, nbRc, "Missing baseline exits 1 and refuses quick fallback pass");
+    assertEquals(1, execCount.get(), "Missing baseline runs 1 exec call (no full hash fallback)");
     var nbMap = FluxJson.parseFlatObject(Files.readString(noBaseJson));
-    assertEquals("FULL_READBACK", nbMap.get("verificationDepth"), "Depth is FULL_READBACK");
+    assertEquals("MISSING_BASELINE", nbMap.get("robotStatus"), "Status is MISSING_BASELINE");
+    assertEquals("BASELINE_MISSING", nbMap.get("verificationMode"), "Mode is BASELINE_MISSING");
+    assertEquals("NONE", nbMap.get("verificationDepth"), "Depth is NONE on missing baseline");
+    assertEquals("false", nbMap.get("overallPass"), "overallPass is false on missing baseline");
+    assertTrue(
+        nbMap.get("nextAction").contains("Initialize/Repair"),
+        "Missing baseline routes to Initialize/Repair: " + nbMap.get("nextAction"));
     assertTrue(
         noBaseStore.loadVerifiedBaseline("ct", "CHASSIS_3").isEmpty(),
         "Get Ready without --record-baseline does not invent baseline");
@@ -5355,6 +5364,12 @@ final class TraySetupAndLaptopTest {
                 false),
             out),
         "Wrong serial clearance remains blocked");
+    var wsMap = FluxJson.parseFlatObject(Files.readString(heldJson));
+    assertEquals(
+        "NOT_MATCHED", wsMap.get("hardwareClearanceStatus"), "Wrong serial clearance NOT_MATCHED");
+    assertEquals(
+        "CLEARED", wsMap.get("expectedClearanceStatus"), "Expected clearance record CLEARED");
+    assertEquals("false", wsMap.get("hardwareClearanceMatches"), "Clearance match flag false");
     assertEquals(
         0,
         FluxTrayMain.execute(
@@ -5400,7 +5415,7 @@ final class TraySetupAndLaptopTest {
     HardwareClearance loadedClr = heldGrStore.loadHardwareClearance("CHASSIS_3");
     assertTrue(loadedClr.isClearedFor("CHASSIS_3", "025CDDCC"), "Clearance persisted");
 
-    // Interrupted setup forces full read-back and blocks with INTERRUPTED_SETUP exit 1.
+    // Interrupted setup blocks quick mode with INTERRUPTED_SETUP exit 1 and 1 exec (no fallback).
     heldGrStore.startOrResume(
         "CHASSIS_3",
         "172.22.11.2",
@@ -5427,11 +5442,14 @@ final class TraySetupAndLaptopTest {
                 false),
             out);
     assertEquals(1, intRc, "Interrupted setup exits 1");
-    assertEquals(2, execCount.get(), "Interrupted setup runs full check first");
     assertEquals(
-        "INTERRUPTED_SETUP",
-        FluxJson.parseFlatObject(Files.readString(heldJson)).get("robotStatus"),
-        "Status INTERRUPTED_SETUP");
+        1, execCount.get(), "Interrupted setup routes to Initialize/Repair without hash fallback");
+    var intMap = FluxJson.parseFlatObject(Files.readString(heldJson));
+    assertEquals("INTERRUPTED_SETUP", intMap.get("robotStatus"), "Status INTERRUPTED_SETUP");
+    assertEquals("NONE", intMap.get("verificationDepth"), "Depth NONE on interrupted setup");
+    assertTrue(
+        intMap.get("nextAction").contains("Initialize/Repair"),
+        "Interrupted setup routes to Initialize/Repair");
     heldGrStore.clear();
 
     // Changed settings alone and missing recovery copy return NEEDS_REPAIR exit 1.
@@ -5500,6 +5518,20 @@ final class TraySetupAndLaptopTest {
                 false),
             out),
         "Wrong robot exits 1");
+    var wrMap = FluxJson.parseFlatObject(Files.readString(heldJson));
+    assertEquals("FUEL", wrMap.get("robotId"), "robotId reports observed FUEL, not expected");
+    assertEquals("FUEL", wrMap.get("observedRobotId"), "observedRobotId is FUEL");
+    assertEquals("CHASSIS_3", wrMap.get("expectedRobotId"), "expectedRobotId is CHASSIS_3");
+    assertEquals(
+        "NOT_MATCHED", wrMap.get("hardwareClearanceStatus"), "Wrong robot clearance NOT_MATCHED");
+    assertEquals(
+        "CLEARED", wrMap.get("expectedClearanceStatus"), "Expected robot clearance CLEARED");
+    assertEquals(
+        "false", wrMap.get("hardwareClearanceMatches"), "Wrong robot clearance matches false");
+    assertEquals("NONE", wrMap.get("verificationDepth"), "Blocked check reports depth NONE");
+    assertTrue(
+        !out.toString().contains("HOLD [CLEARED]"),
+        "Stdout never prints contradictory HOLD [CLEARED]");
     srv.setHardwareSerial("CAFE1234");
     assertEquals(
         1,
@@ -5612,10 +5644,14 @@ final class TraySetupAndLaptopTest {
                 false),
             out);
     assertEquals(2, discRc, "Disconnected exits 2");
+    var dcMap = FluxJson.parseFlatObject(Files.readString(heldJson));
+    assertEquals("", dcMap.get("robotId"), "Disconnected robotId is empty, not expected");
+    assertEquals("", dcMap.get("observedRobotId"), "Disconnected observedRobotId is empty");
+    assertEquals("CHASSIS_3", dcMap.get("expectedRobotId"), "Disconnected expectedRobotId kept");
+    assertEquals(
+        "false", dcMap.get("hardwareClearanceMatches"), "Disconnected clearance match false");
     assertTrue(
-        FluxJson.parseFlatObject(Files.readString(heldJson))
-            .get("nextAction")
-            .contains("Reconnect and retry"),
+        dcMap.get("nextAction").contains("Reconnect and retry"),
         "Disconnected recommends Reconnect and retry");
     srv.setReachable(true);
 
@@ -5698,6 +5734,170 @@ final class TraySetupAndLaptopTest {
         lateBaseStore.loadVerifiedBaseline("ct", "CHASSIS_3").isEmpty(),
         "Mid-call deadline expiration must not persist VerifiedBaseline");
 
+    // Unified laptop identity reads installDir/laptop-id.txt and rejects unassigned baselines.
+    Path instHint = Files.createDirectories(temp.resolve("inst-hint"));
+    Files.writeString(instHint.resolve("laptop-id.txt"), "\nCT-Pit-07\n", StandardCharsets.UTF_8);
+    assertEquals(
+        "ct-pit-07",
+        FluxTrayMain.resolveLaptopId(null, instHint),
+        "resolveLaptopId reads normalized laptop-id.txt from install dir");
+    String unassignedMsg =
+        FluxTrayMain.trySaveVerifiedBaseline(
+            lateBaseStore,
+            "unassigned",
+            "CHASSIS_3",
+            "025CDDCC",
+            ops,
+            stableZip,
+            dummyStamp,
+            "channel=STABLE",
+            clock.getAsLong());
+    assertTrue(
+        unassignedMsg.contains("unassigned")
+            && lateBaseStore.loadVerifiedBaseline("unassigned", "CHASSIS_3").isEmpty(),
+        "Refuses to save baseline for unassigned laptop ID");
+    int unassRc =
+        runStatusQuiet(
+            ops,
+            new FluxTrayMain.StatusCheckOptions(
+                "CHASSIS_3",
+                stableZip,
+                true,
+                heldGrState,
+                "unassigned",
+                "att-unass",
+                5_000L,
+                heldJson,
+                false,
+                false),
+            out);
+    assertEquals(1, unassRc, "Unassigned laptop ID cannot pass quick Get Ready");
+    assertEquals(
+        "MISSING_BASELINE",
+        FluxJson.parseFlatObject(Files.readString(heldJson)).get("robotStatus"),
+        "Unassigned laptop ID reports MISSING_BASELINE");
+
+    // Tray launcher wrapper keeps --interactive and propagates isolated paths + launch epoch.
+    String trayGrScript =
+        TrayBootstrapConsole.buildWindowsLaptopCheckLaunchScript(
+            Path.of("C:\\Iso\\inst"),
+            "check-laptop.cmd",
+            "--get-ready",
+            Path.of("C:\\Iso\\inst"),
+            Path.of("C:\\Iso\\state"),
+            Path.of("C:\\Iso\\hub"),
+            "ct-pit-07",
+            1798820500123L);
+    assertTrue(
+        trayGrScript.contains("--get-ready --interactive")
+            && trayGrScript.contains("set \"FLUX_INSTALL_DIR=")
+            && trayGrScript.contains("set \"FLUX_STATE_DIR=")
+            && trayGrScript.contains("set \"FLUX_HUB_DIR=")
+            && trayGrScript.contains("set \"FLUX_LAPTOP_ID=ct-pit-07\"")
+            && trayGrScript.contains("set \"FLUX_LAUNCH_EPOCH_MS=1798820500123\""),
+        "Tray Get Ready launch script includes --interactive and isolated env vars:\n"
+            + trayGrScript);
+    String trayIrScript =
+        TrayBootstrapConsole.buildWindowsLaptopCheckLaunchScript(
+            Path.of("C:\\Iso\\inst"),
+            "check-laptop.cmd",
+            "--init-repair",
+            Path.of("C:\\Iso\\inst"),
+            Path.of("C:\\Iso\\state"),
+            Path.of("C:\\Iso\\hub"),
+            "ct-pit-07",
+            1798820500123L);
+    assertTrue(
+        trayIrScript.contains("--init-repair --interactive")
+            && !trayIrScript.contains("FLUX_LAUNCH_EPOCH_MS="),
+        "Tray Init/Repair launch script includes --interactive without Get Ready epoch:\n"
+            + trayIrScript);
+
+    // Timeout also clears robotId and expected/observed fields stay separated.
+    assertEquals("", toMap.get("robotId"), "Timeout robotId is empty");
+    assertEquals("", toMap.get("observedRobotId"), "Timeout observedRobotId is empty");
+    assertEquals("CHASSIS_3", toMap.get("expectedRobotId"), "Timeout expectedRobotId kept");
+
+    // Quick mode when batched metadata probe is unavailable (meta == null) blocks without passing.
+    RobotFileOps noBatchOps =
+        new RobotFileOps(
+            new DelegatingRobotTransport(srv) {
+              @Override
+              public ExecResult exec(String remoteCmd, byte[] stdin, Duration to)
+                  throws IOException {
+                if (remoteCmd.contains(RemoteStatusProbe.META_HEADER_PREFIX)) {
+                  return new ExecResult(0, "", "");
+                }
+                return super.exec(remoteCmd, stdin, to);
+              }
+            },
+            lo,
+            clock,
+            false);
+    Path noMetaJson = temp.resolve("no-meta.json");
+    int noMetaRc =
+        runStatusQuiet(
+            noBatchOps,
+            new FluxTrayMain.StatusCheckOptions(
+                "CHASSIS_3",
+                stableZip,
+                true,
+                heldGrState,
+                "ct",
+                "att-nometa",
+                5_000L,
+                noMetaJson,
+                false,
+                false),
+            out);
+    var noMetaMap = FluxJson.parseFlatObject(Files.readString(noMetaJson));
+    assertEquals(1, noMetaRc, "Missing batched metadata exits 1 in quick mode");
+    assertEquals(
+        "MISSING_BASELINE", noMetaMap.get("robotStatus"), "No-meta status MISSING_BASELINE");
+    assertEquals("false", noMetaMap.get("overallPass"), "No-meta overallPass false");
+
+    // Multi-host TCP discovery respects overall deadline without hanging across candidate hosts.
+    AtomicInteger probedHosts = new AtomicInteger();
+    SshRobotTransport slowMulti =
+        new SshRobotTransport(
+            List.of("10.104.13.2", "172.22.11.2", "roboRIO-10413-FRC.local"),
+            false,
+            null,
+            host -> {
+              probedHosts.incrementAndGet();
+              try {
+                Thread.sleep(250L);
+              } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+              }
+              return false;
+            });
+    long mhStart = System.nanoTime();
+    Path mhJson = temp.resolve("mh-timeout.json");
+    int mhRc =
+        runStatusQuiet(
+            new RobotFileOps(slowMulti, lo, clock, false),
+            new FluxTrayMain.StatusCheckOptions(
+                "CHASSIS_3",
+                stableZip,
+                true,
+                heldGrState,
+                "ct",
+                "att-mh",
+                150L,
+                mhJson,
+                false,
+                false),
+            out);
+    long mhElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - mhStart);
+    assertEquals(FluxTrayMain.TIMEOUT_EXIT_CODE, mhRc, "Slow multi-host discovery exits 4");
+    assertTrue(
+        mhElapsedMs < 500L && probedHosts.get() < 3,
+        "Multi-host discovery stopped within deadline: elapsedMs="
+            + mhElapsedMs
+            + " probed="
+            + probedHosts.get());
+
     // Static contract checks on Windows launcher and setup script.
     String cmd = Files.readString(Path.of("scripts/check-laptop.cmd"), StandardCharsets.UTF_8);
     assertTrue(
@@ -5710,9 +5910,41 @@ final class TraySetupAndLaptopTest {
             && cmd.contains("[A] Advanced")
             && cmd.contains(":finalize_stale_attempt")
             && cmd.contains(":handoff_local_get_ready")
+            && cmd.contains(":get_ready_upgrade_needed")
             && cmd.contains(":pause_if_interactive")
+            && cmd.contains(":resolve_paths")
+            && cmd.contains("--install-dir")
+            && cmd.contains("--state-dir")
+            && cmd.contains("--hub-dir")
+            && cmd.contains("--parent-attempt-id")
+            && cmd.contains("flux-paths.env")
+            && cmd.contains("PARENT_ATTEMPT_ID")
+            && cmd.contains("goto :post_run_get_ready")
+            && cmd.contains(":post_run_get_ready")
+            && cmd.contains("FLUX_GR_HANDOFF=1")
             && cmd.contains("Cannot combine --get-ready and --retry"),
-        "check-laptop.cmd exposes separated modes and stale-attempt finalizer");
+        "check-laptop.cmd exposes separated modes, isolated paths, parent linking, and guards");
+    // Ban ungrouped unquoted '&' (other than '2>&1' / '^&') on cmd.exe `if` lines.
+    String[] cmdLines = cmd.split("\r?\n");
+    for (int i = 0; i < cmdLines.length; i++) {
+      String trimmed = cmdLines[i].trim();
+      if (!trimmed.toLowerCase(java.util.Locale.ROOT).startsWith("if ")) {
+        continue;
+      }
+      boolean inQuotes = false;
+      for (int c = 0; c < trimmed.length(); c++) {
+        char ch = trimmed.charAt(c);
+        if (ch == '"') {
+          inQuotes = !inQuotes;
+        } else if (ch == '&' && !inQuotes) {
+          boolean isCaretEscaped = (c > 0 && trimmed.charAt(c - 1) == '^');
+          boolean isRedir = (c > 0 && trimmed.charAt(c - 1) == '>');
+          assertTrue(
+              isCaretEscaped || isRedir,
+              "Ungrouped '&' on cmd.exe if line " + (i + 1) + ": " + trimmed);
+        }
+      }
+    }
     int staleIdx = cmd.indexOf("\r\n:finalize_stale_attempt\r\n");
     assertTrue(staleIdx > 0, "check-laptop.cmd defines :finalize_stale_attempt label");
     int staleEnd = cmd.indexOf("\r\ngoto :eof", staleIdx + 2);
@@ -5730,7 +5962,20 @@ final class TraySetupAndLaptopTest {
             && ps1.contains("Invoke-NativeCaptureWithTimeout")
             && ps1.contains("Get Ready (FLUX 10413).lnk")
             && ps1.contains("-GetReady cannot be combined with -OnlyChecks")
-            && ps1.contains("$isVerifyMode -or $isInitRepairMode"),
+            && ps1.contains("$isVerifyMode -or $isInitRepairMode")
+            && ps1.contains("$laptopOnlyPass")
+            && ps1.contains("$repairOverallPass")
+            && ps1.contains("$isIsolatedLayout")
+            && ps1.contains("[long]$LaunchEpochMs")
+            && ps1.contains("[switch]$LaunchedDirectly")
+            && ps1.contains("[string]$CmdStartTime")
+            && ps1.contains("flux-paths.env")
+            && ps1.contains("FLUX_INSTALL_DIR")
+            && ps1.contains("FLUX_STATE_DIR")
+            && ps1.contains("FLUX_HUB_DIR")
+            && ps1.contains("--laptop-id")
+            && ps1.contains("expectedClearanceStatus")
+            && ps1.contains("hardwareClearanceMatches"),
         "setup-ct-laptop.ps1 contains required Get Ready / manifest / shortcut contracts");
     int mainStart = ps1.indexOf("$lastVerifiedFile =");
     int grBranch = ps1.indexOf("if ($isGetReadyMode) {", mainStart);

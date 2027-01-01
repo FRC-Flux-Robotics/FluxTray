@@ -472,6 +472,19 @@ final class TrayBootstrapConsole {
 
   static String buildWindowsLaptopCheckLaunchScript(
       Path launcherDir, String launcherFileName, String modeArg) {
+    return buildWindowsLaptopCheckLaunchScript(
+        launcherDir, launcherFileName, modeArg, null, null, null, null, 0L);
+  }
+
+  static String buildWindowsLaptopCheckLaunchScript(
+      Path launcherDir,
+      String launcherFileName,
+      String modeArg,
+      Path installDir,
+      Path stateDir,
+      Path hubDir,
+      String laptopId,
+      long launchEpochMs) {
     Objects.requireNonNull(launcherDir, "launcherDir must not be null");
     if (launcherFileName == null
         || launcherFileName.isBlank()
@@ -492,20 +505,42 @@ final class TrayBootstrapConsole {
             : ("--init-repair".equals(cleanMode)
                 ? "FLUX 10413 Initialize/Repair"
                 : "FLUX 10413 Check Laptop");
-    String suffix = cleanMode.isEmpty() ? "" : " " + cleanMode;
-    return "@echo off\r\n"
-        + "setlocal DisableDelayedExpansion\r\n"
-        + "set \"CHECK_DIR="
-        + UpdateSwapLauncher.escapeWindowsBatchSetValue(launcherDir.toAbsolutePath().toString())
-        + "\"\r\n"
-        + "cd /d \"%CHECK_DIR%\"\r\n"
-        + "start \""
-        + title
-        + "\" cmd.exe /d /k call \""
-        + launcherFileName
-        + "\""
-        + suffix
-        + "\r\n";
+    String suffix = cleanMode.isEmpty() ? "" : " " + cleanMode + " --interactive";
+    StringBuilder sb = new StringBuilder(384);
+    sb.append("@echo off\r\n");
+    sb.append("setlocal DisableDelayedExpansion\r\n");
+    appendBatchSetPath(sb, "CHECK_DIR", launcherDir);
+    appendBatchSetPath(sb, "FLUX_INSTALL_DIR", installDir);
+    appendBatchSetPath(sb, "FLUX_STATE_DIR", stateDir);
+    appendBatchSetPath(sb, "FLUX_HUB_DIR", hubDir);
+    if (laptopId != null && !laptopId.isBlank()) {
+      sb.append("set \"FLUX_LAPTOP_ID=")
+          .append(UpdateSwapLauncher.escapeWindowsBatchSetValue(laptopId.trim()))
+          .append("\"\r\n");
+    }
+    if ("--get-ready".equals(cleanMode) && launchEpochMs > 0L) {
+      sb.append("set \"FLUX_LAUNCH_EPOCH_MS=").append(launchEpochMs).append("\"\r\n");
+    }
+    sb.append("cd /d \"%CHECK_DIR%\"\r\n");
+    sb.append("start \"")
+        .append(title)
+        .append("\" cmd.exe /d /k call \"")
+        .append(launcherFileName)
+        .append("\"")
+        .append(suffix)
+        .append("\r\n");
+    return sb.toString();
+  }
+
+  private static void appendBatchSetPath(StringBuilder sb, String varName, Path path) {
+    if (path == null) {
+      return;
+    }
+    sb.append("set \"")
+        .append(varName)
+        .append("=")
+        .append(UpdateSwapLauncher.escapeWindowsBatchSetValue(path.toAbsolutePath().toString()))
+        .append("\"\r\n");
   }
 
   /** Opens the standalone zero-Java {@code check-laptop.cmd} launcher in a visible console. */
@@ -514,6 +549,17 @@ final class TrayBootstrapConsole {
   }
 
   static Process launchLaptopCheckInWindowsConsole(Path launcherCmd, String modeArg)
+      throws IOException {
+    return launchLaptopCheckInWindowsConsole(launcherCmd, modeArg, null, null, null, null);
+  }
+
+  static Process launchLaptopCheckInWindowsConsole(
+      Path launcherCmd,
+      String modeArg,
+      Path installDir,
+      Path stateDir,
+      Path hubDir,
+      String laptopId)
       throws IOException {
     if (!isWindows()) {
       throw new UnsupportedOperationException("Laptop check launcher is only wired for Windows.");
@@ -527,7 +573,14 @@ final class TrayBootstrapConsole {
     Files.writeString(
         launchScript,
         buildWindowsLaptopCheckLaunchScript(
-            norm.getParent(), norm.getFileName().toString(), modeArg),
+            norm.getParent(),
+            norm.getFileName().toString(),
+            modeArg,
+            installDir,
+            stateDir,
+            hubDir,
+            laptopId,
+            System.currentTimeMillis()),
         StandardCharsets.UTF_8);
     // Invoke bare filename from tempDir so %TEMP% paths containing '&' cannot split cmd.exe.
     return new ProcessBuilder("cmd.exe", "/d", "/c", "launch-check.cmd")

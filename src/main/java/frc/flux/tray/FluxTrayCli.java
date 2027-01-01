@@ -286,7 +286,7 @@ public final class FluxTrayCli {
       On headless environments without a desktop tray, specify an explicit CLI verb below.
 
     Usage (verbs and flags may appear in any order; specify exactly one verb):
-      java -jar dist/FluxTray.jar --tray [--code-dir <drive/code>] [--logs-dir <drive/logs>] [--ds-logs <dir>] [--state-dir <dir>] [--host <ip>] [--robot <id>] [--roborio|--systemcore] [--allow-missing-heartbeat] [--supervised-auto-apply] [--open-setup] [--attempt-id <id>] [--setup-request-id <id>] [--auto-update|--no-auto-update] [--update-repo <owner/repo>] [--log-file <fluxtray.log>]
+      java -jar dist/FluxTray.jar --tray [--hub <dir>] [--code-dir <drive/code>] [--logs-dir <drive/logs>] [--ds-logs <dir>] [--state-dir <dir>] [--laptop-id <id>] [--host <ip>] [--robot <id>] [--roborio|--systemcore] [--allow-missing-heartbeat] [--supervised-auto-apply] [--open-setup] [--attempt-id <id>] [--setup-request-id <id>] [--auto-update|--no-auto-update] [--update-repo <owner/repo>] [--log-file <fluxtray.log>]
       java -jar dist/FluxTray.jar --pull-logs [<dir>] [--dir <output-dir>] [--file <filename.zip>] [--out <dir-or-zip-path>] [--run-id <id>] [--robot <name>] [--ds-logs <dir>] [--host <ip>] [--roborio|--systemcore] [--allow-missing-heartbeat]
       java -jar dist/FluxTray.jar --inspect-snapshot <system-snapshot.txt>
       java -jar dist/FluxTray.jar --deploy <package.fluxpkg.zip> [--host <ip>] [--roborio|--systemcore] [--allow-missing-heartbeat] [--force]

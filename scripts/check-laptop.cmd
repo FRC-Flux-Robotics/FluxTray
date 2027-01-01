@@ -6,13 +6,21 @@ set "SCRIPT_DIR=%~dp0"
 set "SELF_PATH=%~f0"
 set "FIRST_ARG=%~1"
 set "PS1=%SCRIPT_DIR%setup-ct-laptop.ps1"
-
-if defined FLUX_STATE_DIR (
-  set "STATE_DIR=%FLUX_STATE_DIR%"
-) else (
-  set "STATE_DIR=%USERPROFILE%\.fluxtray"
-)
-if "%STATE_DIR:~-1%"=="\" set "STATE_DIR=%STATE_DIR:~0,-1%"
+set "CMD_START_TIME=%TIME%"
+if defined FLUX_CMD_START_TIME set "CMD_START_TIME=%FLUX_CMD_START_TIME%"
+set "CLI_INSTALL_DIR="
+set "CLI_STATE_DIR="
+set "CLI_HUB_DIR="
+set "INSTALL_DIR="
+set "STATE_DIR="
+set "HUB_DIR="
+set "PARENT_ATTEMPT_ID="
+set "PARENT_ATTEMPT_DIR="
+set "IS_DIRECT_GR=0"
+set "PATHS_RESOLVED=0"
+set "INHERITED_CMD_START=0"
+if defined FLUX_CMD_START_TIME set "INHERITED_CMD_START=1"
+if defined FLUX_GR_HANDOFF set "INHERITED_CMD_START=1"
 
 set "WORK_DIR=%TEMP%\FluxTray-Check"
 if not exist "%WORK_DIR%" mkdir "%WORK_DIR%" >nul 2>&1
@@ -54,9 +62,53 @@ set "ATTEMPT_DIR="
 set "ATTEMPT_WRITABLE=0"
 set "NEED_NEW_ATTEMPT=0"
 
-call :init_attempt
-
 goto :parse_args
+
+:resolve_paths
+if "%PATHS_RESOLVED%"=="1" goto :eof
+set "CFG_INSTALL_DIR="
+set "CFG_STATE_DIR="
+set "CFG_HUB_DIR="
+if exist "%SCRIPT_DIR%flux-paths.env" call :load_paths_env
+set "STATE_DIR=%USERPROFILE%\.fluxtray"
+if defined CFG_STATE_DIR set "STATE_DIR=%CFG_STATE_DIR%"
+if defined FLUX_STATE_DIR set "STATE_DIR=%FLUX_STATE_DIR%"
+if defined CLI_STATE_DIR set "STATE_DIR=%CLI_STATE_DIR%"
+if "%STATE_DIR:~-1%"=="\" set "STATE_DIR=%STATE_DIR:~0,-1%"
+set "INSTALL_DIR="
+if exist "%SCRIPT_DIR%installed-manifest.sha256" if not exist "%SCRIPT_DIR%bundles\" set "INSTALL_DIR=%SCRIPT_DIR:~0,-1%"
+if defined CFG_INSTALL_DIR set "INSTALL_DIR=%CFG_INSTALL_DIR%"
+if defined FLUX_INSTALL_DIR set "INSTALL_DIR=%FLUX_INSTALL_DIR%"
+if defined CLI_INSTALL_DIR set "INSTALL_DIR=%CLI_INSTALL_DIR%"
+if defined INSTALL_DIR if "%INSTALL_DIR:~-1%"=="\" set "INSTALL_DIR=%INSTALL_DIR:~0,-1%"
+set "HUB_DIR="
+if defined CFG_HUB_DIR set "HUB_DIR=%CFG_HUB_DIR%"
+if defined FLUX_HUB_DIR set "HUB_DIR=%FLUX_HUB_DIR%"
+if defined CLI_HUB_DIR set "HUB_DIR=%CLI_HUB_DIR%"
+if defined HUB_DIR if "%HUB_DIR:~-1%"=="\" set "HUB_DIR=%HUB_DIR:~0,-1%"
+set "FLUX_STATE_DIR=%STATE_DIR%"
+if defined INSTALL_DIR set "FLUX_INSTALL_DIR=%INSTALL_DIR%"
+if defined HUB_DIR set "FLUX_HUB_DIR=%HUB_DIR%"
+set "PATHS_RESOLVED=1"
+goto :eof
+
+:load_paths_env
+for /f "usebackq eol=# tokens=1,* delims==" %%A in ("%SCRIPT_DIR%flux-paths.env") do (
+  if /i "%%~A"=="FLUX_INSTALL_DIR" set "CFG_INSTALL_DIR=%%~B"
+  if /i "%%~A"=="FLUX_STATE_DIR" set "CFG_STATE_DIR=%%~B"
+  if /i "%%~A"=="FLUX_HUB_DIR" set "CFG_HUB_DIR=%%~B"
+)
+goto :eof
+
+:ensure_attempt
+if defined ATTEMPT_ID goto :eof
+call :resolve_paths
+if "%OPT_GETREADY%"=="1" (
+  call :init_attempt "win-gr"
+) else (
+  call :init_attempt
+)
+goto :eof
 
 :find_pwsh
 where pwsh.exe >nul 2>&1 <nul
@@ -151,10 +203,15 @@ if /i "%~1"=="--interactive" (
 if /i "%~1"=="--laptop-id" goto :parse_laptop_id
 if /i "%~1"=="--retry" goto :parse_retry
 if /i "%~1"=="--deadline-sec" goto :parse_deadline
+if /i "%~1"=="--install-dir" goto :parse_install_dir
+if /i "%~1"=="--state-dir" goto :parse_state_dir
+if /i "%~1"=="--hub-dir" goto :parse_hub_dir
+if /i "%~1"=="--parent-attempt-id" goto :parse_parent_attempt_id
 call :record_attempt "FAILED" "parse-args" "2" "Unknown launcher command-line option." "Run without extra flags or check usage."
 echo ERROR: Unknown option: "%~1"
-echo Usage: check-laptop.cmd [--get-ready ^| --init-repair] [--check] [--repair] [--developer] [--no-launch] [--skip-robot] [--open-setup] [--quick] [--verify] [--deadline-sec N] [--laptop-id id] [--retry id1,id2]
+echo Usage: check-laptop.cmd [--get-ready ^| --init-repair] [--check] [--repair] [--developer] [--no-launch] [--skip-robot] [--open-setup] [--quick] [--verify] [--interactive] [--deadline-sec N] [--laptop-id id] [--install-dir dir] [--state-dir dir] [--hub-dir dir] [--parent-attempt-id id] [--retry id1,id2]
 call :print_attempt_pointer
+call :pause_if_interactive
 call :cleanup_files
 endlocal & exit /b 2
 
@@ -208,31 +265,101 @@ call :print_attempt_pointer
 call :cleanup_files
 endlocal & exit /b 2
 
+:parse_install_dir
+shift
+if "%~1"=="" goto :bad_path_arg
+set "CLI_INSTALL_DIR=%~1"
+shift
+goto :parse_args
+
+:parse_state_dir
+shift
+if "%~1"=="" goto :bad_path_arg
+set "CLI_STATE_DIR=%~1"
+shift
+goto :parse_args
+
+:parse_hub_dir
+shift
+if "%~1"=="" goto :bad_path_arg
+set "CLI_HUB_DIR=%~1"
+shift
+goto :parse_args
+
+:parse_parent_attempt_id
+shift
+if "%~1"=="" goto :bad_path_arg
+set "PARENT_ATTEMPT_ID=%~1"
+shift
+goto :parse_args
+
+:bad_path_arg
+call :record_attempt "FAILED" "parse-args" "2" "Missing required value for path or attempt-id option." "Pass a valid directory path or attempt ID after the option."
+echo ERROR: Missing required value for --install-dir, --state-dir, --hub-dir, or --parent-attempt-id.
+call :print_attempt_pointer
+call :pause_if_interactive
+call :cleanup_files
+endlocal & exit /b 2
+
 :conflict_error
-set "CONFLICT_MSG=%~1"
 call :record_attempt "FAILED" "parse-args" "2" "%CONFLICT_MSG%" "Choose either --get-ready, --check, or --init-repair without conflicting switches."
 echo ERROR: Conflicting options: %CONFLICT_MSG%
 call :print_attempt_pointer
+call :pause_if_interactive
 call :cleanup_files
 endlocal & exit /b 2
 
 :args_done
+call :ensure_attempt
 if "%OPT_GETREADY%"=="1" (
-  if "%OPT_INITREPAIR%"=="1" call :conflict_error "Cannot combine --get-ready and --init-repair." & exit /b 2
-  if "%OPT_REPAIR%"=="1" call :conflict_error "Cannot combine --get-ready and --repair." & exit /b 2
-  if "%OPT_DEV%"=="1" call :conflict_error "Cannot combine --get-ready and --developer." & exit /b 2
-  if "%OPT_VERIFY%"=="1" call :conflict_error "Cannot combine --get-ready and --verify." & exit /b 2
-  if "%OPT_OPENSETUP%"=="1" call :conflict_error "Cannot combine --get-ready and --open-setup." & exit /b 2
-  if defined LAST_FAILED call :conflict_error "Cannot combine --get-ready and --retry." & exit /b 2
+  if "%OPT_INITREPAIR%"=="1" (
+    set "CONFLICT_MSG=Cannot combine --get-ready and --init-repair."
+    goto :conflict_error
+  )
+  if "%OPT_REPAIR%"=="1" (
+    set "CONFLICT_MSG=Cannot combine --get-ready and --repair."
+    goto :conflict_error
+  )
+  if "%OPT_DEV%"=="1" (
+    set "CONFLICT_MSG=Cannot combine --get-ready and --developer."
+    goto :conflict_error
+  )
+  if "%OPT_VERIFY%"=="1" (
+    set "CONFLICT_MSG=Cannot combine --get-ready and --verify."
+    goto :conflict_error
+  )
+  if "%OPT_OPENSETUP%"=="1" (
+    set "CONFLICT_MSG=Cannot combine --get-ready and --open-setup."
+    goto :conflict_error
+  )
+  if defined LAST_FAILED (
+    set "CONFLICT_MSG=Cannot combine --get-ready and --retry."
+    goto :conflict_error
+  )
 )
 if "%OPT_CHECK%"=="1" (
-  if "%OPT_INITREPAIR%"=="1" call :conflict_error "Cannot combine --check and --init-repair." & exit /b 2
-  if "%OPT_REPAIR%"=="1" call :conflict_error "Cannot combine --check and --repair." & exit /b 2
-  if "%OPT_DEV%"=="1" call :conflict_error "Cannot combine --check and --developer." & exit /b 2
-  if "%OPT_OPENSETUP%"=="1" call :conflict_error "Cannot combine --check and --open-setup." & exit /b 2
+  if "%OPT_INITREPAIR%"=="1" (
+    set "CONFLICT_MSG=Cannot combine --check and --init-repair."
+    goto :conflict_error
+  )
+  if "%OPT_REPAIR%"=="1" (
+    set "CONFLICT_MSG=Cannot combine --check and --repair."
+    goto :conflict_error
+  )
+  if "%OPT_DEV%"=="1" (
+    set "CONFLICT_MSG=Cannot combine --check and --developer."
+    goto :conflict_error
+  )
+  if "%OPT_OPENSETUP%"=="1" (
+    set "CONFLICT_MSG=Cannot combine --check and --open-setup."
+    goto :conflict_error
+  )
 )
 if "%OPT_QUICK%"=="1" (
-  if "%OPT_VERIFY%"=="1" call :conflict_error "Cannot combine --quick and --verify." & exit /b 2
+  if "%OPT_VERIFY%"=="1" (
+    set "CONFLICT_MSG=Cannot combine --quick and --verify."
+    goto :conflict_error
+  )
 )
 
 set "PS_EXE=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
@@ -298,10 +425,15 @@ if "%OPT_VERIFY%"=="1" (
     set "EXTRA_FLAGS=-Verify"
   )
 )
-if "%OPT_GETREADY%"=="1" goto :prepare_get_ready
+if "%OPT_GETREADY%"=="1" (
+  if "%INHERITED_CMD_START%"=="0" set "IS_DIRECT_GR=1"
+  goto :prepare_get_ready
+)
 goto :prepare_kit_or_local
 
 :menu
+set "PARENT_ATTEMPT_ID="
+set "PARENT_ATTEMPT_DIR="
 echo.
 echo ====================================================================
 echo  FLUX 10413 - Prepare for Practice
@@ -327,6 +459,11 @@ if /i "%PICK%"=="1" (
   set "OPT_VERIFY=0"
   set "EXTRA_FLAGS=-GetReady"
   set "LAST_FAILED="
+  set "CMD_START_TIME=%TIME%"
+  set "FLUX_CMD_START_TIME="
+  set "FLUX_GR_HANDOFF="
+  set "FLUX_LAUNCH_EPOCH_MS="
+  set "IS_DIRECT_GR=0"
   goto :prepare_get_ready
 )
 if /i "%PICK%"=="2" (
@@ -422,11 +559,12 @@ goto :advanced_menu
 
 :prepare_get_ready
 rem Get Ready stays strictly local and never inspects Drive bundles\.
+call :resolve_paths
 set "BUNDLE_DIR="
 set "PS1=%SCRIPT_DIR%setup-ct-laptop.ps1"
 if not exist "%PS1%" (
-  if defined FLUX_INSTALL_DIR (
-    set "LOCAL_GR_DIR=%FLUX_INSTALL_DIR%"
+  if defined INSTALL_DIR (
+    set "LOCAL_GR_DIR=%INSTALL_DIR%"
   ) else (
     set "LOCAL_GR_DIR=C:\Flux10413"
   )
@@ -437,10 +575,24 @@ if exist "%SCRIPT_DIR%bundle-manifest.sha256" goto :verify_flat_bundle_manifest
 goto :check_ps1
 
 :handoff_local_get_ready
+if "%NEED_NEW_ATTEMPT%"=="1" (
+  call :init_attempt "win-gr"
+  set "NEED_NEW_ATTEMPT=0"
+)
 if "%LOCAL_GR_DIR:~-1%"=="\" set "LOCAL_GR_DIR=%LOCAL_GR_DIR:~0,-1%"
 set "LOCAL_GR_CMD=%LOCAL_GR_DIR%\check-laptop.cmd"
 if /i "%LOCAL_GR_CMD%"=="%SELF_PATH%" goto :check_ps1
 if not exist "%LOCAL_GR_CMD%" goto :get_ready_not_installed
+findstr /C:"--get-ready" "%LOCAL_GR_CMD%" >nul 2>&1 <nul
+if errorlevel 1 goto :get_ready_upgrade_needed
+findstr /C:"--interactive" "%LOCAL_GR_CMD%" >nul 2>&1 <nul
+if errorlevel 1 goto :get_ready_upgrade_needed
+if not exist "%LOCAL_GR_DIR%\installed-manifest.sha256" goto :get_ready_upgrade_needed
+set "FLUX_INSTALL_DIR=%LOCAL_GR_DIR%"
+set "FLUX_STATE_DIR=%STATE_DIR%"
+if defined HUB_DIR set "FLUX_HUB_DIR=%HUB_DIR%"
+set "FLUX_CMD_START_TIME=%CMD_START_TIME%"
+set "FLUX_GR_HANDOFF=1"
 set "HANDOFF_ARGS=--get-ready"
 if "%BATCH_MODE%"=="0" set "HANDOFF_ARGS=%HANDOFF_ARGS% --interactive"
 if "%BATCH_MODE%"=="1" if "%STAY_INTERACTIVE%"=="1" set "HANDOFF_ARGS=%HANDOFF_ARGS% --interactive"
@@ -448,9 +600,11 @@ if "%OPT_NOLAUNCH%"=="1" set "HANDOFF_ARGS=%HANDOFF_ARGS% --no-launch"
 if "%OPT_SKIPROBOT%"=="1" set "HANDOFF_ARGS=%HANDOFF_ARGS% --skip-robot"
 if defined OPT_DEADLINE set "HANDOFF_ARGS=%HANDOFF_ARGS% --deadline-sec %OPT_DEADLINE%"
 if defined OPT_LAPTOP_ID set "HANDOFF_ARGS=%HANDOFF_ARGS% --laptop-id %OPT_LAPTOP_ID%"
+if defined PARENT_ATTEMPT_ID set "HANDOFF_ARGS=%HANDOFF_ARGS% --parent-attempt-id %PARENT_ATTEMPT_ID%"
 echo Handing off Get Ready to local install: "%LOCAL_GR_CMD%"
 call "%LOCAL_GR_CMD%" %HANDOFF_ARGS%
 set "PS_RC=%ERRORLEVEL%"
+set "NEED_NEW_ATTEMPT=1"
 if "%PS_RC%"=="0" (
   call :record_attempt "SUCCESS" "handoff-local" "0" "Local Get Ready launcher finished with exit 0." "Review the local Get Ready report."
 ) else (
@@ -458,7 +612,31 @@ if "%PS_RC%"=="0" (
 )
 goto :cleanup_exit
 
+:get_ready_upgrade_needed
+if "%NEED_NEW_ATTEMPT%"=="1" (
+  call :init_attempt "win-gr"
+  set "NEED_NEW_ATTEMPT=0"
+)
+call :record_attempt "FAILED" "older-install" "1" "Local install is an older version without verified Get Ready support." "Run [2] Initialize/Repair from a verified practice kit to update first."
+echo ====================================================================
+echo  FLUX 10413 - Update Local Install Before Get Ready
+echo ====================================================================
+echo.
+echo Local install at "%LOCAL_GR_DIR%" is an older version without verified Get Ready support.
+echo Laptop blocked -- Run [2] Initialize/Repair from a verified practice kit to update it first.
+echo No installed files were changed.
+call :print_attempt_pointer
+echo.
+call :pause_if_interactive
+set "PS_RC=1"
+set "NEED_NEW_ATTEMPT=1"
+goto :cleanup_exit
+
 :get_ready_not_installed
+if "%NEED_NEW_ATTEMPT%"=="1" (
+  call :init_attempt "win-gr"
+  set "NEED_NEW_ATTEMPT=0"
+)
 call :record_attempt "FAILED" "not-installed" "1" "Local Get Ready install not found." "Run [2] Initialize/Repair from a verified practice kit first."
 echo ====================================================================
 echo  FLUX 10413 - Get Ready Not Installed Yet
@@ -635,7 +813,11 @@ endlocal & exit /b 2
 
 :run_checks
 if "%NEED_NEW_ATTEMPT%"=="1" (
-  call :init_attempt
+  if "%OPT_GETREADY%"=="1" (
+    call :init_attempt "win-gr"
+  ) else (
+    call :init_attempt
+  )
   set "NEED_NEW_ATTEMPT=0"
 )
 if "%OPT_GETREADY%"=="1" (
@@ -648,6 +830,7 @@ if "%OPT_GETREADY%"=="1" (
 ) else (
   set "RUN_FLAGS=%EXTRA_FLAGS%"
 )
+if "%OPT_GETREADY%"=="1" if "%IS_DIRECT_GR%"=="1" set "RUN_FLAGS=%RUN_FLAGS% -LaunchedDirectly"
 if defined OPT_DEADLINE (
   if defined RUN_FLAGS (
     set "RUN_FLAGS=%RUN_FLAGS% -DeadlineSec %OPT_DEADLINE%"
@@ -680,21 +863,23 @@ if "%ATTEMPT_WRITABLE%"=="1" (
   2>nul >> "%ATTEMPT_DIR%\events.log" echo %DATE% %TIME% [PHASE] run-start: Starting setup helper after menu selection.
 )
 
+set "PASS_CMD_START="
+if "%OPT_GETREADY%"=="1" set "PASS_CMD_START=%CMD_START_TIME%"
 if defined OPT_LAPTOP_ID (
   if defined LAST_FAILED (
     echo.
     echo Retrying failed checks: %LAST_FAILED%
-    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %RUN_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -StateDir "%STATE_DIR%" -LaptopId "%OPT_LAPTOP_ID%" -OnlyChecks "%LAST_FAILED%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" -ReadinessSummaryFile "%RESULT_FILE%" -ResultFile "%RESULT_JSON%" <nul
+    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %RUN_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -ParentAttemptId "%PARENT_ATTEMPT_ID%" -InstallDir "%INSTALL_DIR%" -StateDir "%STATE_DIR%" -HubDir "%HUB_DIR%" -CmdStartTime "%PASS_CMD_START%" -LaptopId "%OPT_LAPTOP_ID%" -OnlyChecks "%LAST_FAILED%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" -ReadinessSummaryFile "%RESULT_FILE%" -ResultFile "%RESULT_JSON%" <nul
   ) else (
-    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %RUN_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -StateDir "%STATE_DIR%" -LaptopId "%OPT_LAPTOP_ID%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" -ReadinessSummaryFile "%RESULT_FILE%" -ResultFile "%RESULT_JSON%" <nul
+    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %RUN_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -ParentAttemptId "%PARENT_ATTEMPT_ID%" -InstallDir "%INSTALL_DIR%" -StateDir "%STATE_DIR%" -HubDir "%HUB_DIR%" -CmdStartTime "%PASS_CMD_START%" -LaptopId "%OPT_LAPTOP_ID%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" -ReadinessSummaryFile "%RESULT_FILE%" -ResultFile "%RESULT_JSON%" <nul
   )
 ) else (
   if defined LAST_FAILED (
     echo.
     echo Retrying failed checks: %LAST_FAILED%
-    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %RUN_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -StateDir "%STATE_DIR%" -OnlyChecks "%LAST_FAILED%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" -ReadinessSummaryFile "%RESULT_FILE%" -ResultFile "%RESULT_JSON%" <nul
+    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %RUN_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -ParentAttemptId "%PARENT_ATTEMPT_ID%" -InstallDir "%INSTALL_DIR%" -StateDir "%STATE_DIR%" -HubDir "%HUB_DIR%" -CmdStartTime "%PASS_CMD_START%" -OnlyChecks "%LAST_FAILED%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" -ReadinessSummaryFile "%RESULT_FILE%" -ResultFile "%RESULT_JSON%" <nul
   ) else (
-    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %RUN_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -StateDir "%STATE_DIR%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" -ReadinessSummaryFile "%RESULT_FILE%" -ResultFile "%RESULT_JSON%" <nul
+    "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %RUN_FLAGS% -BundleDir "%BUNDLE_DIR%" -AttemptId "%ATTEMPT_ID%" -ParentAttemptId "%PARENT_ATTEMPT_ID%" -InstallDir "%INSTALL_DIR%" -StateDir "%STATE_DIR%" -HubDir "%HUB_DIR%" -CmdStartTime "%PASS_CMD_START%" -FailedChecksFile "%FAILED_FILE%" -ReportPointerFile "%PTR_FILE%" -SyncStatusFile "%SYNC_FILE%" -RobotStatusFile "%ROBOT_FILE%" -WizardStatusFile "%WIZ_FILE%" -ReadinessSummaryFile "%RESULT_FILE%" -ResultFile "%RESULT_JSON%" <nul
   )
 )
 set "PS_RC=%ERRORLEVEL%"
@@ -783,7 +968,7 @@ if defined LAST_FAILED (
   set "POST="
   set /p "POST=Choose an option [O/A/Q]: "
 ) else (
-  echo Laptop checks passed
+  echo Laptop checks passed ^(laptop only; review the listed robot status^)
   if "%OPT_INITREPAIR%"=="1" (
     echo Next action: Run Get Ready before starting pre-drive checks.
   )
@@ -804,15 +989,7 @@ if defined LAST_FAILED (
 
 :post_dispatch
 if /i "%POST%"=="G" (
-  if "%OPT_INITREPAIR%"=="1" if "%PS_RC%"=="0" (
-    set "OPT_GETREADY=1"
-    set "OPT_INITREPAIR=0"
-    set "OPT_REPAIR=0"
-    set "OPT_CHECK=1"
-    set "EXTRA_FLAGS=-GetReady"
-    set "LAST_FAILED="
-    goto :prepare_get_ready
-  )
+  if "%OPT_INITREPAIR%"=="1" if "%PS_RC%"=="0" goto :post_run_get_ready
 )
 if /i "%POST%"=="I" (
   if not "%OPT_GETREADY%"=="1" if "%PS_RC%"=="0" if not defined LAST_FAILED (
@@ -826,6 +1003,11 @@ if /i "%POST%"=="I" (
 if /i "%POST%"=="R" (
   if "%OPT_GETREADY%"=="1" (
     set "LAST_FAILED="
+    set "CMD_START_TIME=%TIME%"
+    set "FLUX_CMD_START_TIME="
+    set "FLUX_GR_HANDOFF="
+    set "FLUX_LAUNCH_EPOCH_MS="
+    set "IS_DIRECT_GR=0"
     goto :run_checks
   )
   if defined LAST_FAILED goto :run_checks
@@ -846,6 +1028,29 @@ set /a "POST_TRIES+=1"
 if %POST_TRIES% GEQ 3 goto :cleanup_exit
 goto :post_prompt_again
 
+:post_run_get_ready
+set "PARENT_ATTEMPT_ID=%ATTEMPT_ID%"
+set "PARENT_ATTEMPT_DIR=%ATTEMPT_DIR%"
+set "OPT_GETREADY=1"
+set "OPT_INITREPAIR=0"
+set "OPT_REPAIR=0"
+set "OPT_CHECK=1"
+set "EXTRA_FLAGS=-GetReady"
+set "LAST_FAILED="
+set "NEED_NEW_ATTEMPT=0"
+set "CMD_START_TIME=%TIME%"
+set "FLUX_CMD_START_TIME="
+set "FLUX_GR_HANDOFF="
+set "FLUX_LAUNCH_EPOCH_MS="
+set "IS_DIRECT_GR=0"
+call :init_attempt "win-gr"
+if "%ATTEMPT_WRITABLE%"=="1" if defined PARENT_ATTEMPT_DIR if exist "%PARENT_ATTEMPT_DIR%\" (
+  2>nul >> "%PARENT_ATTEMPT_DIR%\events.log" echo %DATE% %TIME% [PHASE] post-repair-get-ready child=%ATTEMPT_ID%: Starting Get Ready after Initialize/Repair.
+  2>nul >> "%PARENT_ATTEMPT_DIR%\report.txt" echo.
+  2>nul >> "%PARENT_ATTEMPT_DIR%\report.txt" echo Linked Get Ready     : child=%ATTEMPT_ID%
+)
+goto :prepare_get_ready
+
 :run_open_setup
 if "%ATTEMPT_WRITABLE%"=="0" (
   echo ERROR: Report not saved - cannot write local attempt record to "%STATE_DIR%\attempts".
@@ -865,9 +1070,9 @@ if not exist "%WIZ_ATT_DIR%\attempt.json" (
 )
 set "WIZ_FLAGS=-Quick"
 if defined OPT_LAPTOP_ID (
-  "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %WIZ_FLAGS% -OnlyChecks "java,fluxtray_jar,setup_wizard" -BundleDir "%BUNDLE_DIR%" -AttemptId "%WIZ_ATT_ID%" -ParentAttemptId "%ATTEMPT_ID%" -StateDir "%STATE_DIR%" -LaptopId "%OPT_LAPTOP_ID%" -OpenSetup -SkipRobotCheck -WizardStatusFile "%WIZ_FILE%" <nul
+  "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %WIZ_FLAGS% -OnlyChecks "java,fluxtray_jar,setup_wizard" -BundleDir "%BUNDLE_DIR%" -AttemptId "%WIZ_ATT_ID%" -ParentAttemptId "%ATTEMPT_ID%" -InstallDir "%INSTALL_DIR%" -StateDir "%STATE_DIR%" -HubDir "%HUB_DIR%" -LaptopId "%OPT_LAPTOP_ID%" -OpenSetup -SkipRobotCheck -WizardStatusFile "%WIZ_FILE%" <nul
 ) else (
-  "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %WIZ_FLAGS% -OnlyChecks "java,fluxtray_jar,setup_wizard" -BundleDir "%BUNDLE_DIR%" -AttemptId "%WIZ_ATT_ID%" -ParentAttemptId "%ATTEMPT_ID%" -StateDir "%STATE_DIR%" -OpenSetup -SkipRobotCheck -WizardStatusFile "%WIZ_FILE%" <nul
+  "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %WIZ_FLAGS% -OnlyChecks "java,fluxtray_jar,setup_wizard" -BundleDir "%BUNDLE_DIR%" -AttemptId "%WIZ_ATT_ID%" -ParentAttemptId "%ATTEMPT_ID%" -InstallDir "%INSTALL_DIR%" -StateDir "%STATE_DIR%" -HubDir "%HUB_DIR%" -OpenSetup -SkipRobotCheck -WizardStatusFile "%WIZ_FILE%" <nul
 )
 set "INIT_RC=%ERRORLEVEL%"
 findstr /C:"\"result\": \"IN_PROGRESS\"" "%WIZ_ATT_DIR%\attempt.json" >nul 2>&1 <nul
@@ -907,6 +1112,9 @@ if "%OPT_GETREADY%"=="1" (
 goto :post_dispatch
 
 :init_attempt
+set "ATT_PREFIX=%~1"
+if "%ATT_PREFIX%"=="" set "ATT_PREFIX=win"
+call :resolve_paths
 set "ATTEMPT_WRITABLE=0"
 set "ATT_D=%DATE%"
 set "ATT_T=%TIME%"
@@ -921,7 +1129,7 @@ set "ATT_TS=%ATT_TS::=-%"
 set "ATT_TS=%ATT_TS:.=-%"
 set "ATT_TS=%ATT_TS:,=-%"
 set "ATT_TS=%ATT_TS:"=%"
-set "ATTEMPT_ID=win-%ATT_TS%-%RANDOM%%RANDOM%"
+set "ATTEMPT_ID=%ATT_PREFIX%-%ATT_TS%-%RANDOM%%RANDOM%"
 set "ATTEMPT_DIR=%STATE_DIR%\attempts\%ATTEMPT_ID%"
 if not exist "%STATE_DIR%\attempts" mkdir "%STATE_DIR%\attempts" >nul 2>&1
 mkdir "%ATTEMPT_DIR%" >nul 2>&1
@@ -931,7 +1139,8 @@ if "%ATTEMPT_WRITABLE%"=="1" set "LAST_REPORT=%ATTEMPT_DIR%\report.txt"
 goto :eof
 
 :record_attempt
-call :record_attempt_at "%ATTEMPT_DIR%" "%ATTEMPT_ID%" "" "%~1" "%~2" "%~3" "%~4" "%~5"
+call :ensure_attempt
+call :record_attempt_at "%ATTEMPT_DIR%" "%ATTEMPT_ID%" "%PARENT_ATTEMPT_ID%" "%~1" "%~2" "%~3" "%~4" "%~5"
 goto :eof
 
 :record_attempt_at
@@ -1032,6 +1241,7 @@ if "%BATCH_MODE%"=="0" (
 goto :eof
 
 :print_attempt_pointer
+call :ensure_attempt
 echo Attempt ID         : %ATTEMPT_ID%
 if "%ATTEMPT_WRITABLE%"=="1" (
   echo Attempt report     : "%ATTEMPT_DIR%\report.txt"
