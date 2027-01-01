@@ -1,5 +1,5 @@
 @echo off
-chcp 65001 >nul
+chcp 65001 >nul <nul
 setlocal DisableDelayedExpansion
 
 set "SCRIPT_DIR=%~dp0"
@@ -54,7 +54,7 @@ if exist "%SCRIPT_DIR%bundles\" goto :verify_bundle
 goto :check_ps1
 
 :find_pwsh
-where pwsh.exe >nul 2>&1
+where pwsh.exe >nul 2>&1 <nul
 if errorlevel 1 (
   set "PS_EXE="
 ) else (
@@ -361,7 +361,7 @@ set "PS_RC=%ERRORLEVEL%"
 set "NEED_NEW_ATTEMPT=1"
 
 if "%ATTEMPT_WRITABLE%"=="1" (
-  findstr /C:"\"result\": \"IN_PROGRESS\"" "%ATTEMPT_DIR%\attempt.json" >nul 2>&1
+  findstr /C:"\"result\": \"IN_PROGRESS\"" "%ATTEMPT_DIR%\attempt.json" >nul 2>&1 <nul
   if not errorlevel 1 call :finalize_stale_attempt "%PS_RC%"
 )
 
@@ -492,9 +492,9 @@ if defined OPT_LAPTOP_ID (
   "%PS_EXE%" -InputFormat None -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -OnlyChecks "java,fluxtray_jar,setup_wizard" -BundleDir "%BUNDLE_DIR%" -AttemptId "%WIZ_ATT_ID%" -ParentAttemptId "%ATTEMPT_ID%" -StateDir "%STATE_DIR%" -OpenSetup -SkipRobotCheck -WizardStatusFile "%WIZ_FILE%" <nul
 )
 set "INIT_RC=%ERRORLEVEL%"
-findstr /C:"\"result\": \"IN_PROGRESS\"" "%WIZ_ATT_DIR%\attempt.json" >nul 2>&1
+findstr /C:"\"result\": \"IN_PROGRESS\"" "%WIZ_ATT_DIR%\attempt.json" >nul 2>&1 <nul
 if not errorlevel 1 call :finalize_stale_child "%INIT_RC%"
-findstr /C:"%WIZ_ATT_ID%" "%ATTEMPT_DIR%\events.log" >nul 2>&1
+findstr /C:"%WIZ_ATT_ID%" "%ATTEMPT_DIR%\events.log" >nul 2>&1 <nul
 if errorlevel 1 call :append_parent_wizard_fallback "%INIT_RC%"
 set "LAST_WIZ="
 if exist "%WIZ_FILE%" set /p LAST_WIZ=<"%WIZ_FILE%"

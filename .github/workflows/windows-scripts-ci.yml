@@ -365,6 +365,12 @@ jobs:
             echo Expected interactive check-only exit 1, got %IRC%
             exit /b 1
           )
+          findstr /C:"check-only; not written yet" "%RUNNER_TEMP%\cmd-interactive.txt" >nul
+          if errorlevel 1 (
+            type "%RUNNER_TEMP%\cmd-interactive.txt"
+            echo Interactive [2] did not enter Check only mode!
+            exit /b 1
+          )
           findstr /C:"Evidence status    :" "%RUNNER_TEMP%\cmd-interactive.txt" >nul
           if errorlevel 1 (
             type "%RUNNER_TEMP%\cmd-interactive.txt"
@@ -458,10 +464,13 @@ jobs:
             echo I
             echo Q
           ) > "%RUNNER_TEMP%\cmd-wiz-in.txt"
-          call "%RUNNER_TEMP%\cmd-wiz\Start-Practice.cmd" < "%RUNNER_TEMP%\cmd-wiz-in.txt" > "%RUNNER_TEMP%\cmd-wiz-out.txt" 2>&1
-          if not "%ERRORLEVEL%"=="4" (
+          cmd /d /e:on /v:off /c call "%RUNNER_TEMP%\cmd-wiz\Start-Practice.cmd" < "%RUNNER_TEMP%\cmd-wiz-in.txt" > "%RUNNER_TEMP%\cmd-wiz-out.txt" 2>&1
+          set "WIZ_TEST_RC=%ERRORLEVEL%"
+          if not "%WIZ_TEST_RC%"=="4" (
             type "%RUNNER_TEMP%\cmd-wiz-out.txt"
-            echo Expected post-run [I] exit code 4 to propagate on [Q], got %ERRORLEVEL%
+            echo.
+            powershell.exe -NoProfile -Command "Write-Host ('IN_BYTES=' + ([BitConverter]::ToString([IO.File]::ReadAllBytes((Join-Path $env:RUNNER_TEMP 'cmd-wiz-in.txt'))))); Get-ChildItem -Recurse (Join-Path $env:FLUX_STATE_DIR 'attempts') | ForEach-Object { Write-Host $_.FullName; if (-not $_.PSIsContainer) { Get-Content -Raw $_.FullName | Write-Host } }"
+            echo Expected post-run [I] exit code 4 to propagate on [Q], got %WIZ_TEST_RC%
             exit /b 1
           )
           powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$dirs = @(Get-ChildItem -LiteralPath (Join-Path $env:FLUX_STATE_DIR 'attempts') -Directory); if ($dirs.Count -ne 2) { throw ('Expected 2 attempt dirs (parent+child) after [1]->[I], got ' + $dirs.Count) }; $p = $dirs | Where-Object { $_.Name -notlike 'win-wiz-*' }; $c = $dirs | Where-Object { $_.Name -like 'win-wiz-*' }; $pj = Get-Content (Join-Path $p.FullName 'attempt.json') -Raw | ConvertFrom-Json; $cj = Get-Content (Join-Path $c.FullName 'attempt.json') -Raw | ConvertFrom-Json; if ($pj.result -ne 'SUCCESS') { throw ('Parent overwritten: ' + $pj.result) }; if ($cj.result -ne 'FAILED') { throw ('Child not FAILED: ' + $cj.result) }; if ($cj.parentAttemptId -ne $p.Name) { throw ('Child parentAttemptId mismatch: ' + $cj.parentAttemptId) }; $pe = Get-Content (Join-Path $p.FullName 'events.log') -Raw; if (-not ($pe -match [regex]::Escape($c.Name))) { throw ('Parent missing linked child ' + $c.Name) }"
