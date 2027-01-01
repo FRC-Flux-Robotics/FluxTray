@@ -751,6 +751,12 @@ public final class RobotFileOps {
             RemoteDiagnosticsParser.buildLogProbeScript(transport.remoteHomeDir()),
             null,
             COMMAND_TIMEOUT);
+    for (String line : out.split("\\R")) {
+      String trimmed = line.trim();
+      if (trimmed.startsWith("PROBE_ERR|")) {
+        throw new IOException("Failed to list remote robot logs: " + trimmed);
+      }
+    }
     return RemoteDiagnosticsParser.parseLogProbeOutput(out);
   }
 

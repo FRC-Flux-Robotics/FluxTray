@@ -6,6 +6,7 @@ import frc.flux.tray.RobotFileOps.HeartbeatStatus;
 import frc.flux.tray.RobotFileOps.IdentityResolution;
 import frc.lib.fluxfig.FluxContracts;
 import frc.lib.fluxfig.FluxContracts.PackageManifest;
+import frc.lib.fluxfig.FluxFig;
 import frc.lib.fluxfig.FluxJson;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -14,12 +15,17 @@ import java.nio.file.Path;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
+import java.util.function.BiPredicate;
 import java.util.function.LongSupplier;
+import java.util.stream.Stream;
 
 /**
  * Persistent headless state store and target-verification guard for guided robot setup and
@@ -32,6 +38,12 @@ import java.util.function.LongSupplier;
 public final class RobotSetupStateStore {
 
   public static final String SESSION_FILE_NAME = "setup-session.json";
+  public static final String SETUP_HISTORY_DIR_NAME = "setup-history";
+  public static final String OPEN_SETUP_REQUEST_FILE = "open-setup.request";
+  public static final String OPEN_SETUP_ACK_FILE = "open-setup.ack";
+  public static final String ENABLE_NOTICE = "Robot setup verified is not permission to enable.";
+  private static final DateTimeFormatter ARCHIVE_TS_FMT =
+      DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS", Locale.ROOT).withZone(ZoneOffset.UTC);
 
   /**
    * Registered physical controller hex serials mapped to canonical fleet robot IDs (mirrors {@code
@@ -88,11 +100,25 @@ public final class RobotSetupStateStore {
     IDLE,
     IN_PROGRESS,
     PAUSED_CANCELLED,
+    INTERRUPTED,
     BLOCKED_WRONG_TARGET,
     FAILED,
     COMPLETE_UNVERIFIED,
     IDENTITY_ONLY_COMPLETE,
     COMPLETE;
+
+    public String displayLabel() {
+      return switch (this) {
+        case COMPLETE -> "Robot setup verified";
+        case IDENTITY_ONLY_COMPLETE -> "Identity only";
+        case COMPLETE_UNVERIFIED -> PostRestartVerifier.UNVERIFIED_PREFIX;
+        case BLOCKED_WRONG_TARGET, FAILED -> "Robot check blocked";
+        case INTERRUPTED -> "Interrupted (last verified step preserved)";
+        case PAUSED_CANCELLED -> "Paused / cancelled";
+        case IN_PROGRESS -> "In progress";
+        case IDLE -> "Not started";
+      };
+    }
 
     public static SessionStatus parseOrDefault(String raw, SessionStatus fallback) {
       if (raw == null || raw.isBlank()) {
@@ -123,6 +149,247 @@ public final class RobotSetupStateStore {
     INVALID_INPUT
   }
 
+  /** Request sent from the Windows launcher/helper asking FluxTray to open the setup wizard. */
+  public record SetupRequest(
+      String requestId, String attemptId, String robotId, String host, long createdAtEpochMs) {
+
+    public SetupRequest {
+      requestId = safe(requestId);
+      attemptId = AttemptJournal.isSafeAttemptId(attemptId) ? attemptId.trim() : "";
+      robotId = safe(robotId);
+      host = safe(host);
+    }
+
+    public String formatKeyValues() {
+      return "REQUEST_ID="
+          + requestId
+          + "\nATTEMPT_ID="
+          + attemptId
+          + "\nROBOT_ID="
+          + robotId
+          + "\nHOST="
+          + host
+          + "\nCREATED_EPOCH_MS="
+          + createdAtEpochMs
+          + "\n";
+    }
+
+    public static SetupRequest parse(String raw) {
+      if (raw == null || raw.isBlank()) {
+        return new SetupRequest("", "", "", "", 0L);
+      }
+      Map<String, String> kv = new LinkedHashMap<>();
+      String firstNonBlank = "";
+      for (String line : raw.split("\\R")) {
+        String t = line.trim();
+        if (t.isEmpty()) {
+          continue;
+        }
+        if (firstNonBlank.isEmpty()) {
+          firstNonBlank = t;
+        }
+        int eq = t.indexOf('=');
+        if (eq > 0) {
+          kv.put(t.substring(0, eq).trim().toUpperCase(Locale.ROOT), t.substring(eq + 1).trim());
+        }
+      }
+      if (kv.isEmpty()) {
+        return new SetupRequest("", "", firstNonBlank, "", 0L);
+      }
+      long created = 0L;
+      try {
+        created = Long.parseLong(kv.getOrDefault("CREATED_EPOCH_MS", "0"));
+      } catch (NumberFormatException ignored) {
+      }
+      return new SetupRequest(
+          kv.getOrDefault("REQUEST_ID", ""),
+          kv.getOrDefault("ATTEMPT_ID", ""),
+          kv.getOrDefault("ROBOT_ID", ""),
+          kv.getOrDefault("HOST", ""),
+          created);
+    }
+  }
+
+  /** Acknowledgement written by FluxTray only after handling a specific {@link SetupRequest}. */
+  public record SetupAck(
+      String requestId,
+      String attemptId,
+      String status,
+      long pid,
+      long timestampEpochMs,
+      String detail) {
+
+    public SetupAck {
+      requestId = safe(requestId);
+      attemptId = AttemptJournal.isSafeAttemptId(attemptId) ? attemptId.trim() : "";
+      status = safe(status).toUpperCase(Locale.ROOT);
+      detail = sanitize(detail);
+    }
+
+    public boolean isOpenedFor(String expectedRequestId) {
+      return expectedRequestId != null
+          && !expectedRequestId.isBlank()
+          && expectedRequestId.trim().equals(requestId)
+          && "OPENED".equals(status);
+    }
+
+    public String formatKeyValues() {
+      return "REQUEST_ID="
+          + requestId
+          + "\nATTEMPT_ID="
+          + attemptId
+          + "\nSTATUS="
+          + status
+          + "\nPID="
+          + pid
+          + "\nTIMESTAMP_EPOCH_MS="
+          + timestampEpochMs
+          + "\nDETAIL="
+          + detail
+          + "\n";
+    }
+
+    public static SetupAck parse(String raw) {
+      Map<String, String> kv = new LinkedHashMap<>();
+      if (raw != null) {
+        for (String line : raw.split("\\R")) {
+          String t = line.trim();
+          int eq = t.indexOf('=');
+          if (eq > 0) {
+            kv.put(t.substring(0, eq).trim().toUpperCase(Locale.ROOT), t.substring(eq + 1).trim());
+          }
+        }
+      }
+      long pid = 0L;
+      long ts = 0L;
+      try {
+        pid = Long.parseLong(kv.getOrDefault("PID", "0"));
+      } catch (NumberFormatException ignored) {
+      }
+      try {
+        ts = Long.parseLong(kv.getOrDefault("TIMESTAMP_EPOCH_MS", "0"));
+      } catch (NumberFormatException ignored) {
+      }
+      return new SetupAck(
+          kv.getOrDefault("REQUEST_ID", ""),
+          kv.getOrDefault("ATTEMPT_ID", ""),
+          kv.getOrDefault("STATUS", ""),
+          pid,
+          ts,
+          kv.getOrDefault("DETAIL", ""));
+    }
+  }
+
+  public static void writeSetupRequest(Path stateDir, SetupRequest req) throws IOException {
+    Objects.requireNonNull(stateDir, "stateDir must not be null");
+    Objects.requireNonNull(req, "req must not be null");
+    LocalFileSupport.writeStringAtomic(
+        stateDir.resolve(OPEN_SETUP_REQUEST_FILE), req.formatKeyValues(), true);
+  }
+
+  public static Optional<SetupRequest> consumeSetupRequest(Path stateDir) {
+    if (stateDir == null) {
+      return Optional.empty();
+    }
+    Path file = stateDir.resolve(OPEN_SETUP_REQUEST_FILE);
+    if (!Files.isRegularFile(file)) {
+      return Optional.empty();
+    }
+    try {
+      String raw = Files.readString(file, StandardCharsets.UTF_8);
+      Files.deleteIfExists(file);
+      return Optional.of(SetupRequest.parse(raw));
+    } catch (IOException ex) {
+      return Optional.empty();
+    }
+  }
+
+  public static void writeSetupAck(Path stateDir, SetupAck ack) {
+    if (stateDir == null || ack == null || ack.requestId().isBlank()) {
+      return;
+    }
+    try {
+      LocalFileSupport.writeStringAtomic(
+          stateDir.resolve(OPEN_SETUP_ACK_FILE), ack.formatKeyValues(), true);
+    } catch (IOException ex) {
+      System.err.println(
+          "FluxTray ERROR: could not write " + OPEN_SETUP_ACK_FILE + ": " + ex.getMessage());
+    }
+  }
+
+  public static Optional<SetupAck> readSetupAck(Path stateDir) {
+    if (stateDir == null) {
+      return Optional.empty();
+    }
+    Path file = stateDir.resolve(OPEN_SETUP_ACK_FILE);
+    if (!Files.isRegularFile(file)) {
+      return Optional.empty();
+    }
+    try {
+      return Optional.of(SetupAck.parse(Files.readString(file, StandardCharsets.UTF_8)));
+    } catch (IOException ex) {
+      return Optional.empty();
+    }
+  }
+
+  /** Read-only summary of effective config/preset from {@code active-profile.txt} and run-meta. */
+  static String readEffectiveConfigSummary(RobotFileOps robot) {
+    String directivePart = "";
+    try {
+      String rawDir = robot.readRemoteText("deploy/configs/" + FluxFig.ACTIVE_PROFILE_FILE);
+      if (rawDir != null && !rawDir.isBlank()) {
+        FluxFig.ActiveProfileDirective dir = FluxFig.parseActiveProfileDirective(rawDir);
+        String preset =
+            (dir.preset() != null && !dir.preset().isBlank())
+                ? ConfigSwitcher.formatPlainPresetName(dir.preset()) + " (" + dir.preset() + ")"
+                : "default";
+        directivePart =
+            "channel="
+                + dir.channel()
+                + ", preset="
+                + preset
+                + ", mode="
+                + dir.mode()
+                + (dir.expectedConfigSha256().isBlank()
+                    ? ""
+                    : ", cfg=" + dir.expectedConfigSha256());
+      }
+    } catch (IOException | IllegalArgumentException ex) {
+      return "UNKNOWN (active-profile unreadable: " + sanitize(ex.getMessage()) + ")";
+    }
+    String metaPart = "";
+    try {
+      RobotFileOps.RemoteFileWithMtime rf = PostRestartVerifier.readNewestRunMeta(robot);
+      if (rf.exists() && rf.content() != null && !rf.content().isBlank()) {
+        Map<String, String> meta = FluxJson.parseFlatObject(rf.content());
+        String ch = FluxJson.optionalString(meta, "configChannel", "");
+        String pr = FluxJson.optionalString(meta, "configPreset", "");
+        String cfg = FluxJson.optionalString(meta, FluxContracts.CONFIG_SHA256_KEY, "");
+        if (!ch.isBlank() || !pr.isBlank() || !cfg.isBlank()) {
+          String presetLabel =
+              pr.isBlank() ? "default" : ConfigSwitcher.formatPlainPresetName(pr) + " (" + pr + ")";
+          metaPart =
+              "channel="
+                  + (ch.isBlank() ? "UNKNOWN" : ch)
+                  + ", preset="
+                  + presetLabel
+                  + (cfg.isBlank() ? "" : ", cfg=" + cfg);
+        }
+      }
+    } catch (IOException | IllegalArgumentException ignored) {
+    }
+    if (!directivePart.isEmpty() && !metaPart.isEmpty()) {
+      return directivePart + " [boot run-meta: " + metaPart + "]";
+    }
+    if (!directivePart.isEmpty()) {
+      return directivePart;
+    }
+    if (!metaPart.isEmpty()) {
+      return metaPart + " [default STABLE base]";
+    }
+    return "UNKNOWN (no active-profile.txt or run-meta.json)";
+  }
+
   /** Read-only result of probing a candidate controller and validating the optional STABLE ZIP. */
   public record TargetProbeResult(
       String intendedRobotId,
@@ -142,7 +409,60 @@ public final class RobotSetupStateStore {
       boolean packageValid,
       String packageError,
       TargetMatchVerdict verdict,
-      String explanation) {
+      String explanation,
+      long checkedAtEpochMs,
+      String effectiveConfigSummary,
+      String recoveryCopySummary,
+      boolean alreadyVerifiedStable) {
+
+    public TargetProbeResult(
+        String intendedRobotId,
+        String host,
+        String expectedPlatform,
+        boolean reachable,
+        String detectedRobotId,
+        String identityFileRaw,
+        String heartbeatSummary,
+        boolean heartbeatMissing,
+        boolean heartbeatEnabledOrFms,
+        String detectedPlatform,
+        String hardwareSerial,
+        String currentCodeSummary,
+        String packageFileName,
+        String packageSummary,
+        boolean packageValid,
+        String packageError,
+        TargetMatchVerdict verdict,
+        String explanation) {
+      this(
+          intendedRobotId,
+          host,
+          expectedPlatform,
+          reachable,
+          detectedRobotId,
+          identityFileRaw,
+          heartbeatSummary,
+          heartbeatMissing,
+          heartbeatEnabledOrFms,
+          detectedPlatform,
+          hardwareSerial,
+          currentCodeSummary,
+          packageFileName,
+          packageSummary,
+          packageValid,
+          packageError,
+          verdict,
+          explanation,
+          0L,
+          "",
+          "",
+          false);
+    }
+
+    public TargetProbeResult {
+      effectiveConfigSummary = safe(effectiveConfigSummary);
+      recoveryCopySummary = safe(recoveryCopySummary);
+    }
 
     public boolean allowsProceed() {
       boolean pkgOk = packageFileName == null || packageFileName.isBlank() || packageValid;
@@ -189,7 +509,22 @@ public final class RobotSetupStateStore {
                   : "None registered yet for " + intendedRobotId)
           .append('\n');
       if (!currentCodeSummary.isBlank()) {
-        sb.append("Installed code        : ").append(currentCodeSummary).append('\n');
+        sb.append("Running build         : ").append(currentCodeSummary).append('\n');
+      }
+      if (!effectiveConfigSummary.isBlank()) {
+        sb.append("Effective config      : ").append(effectiveConfigSummary).append('\n');
+      }
+      if (!recoveryCopySummary.isBlank()) {
+        sb.append("Recovery copy         : ").append(recoveryCopySummary).append('\n');
+      }
+      if (alreadyVerifiedStable) {
+        sb.append(
+            "Already verified      : Yes — unchanged inputs; no reinstall or restart needed\n");
+      }
+      if (checkedAtEpochMs > 0L) {
+        sb.append("Checked at            : ")
+            .append(TS_FMT.format(Instant.ofEpochMilli(checkedAtEpochMs)))
+            .append('\n');
       }
       if (!packageFileName.isBlank()) {
         sb.append("STABLE package        : ")
@@ -204,6 +539,7 @@ public final class RobotSetupStateStore {
       }
       sb.append("\nVerdict: ").append(verdict).append('\n');
       sb.append(explanation).append('\n');
+      sb.append("Note: ").append(ENABLE_NOTICE).append('\n');
       return sb.toString();
     }
   }
@@ -222,7 +558,43 @@ public final class RobotSetupStateStore {
       String lastMessage,
       long updatedAtEpochMs,
       boolean autoDeployPausedBySetup,
-      boolean autoDeployWasPausedBefore) {
+      boolean autoDeployWasPausedBefore,
+      String attemptId,
+      long pid,
+      long processStartEpochMs) {
+
+    public SetupSession(
+        String intendedRobotId,
+        String host,
+        String platform,
+        String stablePackagePath,
+        SetupStep lastVerifiedStep,
+        SessionStatus status,
+        String detectedRobotId,
+        String hardwareSerial,
+        String seededVersion,
+        String lastMessage,
+        long updatedAtEpochMs,
+        boolean autoDeployPausedBySetup,
+        boolean autoDeployWasPausedBefore) {
+      this(
+          intendedRobotId,
+          host,
+          platform,
+          stablePackagePath,
+          lastVerifiedStep,
+          status,
+          detectedRobotId,
+          hardwareSerial,
+          seededVersion,
+          lastMessage,
+          updatedAtEpochMs,
+          autoDeployPausedBySetup,
+          autoDeployWasPausedBefore,
+          "",
+          0L,
+          0L);
+    }
 
     public SetupSession {
       intendedRobotId = safe(intendedRobotId);
@@ -235,6 +607,7 @@ public final class RobotSetupStateStore {
       hardwareSerial = safe(hardwareSerial);
       seededVersion = safe(seededVersion);
       lastMessage = sanitize(lastMessage);
+      attemptId = AttemptJournal.isSafeAttemptId(attemptId) ? attemptId.trim() : "";
     }
 
     public String stablePackageFileName() {
@@ -273,11 +646,14 @@ public final class RobotSetupStateStore {
           .append(intendedRobotId.isBlank() ? "(none)" : intendedRobotId)
           .append(host.isBlank() ? "" : " @ " + host)
           .append(" — ")
-          .append(status)
+          .append(status.displayLabel())
           .append('\n');
+      if (!attemptId.isBlank()) {
+        sb.append("Attempt ID        : ").append(attemptId).append('\n');
+      }
       sb.append("Last verified step: ").append(lastVerifiedStep.label()).append('\n');
       if (!seededVersion.isBlank()) {
-        sb.append("Seeded version    : ").append(seededVersion).append('\n');
+        sb.append("Verified version  : ").append(seededVersion).append('\n');
       } else if (!stablePackageFileName().isBlank()) {
         sb.append("Selected package  : ").append(stablePackageFileName()).append('\n');
       }
@@ -285,20 +661,25 @@ public final class RobotSetupStateStore {
         sb.append("Hardware serial   : ").append(hardwareSerial).append('\n');
       }
       if (updatedAtEpochMs > 0L) {
-        sb.append("Updated           : ")
+        sb.append("Last checked      : ")
             .append(TS_FMT.format(Instant.ofEpochMilli(updatedAtEpochMs)))
             .append('\n');
       }
       if (!lastMessage.isBlank()) {
         sb.append("Note              : ").append(lastMessage).append('\n');
       }
+      if (status == SessionStatus.COMPLETE) {
+        sb.append(ENABLE_NOTICE).append('\n');
+      }
       return sb.toString();
     }
   }
 
   private final Path sessionFile;
+  private final Path historyDir;
   private final LongSupplier clockMs;
   private final LocalFileSupport.WritePort writer;
+  private volatile boolean lastSaveSucceeded = true;
 
   public RobotSetupStateStore(Path stateDir, LongSupplier clockMs) {
     this(stateDir, clockMs, LocalFileSupport.DEFAULT_WRITER);
@@ -307,12 +688,21 @@ public final class RobotSetupStateStore {
   RobotSetupStateStore(Path stateDir, LongSupplier clockMs, LocalFileSupport.WritePort writer) {
     Objects.requireNonNull(stateDir, "stateDir must not be null");
     this.sessionFile = stateDir.resolve(SESSION_FILE_NAME);
+    this.historyDir = stateDir.resolve(SETUP_HISTORY_DIR_NAME);
     this.clockMs = Objects.requireNonNull(clockMs, "clockMs must not be null");
     this.writer = writer != null ? writer : LocalFileSupport.DEFAULT_WRITER;
   }
 
   public Path sessionFile() {
     return sessionFile;
+  }
+
+  public Path historyDir() {
+    return historyDir;
+  }
+
+  public boolean lastSaveSucceeded() {
+    return lastSaveSucceeded;
   }
 
   /** Explicit mentor-owned steps intentionally kept outside automated FluxTray setup. */
@@ -857,6 +1247,21 @@ public final class RobotSetupStateStore {
             TargetMatchVerdict.BLOCKED_OTHER_LAPTOP,
             ownerErr.get());
       }
+      String effectiveConfig = readEffectiveConfigSummary(recovery);
+      PackageDeployer.RecoveryCopyStatus recoveryCopy =
+          PackageDeployer.inspectRecoveryCopy(recovery);
+      String recoverySummary = recoveryCopy.state() + " — " + recoveryCopy.summary();
+      long checkedAtMs = recovery.clockMs().getAsLong();
+      boolean alreadyVerified = false;
+      if (mode == SetupMode.FULL_STABLE && stablePackageZip != null && !detectedId.isBlank()) {
+        try {
+          alreadyVerified =
+              PackageDeployer.checkAlreadyVerifiedStable(stablePackageZip, recovery, intended)
+                  .isPresent();
+        } catch (IOException | RuntimeException ignored) {
+          alreadyVerified = false;
+        }
+      }
       if (detectedId.isBlank()) {
         return new TargetProbeResult(
             intended,
@@ -879,7 +1284,11 @@ public final class RobotSetupStateStore {
             "No robot identity file or heartbeat found yet (expected for a new or re-imaged"
                 + " controller). Confirm the physical label is "
                 + intended
-                + " before proceeding.");
+                + " before proceeding.",
+            checkedAtMs,
+            effectiveConfig,
+            recoverySummary,
+            false);
       }
       return new TargetProbeResult(
           intended,
@@ -899,11 +1308,21 @@ public final class RobotSetupStateStore {
           true,
           "",
           TargetMatchVerdict.MATCH,
-          "Controller matches "
-              + intended
-              + " ("
-              + expectedPlatform
-              + "). Confirm the robot is on blocks and Disabled before running setup.");
+          alreadyVerified
+              ? "Robot setup verified: controller already matches "
+                  + intended
+                  + " ("
+                  + expectedPlatform
+                  + ") with unchanged inputs. No reinstall or restart needed."
+              : "Controller matches "
+                  + intended
+                  + " ("
+                  + expectedPlatform
+                  + "). Confirm the robot is on blocks and Disabled before running setup.",
+          checkedAtMs,
+          effectiveConfig,
+          recoverySummary,
+          alreadyVerified);
     } catch (IOException ex) {
       return new TargetProbeResult(
           intended,
@@ -975,8 +1394,10 @@ public final class RobotSetupStateStore {
               FluxJson.optionalString(m, "lastMessage", ""),
               FluxJson.optionalLong(m, "updatedAtEpochMs", 0L),
               "true".equalsIgnoreCase(FluxJson.optionalString(m, "autoDeployPausedBySetup", "")),
-              "true"
-                  .equalsIgnoreCase(FluxJson.optionalString(m, "autoDeployWasPausedBefore", ""))));
+              "true".equalsIgnoreCase(FluxJson.optionalString(m, "autoDeployWasPausedBefore", "")),
+              FluxJson.optionalString(m, "attemptId", ""),
+              FluxJson.optionalLong(m, "pid", 0L),
+              FluxJson.optionalLong(m, "processStartEpochMs", 0L)));
     } catch (IOException | IllegalArgumentException ignored) {
       return Optional.empty();
     }
@@ -984,6 +1405,11 @@ public final class RobotSetupStateStore {
 
   public synchronized SetupSession save(SetupSession session) {
     Objects.requireNonNull(session, "session must not be null");
+    long pid = session.pid() > 0L ? session.pid() : ProcessHandle.current().pid();
+    long pStart =
+        session.processStartEpochMs() > 0L
+            ? session.processStartEpochMs()
+            : ProcessHandle.current().info().startInstant().map(Instant::toEpochMilli).orElse(0L);
     SetupSession stamped =
         new SetupSession(
             session.intendedRobotId(),
@@ -998,13 +1424,18 @@ public final class RobotSetupStateStore {
             session.lastMessage(),
             clockMs.getAsLong(),
             session.autoDeployPausedBySetup(),
-            session.autoDeployWasPausedBefore());
+            session.autoDeployWasPausedBefore(),
+            session.attemptId(),
+            pid,
+            pStart);
     try {
       if (sessionFile.getParent() != null) {
         writer.createDirectories(sessionFile.getParent());
       }
       writer.writeStringAtomic(sessionFile, formatJson(stamped), true);
+      lastSaveSucceeded = true;
     } catch (IOException ex) {
+      lastSaveSucceeded = false;
       System.err.println(
           "FluxTray ERROR: "
               + LocalFileSupport.REPORT_NOT_SAVED
@@ -1015,8 +1446,8 @@ public final class RobotSetupStateStore {
   }
 
   /**
-   * Starts a fresh session if the target changed, or resumes the existing session preserving its
-   * highest verified step for the same robot, host, and platform.
+   * Starts a fresh session if the target changed (archiving prior history first), or resumes the
+   * existing session preserving its highest verified step for the same robot, host, and platform.
    */
   public synchronized SetupSession startOrResume(
       String robotId,
@@ -1027,11 +1458,35 @@ public final class RobotSetupStateStore {
       String message,
       boolean pausedBySetup,
       boolean wasPausedBefore) {
+    return startOrResume(
+        robotId,
+        host,
+        platform,
+        stablePackagePath,
+        initialStatus,
+        message,
+        pausedBySetup,
+        wasPausedBefore,
+        "");
+  }
+
+  public synchronized SetupSession startOrResume(
+      String robotId,
+      String host,
+      String platform,
+      String stablePackagePath,
+      SessionStatus initialStatus,
+      String message,
+      boolean pausedBySetup,
+      boolean wasPausedBefore,
+      String attemptId) {
     Optional<SetupSession> existing = load();
     SetupStep keepStep = SetupStep.NOT_STARTED;
     String keepDetected = "";
     String keepSerial = "";
     String keepSeeded = "";
+    String keepAttempt = AttemptJournal.isSafeAttemptId(attemptId) ? attemptId.trim() : "";
+    boolean resumed = false;
     if (existing.isPresent()
         && existing.get().sameTarget(robotId, host, platform)
         && existing.get().status() != SessionStatus.COMPLETE
@@ -1041,7 +1496,27 @@ public final class RobotSetupStateStore {
       keepDetected = existing.get().detectedRobotId();
       keepSerial = existing.get().hardwareSerial();
       keepSeeded = existing.get().seededVersion();
+      if (keepAttempt.isEmpty()) {
+        keepAttempt = existing.get().attemptId();
+      }
+      resumed = true;
+    } else if (existing.isPresent() && Files.isRegularFile(sessionFile)) {
+      try {
+        archiveCurrentFile("replaced-by-new-target-or-package");
+      } catch (IOException ex) {
+        System.err.println(
+            "FluxTray WARN: could not archive prior setup session: " + ex.getMessage());
+      }
     }
+    boolean liveRun = initialStatus == SessionStatus.IN_PROGRESS;
+    long pid =
+        (resumed && !liveRun && existing.get().pid() > 0L)
+            ? existing.get().pid()
+            : ProcessHandle.current().pid();
+    long pStart =
+        (resumed && !liveRun && existing.get().processStartEpochMs() > 0L)
+            ? existing.get().processStartEpochMs()
+            : ProcessHandle.current().info().startInstant().map(Instant::toEpochMilli).orElse(0L);
     return save(
         new SetupSession(
             robotId,
@@ -1056,7 +1531,10 @@ public final class RobotSetupStateStore {
             message,
             clockMs.getAsLong(),
             pausedBySetup,
-            wasPausedBefore));
+            wasPausedBefore,
+            keepAttempt,
+            pid,
+            pStart));
   }
 
   /** Persists a status update while never lowering {@code lastVerifiedStep}. */
@@ -1087,19 +1565,125 @@ public final class RobotSetupStateStore {
             message != null ? message : current.lastMessage(),
             clockMs.getAsLong(),
             current.autoDeployPausedBySetup(),
-            current.autoDeployWasPausedBefore()));
+            current.autoDeployWasPausedBefore(),
+            current.attemptId(),
+            current.pid(),
+            current.processStartEpochMs()));
+  }
+
+  /** Marks a leftover {@code IN_PROGRESS} session from a dead process {@code INTERRUPTED}. */
+  public synchronized Optional<SetupSession> reconcileInterruptedOnStartup(
+      BiPredicate<Long, Long> isProcessAlive, long currentPid, long currentProcessStartMs) {
+    Optional<SetupSession> existing = load();
+    if (existing.isEmpty() || existing.get().status() != SessionStatus.IN_PROGRESS) {
+      return Optional.empty();
+    }
+    SetupSession cur = existing.get();
+    BiPredicate<Long, Long> aliveCheck =
+        isProcessAlive != null
+            ? isProcessAlive
+            : (pid, start) ->
+                pid > 0L
+                    && ProcessHandle.of(pid)
+                        .filter(ProcessHandle::isAlive)
+                        .map(h ->
+                            start <= 0L
+                                || h.info()
+                                    .startInstant()
+                                    .map(i -> Math.abs(i.toEpochMilli() - start) <= 2_000L)
+                                    .orElse(true))
+                        .orElse(false);
+    boolean stillAlive =
+        cur.pid() > 0L
+            && !(cur.pid() == currentPid && cur.processStartEpochMs() != currentProcessStartMs)
+            && aliveCheck.test(cur.pid(), cur.processStartEpochMs());
+    if (stillAlive) {
+      return Optional.empty();
+    }
+    SetupSession updated =
+        advanceVerifiedStep(
+            cur,
+            cur.lastVerifiedStep(),
+            SessionStatus.INTERRUPTED,
+            "Interrupted before finishing; last verified step preserved ("
+                + cur.lastVerifiedStep().label()
+                + ").",
+            cur.detectedRobotId(),
+            cur.hardwareSerial(),
+            cur.seededVersion());
+    return Optional.of(updated);
+  }
+
+  /**
+   * Archives the active {@value #SESSION_FILE_NAME} under {@value #SETUP_HISTORY_DIR_NAME} and
+   * clears the active slot so Start Fresh always retains prior history. Leaves the active file
+   * untouched if archiving fails.
+   */
+  public synchronized Optional<Path> archiveAndClear(String reason) {
+    if (!Files.isRegularFile(sessionFile)) {
+      return Optional.empty();
+    }
+    try {
+      Path archived = archiveCurrentFile(reason);
+      Files.deleteIfExists(sessionFile);
+      return Optional.of(archived);
+    } catch (IOException ex) {
+      lastSaveSucceeded = false;
+      System.err.println(
+          "FluxTray ERROR: "
+              + LocalFileSupport.REPORT_NOT_SAVED
+              + " (could not archive setup session before Start Fresh): "
+              + ex.getMessage());
+      return Optional.empty();
+    }
   }
 
   public synchronized void clear() {
-    try {
-      Files.deleteIfExists(sessionFile);
-    } catch (IOException ignored) {
+    archiveAndClear("clear");
+  }
+
+  public List<Path> listArchivedSessions() {
+    if (!Files.isDirectory(historyDir)) {
+      return List.of();
     }
+    try (Stream<Path> s = Files.list(historyDir)) {
+      return s.filter(Files::isRegularFile)
+          .filter(p -> p.getFileName().toString().endsWith(".json"))
+          .sorted(Comparator.comparing((Path p) -> p.getFileName().toString()).reversed())
+          .toList();
+    } catch (IOException ex) {
+      return List.of();
+    }
+  }
+
+  private Path archiveCurrentFile(String reason) throws IOException {
+    String raw = Files.readString(sessionFile, StandardCharsets.UTF_8);
+    writer.createDirectories(historyDir);
+    String safeReason =
+        safe(reason)
+            .toLowerCase(Locale.ROOT)
+            .replaceAll("[^a-z0-9-]+", "-")
+            .replaceAll("^-|-$", "");
+    if (safeReason.isEmpty()) {
+      safeReason = "archived";
+    }
+    String fileName =
+        "setup-session_"
+            + ARCHIVE_TS_FMT.format(Instant.ofEpochMilli(clockMs.getAsLong()))
+            + "_"
+            + safeReason
+            + "_"
+            + UUID.randomUUID().toString().substring(0, 6)
+            + ".json";
+    Path dest = historyDir.resolve(fileName);
+    writer.writeStringAtomic(dest, raw, true);
+    return dest;
   }
 
   private static String formatJson(SetupSession s) {
     StringBuilder sb = new StringBuilder(512);
     sb.append("{\n");
+    field(sb, "attemptId", s.attemptId(), true);
     field(sb, "intendedRobotId", s.intendedRobotId(), true);
     field(sb, "host", s.host(), true);
     field(sb, "platform", s.platform(), true);
@@ -1111,6 +1695,8 @@ public final class RobotSetupStateStore {
     field(sb, "seededVersion", s.seededVersion(), true);
     field(sb, "lastMessage", s.lastMessage(), true);
     sb.append("  \"updatedAtEpochMs\": ").append(s.updatedAtEpochMs()).append(",\n");
+    sb.append("  \"pid\": ").append(s.pid()).append(",\n");
+    sb.append("  \"processStartEpochMs\": ").append(s.processStartEpochMs()).append(",\n");
     sb.append("  \"autoDeployPausedBySetup\": ").append(s.autoDeployPausedBySetup()).append(",\n");
     sb.append("  \"autoDeployWasPausedBefore\": ")
         .append(s.autoDeployWasPausedBefore())

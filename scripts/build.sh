@@ -27,7 +27,16 @@ echo "[3/3] Packaging self-contained executable build/libs/FluxTray.jar & dist/F
 )
 RESOLVED_VERSION="${FLUXTRAY_VERSION:-}"
 if [ -z "$RESOLVED_VERSION" ]; then
-  RESOLVED_VERSION="$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || true)"
+  EXACT_TAG="$(git describe --tags --exact-match 2>/dev/null || true)"
+  DIRTY_SRC="$(git status --porcelain -- ':!dist/FluxTray.jar' 2>/dev/null || true)"
+  if [ -n "$EXACT_TAG" ] && [ -z "$DIRTY_SRC" ]; then
+    RESOLVED_VERSION="${EXACT_TAG#v}"
+  else
+    BASE_TAG="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+    if [ -n "$BASE_TAG" ]; then
+      RESOLVED_VERSION="${BASE_TAG#v}+candidate"
+    fi
+  fi
 fi
 if [ -z "$RESOLVED_VERSION" ]; then
   RESOLVED_VERSION="2027.1.0"

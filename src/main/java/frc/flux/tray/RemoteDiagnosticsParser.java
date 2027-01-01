@@ -20,19 +20,36 @@ final class RemoteDiagnosticsParser {
 
   static String buildLogProbeScript(String homeDir) {
     String runMetaName = FluxContracts.RUN_META_FILENAME;
-    return "seen_roots='|'; "
+    String homeLogs = RobotFileOps.shQuote(homeDir + "/logs");
+    return "probe_err=0; seen_roots='|'; "
+        + "if [ -e "
+        + homeLogs
+        + " ] && [ ! -d "
+        + homeLogs
+        + " ]; then printf 'PROBE_ERR|NOT_DIR|%s\\n' "
+        + homeLogs
+        + "; probe_err=1; fi; "
         + "for root in "
-        + RobotFileOps.shQuote(homeDir + "/logs")
+        + homeLogs
         + " /U/logs /U /media/sda1; do "
         + "  [ -d \"$root\" ] || continue; "
         + "  canon=$(readlink -f \"$root\" 2>/dev/null || printf '%s' \"$root\"); "
         + "  case \"$seen_roots\" in *\"|$canon|\"*) continue ;; esac; "
         + "  seen_roots=\"${seen_roots}${canon}|\"; "
-        + "  find -L \"$canon\" -maxdepth 3 -type f "
+        + "  if [ ! -r \"$canon\" ] || [ ! -x \"$canon\" ]; then "
+        + "    printf 'PROBE_ERR|UNREADABLE|%s\\n' \"$root\"; probe_err=1; continue; "
+        + "  fi; "
+        + "  found=$(find -L \"$canon\" -maxdepth 3 -type f "
         + "    \\( -name '*.wpilog' -o -name '*.hoot' -o -name "
         + RobotFileOps.shQuote(runMetaName)
-        + " -o -name 'FRC_UserProgram*' -o -name '*.jpg' -o -name '*.png' \\) 2>/dev/null "
-        + "  | while IFS= read -r f; do "
+        + " -o -name 'FRC_UserProgram*' -o -name '*.jpg' -o -name '*.png' \\) 2>/dev/null); "
+        + "  frc=$?; "
+        + "  if [ \"$frc\" -ne 0 ]; then "
+        + "    printf 'PROBE_ERR|FIND_FAILED|%s|%d\\n' \"$root\" \"$frc\"; probe_err=1; "
+        + "  fi; "
+        + "  [ -n \"$found\" ] || continue; "
+        + "  printf '%s\\n' \"$found\" | while IFS= read -r f; do "
+        + "      [ -n \"$f\" ] || continue; "
         + "      cf=$(readlink -f \"$f\" 2>/dev/null || printf '%s' \"$f\"); "
         + "      meta=$(stat -c '%s|%Y' \"$cf\" 2>/dev/null"
         + " || ls -ln \"$cf\" 2>/dev/null | awk '{print $5\"|0\"}'); "
@@ -53,7 +70,8 @@ final class RemoteDiagnosticsParser {
         + " "
         + RobotFileOps.shQuote(homeDir)
         + " \"$cf\" \"$meta\"; "
-        + "fi";
+        + "fi; "
+        + "exit \"$probe_err\"";
   }
 
   static List<RemoteLogEntry> parseLogProbeOutput(String out) {
@@ -61,7 +79,7 @@ final class RemoteDiagnosticsParser {
     Map<String, RemoteLogEntry> dedupByRelKey = new LinkedHashMap<>();
     for (String line : out.split("\\R")) {
       String trimmed = line.trim();
-      if (trimmed.isEmpty()) {
+      if (trimmed.isEmpty() || trimmed.startsWith("PROBE_ERR|")) {
         continue;
       }
       String[] parts = trimmed.split("\\|", -1);

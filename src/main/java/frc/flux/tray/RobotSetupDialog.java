@@ -14,6 +14,7 @@ import java.awt.GridBagLayout;
 import java.awt.Insets;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
+import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -83,6 +84,7 @@ final class RobotSetupDialog {
   private boolean closingHandled = false;
   private TargetProbeResult lastProbe = null;
   private SetupSession lastSession = null;
+  private String activeAttemptId = "";
 
   RobotSetupDialog(
       TrayController controller,
@@ -100,6 +102,7 @@ final class RobotSetupDialog {
         browseDir,
         null,
         null,
+        null,
         setAutoDeployPausedUi,
         notify);
   }
@@ -114,10 +117,36 @@ final class RobotSetupDialog {
       String initialHost,
       Consumer<Boolean> setAutoDeployPausedUi,
       DriveWatcher.NotificationSink notify) {
+    this(
+        controller,
+        runningJarPath,
+        stateDir,
+        defaultStablePkg,
+        browseDir,
+        initialRobotId,
+        initialHost,
+        null,
+        setAutoDeployPausedUi,
+        notify);
+  }
+
+  RobotSetupDialog(
+      TrayController controller,
+      Path runningJarPath,
+      Path stateDir,
+      Path defaultStablePkg,
+      Path browseDir,
+      String initialRobotId,
+      String initialHost,
+      String initialAttemptId,
+      Consumer<Boolean> setAutoDeployPausedUi,
+      DriveWatcher.NotificationSink notify) {
     this.controller = controller;
     this.runningJarPath = runningJarPath;
     this.stateDir = stateDir;
     this.browseDir = browseDir;
+    this.activeAttemptId =
+        AttemptJournal.isSafeAttemptId(initialAttemptId) ? initialAttemptId.trim() : "";
     this.setAutoDeployPausedUi = setAutoDeployPausedUi;
     this.notify = notify != null ? notify : (lvl, t, m) -> {};
 
@@ -170,11 +199,27 @@ final class RobotSetupDialog {
       if (setupRunning) {
         return;
       }
-      controller.setupStore().clear();
+      Optional<Path> archived = controller.setupStore().archiveAndClear("start-fresh");
+      if (Files.isRegularFile(controller.setupStore().sessionFile())) {
+        JOptionPane.showMessageDialog(
+            dialog,
+            LocalFileSupport.REPORT_NOT_SAVED
+                + ": could not archive prior setup history before starting fresh. Existing record"
+                + " was kept.",
+            LocalFileSupport.REPORT_NOT_SAVED,
+            JOptionPane.ERROR_MESSAGE);
+        return;
+      }
       lastProbe = null;
       lastSession = null;
+      activeAttemptId = "";
       confirmTargetCheck.setSelected(false);
-      probeArea.setText("Cleared saved setup session. Click 'Check Target' to inspect robot.\n");
+      probeArea.setText(
+          archived.isPresent()
+              ? "Archived prior setup session ("
+                  + archived.get().getFileName()
+                  + "; history retained). Click 'Check Target' to inspect robot.\n"
+              : "Started fresh setup session. Click 'Check Target' to inspect robot.\n");
       progressArea.setText("");
       reloadSavedSession(false);
       updateButtonStates();
@@ -249,14 +294,15 @@ final class RobotSetupDialog {
     ic.gridx = 0;
     ic.gridy = 4;
     ic.gridwidth = 3;
+    ic.fill = GridBagConstraints.HORIZONTAL;
     ic.anchor = GridBagConstraints.WEST;
-    form.add(identityOnlyCheck, ic);
-    GridBagConstraints rc = new GridBagConstraints();
-    rc.gridx = 0;
-    rc.gridy = 5;
-    rc.gridwidth = 3;
-    rc.anchor = GridBagConstraints.WEST;
-    form.add(allowReplacementCheck, rc);
+    JPanel mentorOpts = new JPanel();
+    mentorOpts.setLayout(new BoxLayout(mentorOpts, BoxLayout.Y_AXIS));
+    mentorOpts.setBorder(
+        BorderFactory.createTitledBorder("Mentor-Only Options (Leave Unchecked for Students)"));
+    mentorOpts.add(identityOnlyCheck);
+    mentorOpts.add(allowReplacementCheck);
+    form.add(mentorOpts, ic);
     form.setAlignmentX(java.awt.Component.LEFT_ALIGNMENT);
     topStack.add(form);
 
@@ -320,6 +366,24 @@ final class RobotSetupDialog {
     dialog.setLocationRelativeTo(null);
   }
 
+  void setActiveRequest(String robotId, String host, String attemptId) {
+    if (setupRunning) {
+      return;
+    }
+    if (AttemptJournal.isSafeAttemptId(attemptId)) {
+      this.activeAttemptId = attemptId.trim();
+    }
+    if (robotId != null && !robotId.isBlank()) {
+      String norm = robotId.trim().toUpperCase(java.util.Locale.ROOT);
+      if (FluxContracts.KNOWN_ROBOT_IDS.contains(norm)) {
+        robotBox.setSelectedItem(norm);
+      }
+    }
+    if (host != null && !host.isBlank()) {
+      hostField.setText(host.trim());
+    }
+  }
+
   boolean isOpen() {
     return dialog.isDisplayable() && dialog.isVisible();
   }
@@ -328,6 +392,9 @@ final class RobotSetupDialog {
     if (isOpen()) {
       reloadSavedSession(false);
       updateButtonStates();
+      if (!controller.isDriving()) {
+        dialog.toFront();
+      }
       return;
     }
     autoDeployWasPausedBefore = controller.isAutoDeployPaused();
@@ -338,6 +405,9 @@ final class RobotSetupDialog {
     reloadSavedSession(true);
     updateButtonStates();
     dialog.setVisible(true);
+    if (!controller.isDriving()) {
+      dialog.toFront();
+    }
   }
 
   private void applyAutoDeployPause(boolean paused) {
@@ -447,6 +517,7 @@ final class RobotSetupDialog {
           mode,
           allowReplacementCheck.isSelected(),
           expectedSerial,
+          activeAttemptId,
           line ->
               SwingUtilities.invokeLater(() -> {
                 progressArea.append(line + "\n");
@@ -483,6 +554,10 @@ final class RobotSetupDialog {
     Path javaExe = UpdateSwapLauncher.resolveJavaExecutable(false);
     boolean identityOnly = identityOnlyCheck.isSelected();
     boolean allowReplacement = allowReplacementCheck.isSelected();
+    String expectedSerial =
+        (lastProbe != null && !lastProbe.hardwareSerial().isBlank())
+            ? lastProbe.hardwareSerial()
+            : null;
     try {
       if (TrayBootstrapConsole.isWindows() && runningJarPath != null) {
         TrayBootstrapConsole.launchInWindowsConsole(
@@ -492,6 +567,11 @@ final class RobotSetupDialog {
             controller.robotPlatform(),
             pkg,
             stateDir,
+            controller.hubDir(),
+            controller.logsDir(),
+            controller.dsLogDir(),
+            expectedSerial,
+            activeAttemptId,
             identityOnly,
             allowReplacement);
         notify.notify(
@@ -513,6 +593,11 @@ final class RobotSetupDialog {
               controller.robotPlatform(),
               pkg,
               stateDir,
+              controller.hubDir(),
+              controller.logsDir(),
+              controller.dsLogDir(),
+              expectedSerial,
+              activeAttemptId,
               identityOnly,
               allowReplacement);
       TrayDialogs.showCopyableText(

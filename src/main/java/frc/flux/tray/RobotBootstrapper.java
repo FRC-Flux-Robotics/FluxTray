@@ -11,6 +11,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
@@ -50,7 +51,33 @@ public final class RobotBootstrapper {
       DeployStamp seededStableStamp,
       RobotCodeStatus status,
       boolean stablePromoted,
-      String verificationDetail) {
+      String verificationDetail,
+      boolean installedOrRestarted) {
+    public BootstrapResult(
+        String robotId,
+        String host,
+        boolean sshKeyInstalled,
+        boolean usedInteractiveKeyInstall,
+        String hardwareSerial,
+        boolean heartbeatConfirmed,
+        DeployStamp seededStableStamp,
+        RobotCodeStatus status,
+        boolean stablePromoted,
+        String verificationDetail) {
+      this(
+          robotId,
+          host,
+          sshKeyInstalled,
+          usedInteractiveKeyInstall,
+          hardwareSerial,
+          heartbeatConfirmed,
+          seededStableStamp,
+          status,
+          stablePromoted,
+          verificationDetail,
+          true);
+    }
+
     public BootstrapResult(
         String robotId,
         String host,
@@ -70,7 +97,8 @@ public final class RobotBootstrapper {
           seededStableStamp,
           status,
           seededStableStamp != null && heartbeatConfirmed,
-          "");
+          "",
+          true);
     }
   }
 
@@ -278,6 +306,9 @@ public final class RobotBootstrapper {
     boolean usedInteractive = false;
     String preSerial = "";
     boolean beforeWriteRan = false;
+    boolean alreadyVerifiedNoWrite = false;
+    DeployStamp alreadyVerifiedStamp = null;
+    boolean installedOrRestarted = false;
     boolean reachableBeforeKey = recoveryOps.isReachable();
     if (reachableBeforeKey) {
       recoveryOps.assertRobotDisabledForTransfer("bootstrapRoboRio:" + robotId);
@@ -290,10 +321,141 @@ public final class RobotBootstrapper {
           recoveryOps,
           deployer,
           forceDeploy);
-      if (beforeWrite != null) {
+      String preIdRaw = recoveryOps.readRemoteText(FluxContracts.ROBOT_IDENTITY_FILENAME);
+      String preId =
+          preIdRaw != null ? preIdRaw.replace("\uFEFF", "").replace("\0", "").trim() : "";
+      if (robotId.equals(preId)) {
+        if (stablePackageZip != null) {
+          Optional<DeployStamp> matched =
+              PackageDeployer.checkAlreadyVerifiedStable(stablePackageZip, recoveryOps, robotId);
+          if (matched.isPresent()) {
+            alreadyVerifiedNoWrite = true;
+            alreadyVerifiedStamp = matched.get();
+          }
+        } else {
+          RobotHeartbeatGuard.HeartbeatSample preHb = null;
+          try {
+            preHb = recoveryOps.readRobotStateHeartbeatSample();
+          } catch (IOException ignored) {
+          }
+          if (new PostRestartVerifier.FreshnessTracker(null, 0L)
+                      .checkFreshDisabled(preHb, recoveryOps.clockMs().getAsLong(), false)
+                  == null
+              && preHb != null
+              && preHb.status() != null
+              && robotId.equalsIgnoreCase(preHb.status().robotId())) {
+            alreadyVerifiedNoWrite = true;
+          }
+        }
+      }
+      if (beforeWrite != null && !alreadyVerifiedNoWrite) {
         beforeWrite.run(recoveryOps);
         beforeWriteRan = true;
+        recoveryOps.assertRobotDisabledForTransfer("bootstrapRoboRio:" + robotId);
+        String postBackupSerial = readSerialQuietly(recoveryOps);
+        String lockedSerial = !preSerial.isEmpty() ? preSerial : expectedHardwareSerial;
+        assertSerialAndOwnershipBeforeWrite(
+            robotId,
+            postBackupSerial,
+            allowSerialReplacement,
+            lockedSerial,
+            recoveryOps,
+            deployer,
+            forceDeploy);
+        preSerial = postBackupSerial;
       }
+    }
+
+    if (alreadyVerifiedNoWrite) {
+      step++;
+      emit.accept(
+          "["
+              + step
+              + "/"
+              + totalSteps
+              + "] Passwordless SSH already active on "
+              + recoveryOps.activeHost()
+              + " (no writes needed).");
+      if (!skipSshKey) {
+        sshKeyInstalled = true;
+        emitStep.accept(RobotSetupStateStore.SetupStep.SSH_KEY_VERIFIED, "SSH key already active.");
+      }
+      step++;
+      emit.accept(
+          "["
+              + step
+              + "/"
+              + totalSteps
+              + "] "
+              + FluxContracts.ROBOT_IDENTITY_FILENAME
+              + " already matches "
+              + robotId
+              + ".");
+      emitStep.accept(
+          RobotSetupStateStore.SetupStep.IDENTITY_WRITTEN,
+          FluxContracts.ROBOT_IDENTITY_FILENAME + " already set to " + robotId);
+      step++;
+      emit.accept(
+          "["
+              + step
+              + "/"
+              + totalSteps
+              + "] Hardware serial verified: "
+              + (!preSerial.isEmpty() ? preSerial : "(unregistered)")
+              + ".");
+      step++;
+      emit.accept(
+          "["
+              + step
+              + "/"
+              + totalSteps
+              + "] Already verified with unchanged inputs; skipping reinstall and restart.");
+      emitStep.accept(
+          RobotSetupStateStore.SetupStep.RESTARTED,
+          "Skipped restart (already verified with unchanged inputs).");
+      if (alreadyVerifiedStamp != null) {
+        step++;
+        emit.accept(
+            "["
+                + step
+                + "/"
+                + totalSteps
+                + "] Running build, effective config, and recovery copy already match "
+                + alreadyVerifiedStamp.packageName()
+                + ".");
+        emitStep.accept(
+            RobotSetupStateStore.SetupStep.STABLE_SEEDED,
+            "Already verified in jars/prev_stable ("
+                + alreadyVerifiedStamp.packageName()
+                + " git="
+                + alreadyVerifiedStamp.gitSha()
+                + "; no reinstall).");
+      }
+      step++;
+      emit.accept(
+          "["
+              + step
+              + "/"
+              + totalSteps
+              + "] Fresh DISABLED heartbeat already confirmed ("
+              + robotId
+              + ").");
+      emitStep.accept(
+          RobotSetupStateStore.SetupStep.HEARTBEAT_VERIFIED,
+          "Heartbeat already confirmed DISABLED for " + robotId + ".");
+      RobotCodeStatus status = PackageDeployer.inspectRobotCode(recoveryOps);
+      return new BootstrapResult(
+          robotId,
+          recoveryOps.activeHost(),
+          sshKeyInstalled,
+          false,
+          preSerial,
+          true,
+          alreadyVerifiedStamp,
+          status,
+          alreadyVerifiedStamp != null,
+          "already verified with unchanged inputs — no reinstall or restart",
+          false);
     }
 
     step++;
@@ -360,6 +522,18 @@ public final class RobotBootstrapper {
     }
     if (beforeWrite != null && !beforeWriteRan) {
       beforeWrite.run(recoveryOps);
+      recoveryOps.assertRobotDisabledForTransfer("bootstrapRoboRio:" + robotId);
+      String postBackupSerial = readSerialQuietly(recoveryOps);
+      String lockedSerial = !preSerial.isEmpty() ? preSerial : expectedHardwareSerial;
+      assertSerialAndOwnershipBeforeWrite(
+          robotId,
+          postBackupSerial,
+          allowSerialReplacement,
+          lockedSerial,
+          recoveryOps,
+          deployer,
+          forceDeploy);
+      preSerial = postBackupSerial;
     }
 
     step++;
@@ -427,6 +601,9 @@ public final class RobotBootstrapper {
       Objects.requireNonNull(deployer, "deployer must not be null when --package is provided");
       DeployStamp deployedStamp =
           deployer.deployPackage(stablePackageZip, recoveryOps, forceDeploy, robotId);
+      if (deployer.didLastDeployModifyController()) {
+        installedOrRestarted = true;
+      }
       emitStep.accept(
           RobotSetupStateStore.SetupStep.RESTARTED,
           "Deployed " + deployedStamp.packageName() + " and restarted robot code.");
@@ -507,6 +684,7 @@ public final class RobotBootstrapper {
         step++;
         emit.accept("[" + step + "/" + totalSteps + "] Restarting robot code...");
         recoveryOps.restartRobotCode();
+        installedOrRestarted = true;
         emitStep.accept(RobotSetupStateStore.SetupStep.RESTARTED, "Restarted robot code.");
         step++;
         emit.accept(
@@ -554,7 +732,8 @@ public final class RobotBootstrapper {
         seededStamp,
         status,
         stablePromoted,
-        verificationDetail);
+        verificationDetail,
+        installedOrRestarted);
   }
 
   private static String readSerialQuietly(RobotFileOps robot) {

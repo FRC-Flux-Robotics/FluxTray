@@ -105,7 +105,10 @@ public final class FluxTrayCli {
           "--notes",
           "--package",
           "--ssh-key",
-          "--update-repo");
+          "--update-repo",
+          "--attempt-id",
+          "--setup-request-id",
+          "--expected-serial");
 
   /** Raised for any CLI syntax, verb-count, or unknown-flag error (maps to exit code 2). */
   public static final class CliUsageException extends IllegalArgumentException {
@@ -246,7 +249,7 @@ public final class FluxTrayCli {
       On headless environments without a desktop tray, specify an explicit CLI verb below.
 
     Usage (verbs and flags may appear in any order; specify exactly one verb):
-      java -jar dist/FluxTray.jar --tray [--code-dir <drive/code>] [--logs-dir <drive/logs>] [--ds-logs <dir>] [--state-dir <dir>] [--host <ip>] [--robot <id>] [--roborio|--systemcore] [--allow-missing-heartbeat] [--supervised-auto-apply] [--open-setup] [--auto-update|--no-auto-update] [--update-repo <owner/repo>] [--log-file <fluxtray.log>]
+      java -jar dist/FluxTray.jar --tray [--code-dir <drive/code>] [--logs-dir <drive/logs>] [--ds-logs <dir>] [--state-dir <dir>] [--host <ip>] [--robot <id>] [--roborio|--systemcore] [--allow-missing-heartbeat] [--supervised-auto-apply] [--open-setup] [--attempt-id <id>] [--setup-request-id <id>] [--auto-update|--no-auto-update] [--update-repo <owner/repo>] [--log-file <fluxtray.log>]
       java -jar dist/FluxTray.jar --pull-logs [<dir>] [--dir <output-dir>] [--file <filename.zip>] [--out <dir-or-zip-path>] [--run-id <id>] [--robot <name>] [--ds-logs <dir>] [--host <ip>] [--roborio|--systemcore] [--allow-missing-heartbeat]
       java -jar dist/FluxTray.jar --inspect-snapshot <system-snapshot.txt>
       java -jar dist/FluxTray.jar --deploy <package.fluxpkg.zip> [--host <ip>] [--roborio|--systemcore] [--allow-missing-heartbeat] [--force]
@@ -262,7 +265,7 @@ public final class FluxTrayCli {
       java -jar dist/FluxTray.jar --check-update [--update-repo <owner/repo>]
       java -jar dist/FluxTray.jar --self-update [--update-repo <owner/repo>]
       java -jar dist/FluxTray.jar --robot-status [--host <ip>] [--robot <id>] [--roborio|--systemcore]
-      java -jar dist/FluxTray.jar --bootstrap-roborio <ROBOT_ID> [--host <ip>] [--roborio|--systemcore] [--package <stable.fluxpkg.zip> | --identity-only] [--allow-serial-replacement] [--ssh-key <path>] [--skip-ssh-key] [--force]
+      java -jar dist/FluxTray.jar --bootstrap-roborio <ROBOT_ID> [--host <ip>] [--roborio|--systemcore] [--package <stable.fluxpkg.zip> | --identity-only] [--allow-serial-replacement] [--expected-serial <hex>] [--hub <dir>] [--logs-dir <dir>] [--ds-logs <dir>] [--state-dir <dir>] [--attempt-id <id>] [--ssh-key <path>] [--skip-ssh-key] [--force]
       java -jar dist/FluxTray.jar --version
       java -jar dist/FluxTray.jar --print-ssh-capture-cmd
       java -jar dist/FluxTray.jar --print-ui-labels

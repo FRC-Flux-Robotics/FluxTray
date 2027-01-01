@@ -52,6 +52,26 @@ public final class RunReceiptStore {
     FAILED
   }
 
+  /**
+   * Plain-language delivery stage; only {@link #MENTOR_CONFIRMED} means another device opened it.
+   */
+  public enum EvidenceState {
+    SAVED_LOCALLY("Evidence saved locally"),
+    QUEUED("Queued"),
+    COPIED_TO_TEAM_FOLDER("Copied to team folder"),
+    MENTOR_CONFIRMED("Mentor confirmed");
+
+    private final String label;
+
+    EvidenceState(String label) {
+      this.label = label;
+    }
+
+    public String label() {
+      return label;
+    }
+  }
+
   public record ArtifactStatus(ArtifactState state, String detail) {
     public ArtifactStatus {
       state = state != null ? state : ArtifactState.PENDING;
@@ -82,7 +102,63 @@ public final class RunReceiptStore {
       boolean dismissed,
       String matchLabel,
       String note,
-      String linkedVideoPath) {
+      String linkedVideoPath,
+      boolean mentorConfirmed,
+      long mentorConfirmedAtEpochMs,
+      String mentorConfirmedNote) {
+
+    public RunReceipt(
+        String receiptId,
+        String runId,
+        String attemptId,
+        String kind,
+        String robotId,
+        String preset,
+        long createdAtEpochMs,
+        long updatedAtEpochMs,
+        ArtifactStatus robotLogs,
+        ArtifactStatus laptopLogs,
+        ArtifactStatus audio,
+        ArtifactStatus snapshot,
+        ArtifactStatus archive,
+        ArtifactStatus upload,
+        boolean needsAttention,
+        boolean robotPowerNeeded,
+        String retryWhen,
+        String errorSummary,
+        String zipFileName,
+        boolean dismissed,
+        String matchLabel,
+        String note,
+        String linkedVideoPath) {
+      this(
+          receiptId,
+          runId,
+          attemptId,
+          kind,
+          robotId,
+          preset,
+          createdAtEpochMs,
+          updatedAtEpochMs,
+          robotLogs,
+          laptopLogs,
+          audio,
+          snapshot,
+          archive,
+          upload,
+          needsAttention,
+          robotPowerNeeded,
+          retryWhen,
+          errorSummary,
+          zipFileName,
+          dismissed,
+          matchLabel,
+          note,
+          linkedVideoPath,
+          false,
+          0L,
+          "");
+    }
 
     public RunReceipt {
       matchLabel =
@@ -91,6 +167,27 @@ public final class RunReceiptStore {
               : matchLabel.trim();
       note = note != null ? note : "";
       linkedVideoPath = linkedVideoPath != null ? linkedVideoPath : "";
+      mentorConfirmedNote = mentorConfirmedNote != null ? mentorConfirmedNote : "";
+    }
+
+    public EvidenceState evidenceState() {
+      if (mentorConfirmed) {
+        return EvidenceState.MENTOR_CONFIRMED;
+      }
+      if (archive.state() == ArtifactState.VERIFIED && upload.state() == ArtifactState.VERIFIED) {
+        return EvidenceState.COPIED_TO_TEAM_FOLDER;
+      }
+      if (archive.state() == ArtifactState.VERIFIED
+          && (upload.state() == ArtifactState.PENDING
+              || upload.state() == ArtifactState.MISSING
+              || upload.state() == ArtifactState.FAILED)) {
+        return EvidenceState.QUEUED;
+      }
+      return EvidenceState.SAVED_LOCALLY;
+    }
+
+    public String evidenceStateLabel() {
+      return evidenceState().label();
     }
 
     public String linkedVideoFileName() {
@@ -213,6 +310,27 @@ public final class RunReceiptStore {
       }
       sb.append("Match      : ").append(matchLabel).append('\n');
       sb.append("Status     : ").append(completenessLabel()).append('\n');
+      EvidenceState ev = evidenceState();
+      sb.append("Evidence   : ").append(ev.label());
+      if (ev == EvidenceState.COPIED_TO_TEAM_FOLDER) {
+        sb.append(" (not yet confirmed by a mentor on another device)");
+      } else if (ev == EvidenceState.MENTOR_CONFIRMED) {
+        if (mentorConfirmedAtEpochMs > 0L) {
+          sb.append(" (")
+              .append(
+                  LIST_TIME_FMT.format(
+                      Instant.ofEpochMilli(mentorConfirmedAtEpochMs)
+                          .atZone(ZoneId.systemDefault())))
+              .append(')');
+        }
+        if (!mentorConfirmedNote.isBlank()) {
+          sb.append(" — ").append(mentorConfirmedNote);
+        }
+      }
+      sb.append('\n');
+      if (!attemptId.isBlank()) {
+        sb.append("Attempt ID : ").append(attemptId).append('\n');
+      }
       sb.append("Robot logs : ").append(fmt(robotLogs)).append('\n');
       sb.append("Laptop logs: ").append(fmt(laptopLogs)).append('\n');
       sb.append("Audio      : ").append(fmt(audio)).append('\n');
@@ -400,6 +518,111 @@ public final class RunReceiptStore {
     return List.copyOf(matched);
   }
 
+  /**
+   * Manually records that a mentor on another device opened the same receipt/archive. Never set
+   * automatically by local disk or mounted Drive folder copies.
+   */
+  public Optional<RunReceipt> confirmMentorReceipt(String receiptId, String note) {
+    Optional<RunReceipt> existing = findById(receiptId);
+    if (existing.isEmpty()) {
+      return Optional.empty();
+    }
+    String sanitized =
+        LocalFileSupport.sanitizeForSharing(
+                note == null ? "" : note.replace('\r', ' ').replace('\n', ' '),
+                System.getProperty("user.home", ""),
+                "")
+            .trim();
+    RunReceipt r = existing.get();
+    long now = clockMs.getAsLong();
+    return Optional.of(
+        save(
+            new RunReceipt(
+                r.receiptId(),
+                r.runId(),
+                r.attemptId(),
+                r.kind(),
+                r.robotId(),
+                r.preset(),
+                r.createdAtEpochMs(),
+                now,
+                r.robotLogs(),
+                r.laptopLogs(),
+                r.audio(),
+                r.snapshot(),
+                r.archive(),
+                r.upload(),
+                r.needsAttention(),
+                r.robotPowerNeeded(),
+                r.retryWhen(),
+                r.errorSummary(),
+                r.zipFileName(),
+                r.dismissed(),
+                r.matchLabel(),
+                r.note(),
+                r.linkedVideoPath(),
+                true,
+                now,
+                sanitized)));
+  }
+
+  /** Marks a queued local-outbox archive as copied to the team folder (not mentor confirmed). */
+  public Optional<RunReceipt> markCopiedToTeamFolder(
+      String receiptId, String zipFileName, String detail) {
+    Optional<RunReceipt> existing = findById(receiptId);
+    if (existing.isEmpty()) {
+      return Optional.empty();
+    }
+    RunReceipt r = existing.get();
+    ArtifactStatus newUpload =
+        new ArtifactStatus(
+            ArtifactState.VERIFIED,
+            (detail != null && !detail.isBlank())
+                ? detail
+                : "Copied to team folder (SHA-256 matched locally; not yet mentor confirmed)");
+    boolean stillNeedsRobot = isMissingOrFailed(r.robotLogs()) || isMissingOrFailed(r.snapshot());
+    boolean stillNeedsAttention =
+        stillNeedsRobot
+            || isMissingOrFailed(r.archive())
+            || r.audio().state() == ArtifactState.FAILED
+            || r.laptopLogs().state() == ArtifactState.FAILED;
+    String retryWhen =
+        !stillNeedsAttention
+            ? "No retry needed."
+            : (stillNeedsRobot
+                ? "Retry when robot is powered on, connected, Disabled, and off FMS."
+                : "Retry anytime on this laptop (robot power not needed).");
+    return Optional.of(
+        save(
+            new RunReceipt(
+                r.receiptId(),
+                r.runId(),
+                r.attemptId(),
+                r.kind(),
+                r.robotId(),
+                r.preset(),
+                r.createdAtEpochMs(),
+                clockMs.getAsLong(),
+                r.robotLogs(),
+                r.laptopLogs(),
+                r.audio(),
+                r.snapshot(),
+                r.archive(),
+                newUpload,
+                stillNeedsAttention,
+                stillNeedsRobot,
+                retryWhen,
+                stillNeedsAttention ? r.errorSummary() : "",
+                (zipFileName != null && !zipFileName.isBlank()) ? zipFileName : r.zipFileName(),
+                r.dismissed(),
+                r.matchLabel(),
+                r.note(),
+                r.linkedVideoPath(),
+                r.mentorConfirmed(),
+                r.mentorConfirmedAtEpochMs(),
+                r.mentorConfirmedNote())));
+  }
+
   private RunReceipt copyWith(
       RunReceipt r, String matchLabel, String note, String linkedVideoPath, boolean dismissed) {
     return new RunReceipt(
@@ -425,7 +648,10 @@ public final class RunReceiptStore {
         dismissed,
         matchLabel,
         note,
-        linkedVideoPath);
+        linkedVideoPath,
+        r.mentorConfirmed(),
+        r.mentorConfirmedAtEpochMs(),
+        r.mentorConfirmedNote());
   }
 
   private Path resolveReceiptFile(String receiptId) {
@@ -550,7 +776,10 @@ public final class RunReceiptStore {
               "true".equalsIgnoreCase(FluxJson.optionalString(m, "dismissed", "false")),
               FluxJson.optionalString(m, "matchLabel", ""),
               FluxJson.optionalString(m, "note", ""),
-              FluxJson.optionalString(m, "linkedVideoPath", "")));
+              FluxJson.optionalString(m, "linkedVideoPath", ""),
+              "true".equalsIgnoreCase(FluxJson.optionalString(m, "mentorConfirmed", "false")),
+              FluxJson.optionalLong(m, "mentorConfirmedAtEpochMs", 0L),
+              FluxJson.optionalString(m, "mentorConfirmedNote", "")));
     } catch (IOException | IllegalArgumentException ex) {
       return Optional.empty();
     }
@@ -588,7 +817,12 @@ public final class RunReceiptStore {
     sb.append("  \"dismissed\": ").append(r.dismissed()).append(",\n");
     field(sb, "matchLabel", r.matchLabel(), true);
     field(sb, "note", r.note(), true);
-    field(sb, "linkedVideoPath", r.linkedVideoPath(), false);
+    field(sb, "linkedVideoPath", r.linkedVideoPath(), true);
+    sb.append("  \"mentorConfirmed\": ").append(r.mentorConfirmed()).append(",\n");
+    sb.append("  \"mentorConfirmedAtEpochMs\": ")
+        .append(r.mentorConfirmedAtEpochMs())
+        .append(",\n");
+    field(sb, "mentorConfirmedNote", r.mentorConfirmedNote(), false);
     sb.append("}\n");
     return sb.toString();
   }
@@ -647,6 +881,10 @@ public final class RunReceiptStore {
       this.kind = kind;
       this.robotId = robotId;
       this.createdAtEpochMs = createdAtEpochMs;
+    }
+
+    public String receiptId() {
+      return receiptId;
     }
 
     public ReceiptDraft robot(String robotId, String preset) {

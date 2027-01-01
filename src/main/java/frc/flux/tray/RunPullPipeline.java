@@ -48,6 +48,7 @@ public final class RunPullPipeline {
   public static final String DEFAULT_HUB_DIR_NAME = "FLUX-10413-Hub";
   public static final String DEFAULT_LOGS_SUBDIR_NAME = "logs";
   public static final String PENDING_AUDIO_SPOOL_DIR_NAME = "pending-audio";
+  public static final String LOGS_OUTBOX_DIR_NAME = "logs-outbox";
   public static final String PENDING_FMS_DIR_NAME = FmsPitSync.PENDING_FMS_DIR_NAME;
   public static final String SYNCED_LEDGER_FILE_NAME = SyncedLedger.LEDGER_FILE_NAME;
 
@@ -65,6 +66,32 @@ public final class RunPullPipeline {
   /** Outcome of a pit-side FMS sync pass, including any runs left pending for retry. */
   public record FmsSyncResult(
       List<CompletedRunBundle> synced, int remainingPending, List<String> skippedReasons) {}
+
+  /** Outcome of a pre-mutation backup before routine setup/initialization writes. */
+  public enum PreMutationBackupStatus {
+    NO_PENDING_LOGS("No pending logs"),
+    SAVED_LOCALLY("Saved locally"),
+    COPIED_TO_TEAM_FOLDER("Copied to team folder");
+
+    private final String label;
+
+    PreMutationBackupStatus(String label) {
+      this.label = label;
+    }
+
+    public String label() {
+      return label;
+    }
+  }
+
+  public record PreMutationBackupResult(
+      PreMutationBackupStatus status,
+      CompletedRunBundle bundle,
+      boolean savedToOutbox,
+      String message) {}
+
+  /** Outcome of flushing verified local-outbox log archives into the team logs folder. */
+  public record OutboxFlushResult(int copiedCount, int remainingCount, List<String> notes) {}
 
   public record PullOptions(
       String runId,
@@ -92,7 +119,9 @@ public final class RunPullPipeline {
   private final Path stateDir;
   private final SyncedLedger ledger;
   private final Path pendingAudioSpoolDir;
+  private final Path logsOutboxDir;
   private final Path pendingFmsDir;
+  private final Object outboxLock = new Object();
   private final RobotSafetyLockout lockout;
   private final MultiMicAudioRecorder audioRecorder;
   private final LongSupplier clockMs;
@@ -114,6 +143,7 @@ public final class RunPullPipeline {
     this.notifications = notifications != null ? notifications : (lvl, title, msg) -> {};
     this.ledger = new SyncedLedger(stateDir.resolve(SYNCED_LEDGER_FILE_NAME), this.notifications);
     this.pendingAudioSpoolDir = stateDir.resolve(PENDING_AUDIO_SPOOL_DIR_NAME);
+    this.logsOutboxDir = stateDir.resolve(LOGS_OUTBOX_DIR_NAME);
     this.pendingFmsDir = stateDir.resolve(PENDING_FMS_DIR_NAME);
     this.lockout = Objects.requireNonNull(lockout, "lockout must not be null");
     this.audioRecorder = Objects.requireNonNull(audioRecorder, "audioRecorder must not be null");
@@ -134,6 +164,10 @@ public final class RunPullPipeline {
 
   public Path pendingAudioSpoolDir() {
     return pendingAudioSpoolDir;
+  }
+
+  public Path logsOutboxDir() {
+    return logsOutboxDir;
   }
 
   public Path pendingFmsDir() {
@@ -174,6 +208,56 @@ public final class RunPullPipeline {
 
   public CompletedRunBundle pullRun(
       PullOptions options, RobotFileOps robot, String receiptKind, String attemptId)
+      throws IOException {
+    return pullRunInternal(options, robot, receiptKind, attemptId, false, false, null);
+  }
+
+  /**
+   * Shared pre-mutation backup used by both guided setup and CLI bootstrap: writes a verified ZIP
+   * to the team logs folder (strictly outside {@code code/}), or falls back to the durable local
+   * outbox under {@code <stateDir>/logs-outbox/} when the team folder is offline/unmounted. Throws
+   * {@link IOException} if listing fails, the destination is inside {@code code/}, the ZIP cannot
+   * be read back, or no writable destination exists.
+   */
+  public PreMutationBackupResult pullPreMutationLogs(
+      PullOptions options,
+      RobotFileOps robot,
+      String receiptKind,
+      String attemptId,
+      Path forbiddenCodeDir,
+      boolean preferOutboxOnly)
+      throws IOException {
+    CompletedRunBundle bundle =
+        pullRunInternal(
+            options, robot, receiptKind, attemptId, true, preferOutboxOnly, forbiddenCodeDir);
+    if (bundle == null || bundle.zipArchive() == null) {
+      return new PreMutationBackupResult(
+          PreMutationBackupStatus.NO_PENDING_LOGS, null, false, "No pending logs.");
+    }
+    boolean outbox = "QUEUED_LOCAL_OUTBOX".equals(bundle.syncStatus());
+    String name = bundle.zipArchive().getFileName().toString();
+    if (outbox) {
+      return new PreMutationBackupResult(
+          PreMutationBackupStatus.SAVED_LOCALLY,
+          bundle,
+          true,
+          "Saved locally (" + name + "; queued for team folder, not yet mentor confirmed).");
+    }
+    return new PreMutationBackupResult(
+        PreMutationBackupStatus.COPIED_TO_TEAM_FOLDER,
+        bundle,
+        false,
+        "Saved locally and copied to team folder (" + name + "; not yet mentor confirmed).");
+  }
+
+  private CompletedRunBundle pullRunInternal(
+      PullOptions options,
+      RobotFileOps robot,
+      String receiptKind,
+      String attemptId,
+      boolean allowOutboxFallback,
+      boolean preferOutboxOnly,
+      Path forbiddenCodeDir)
       throws IOException {
     Objects.requireNonNull(options, "options must not be null");
     Objects.requireNonNull(robot, "robot must not be null");
@@ -234,6 +318,17 @@ public final class RunPullPipeline {
               draft.robotLogs(
                   RunReceiptStore.ArtifactState.MISSING,
                   landed + " of " + toDownload.size() + " robot file(s) downloaded");
+            }
+          }
+          if (allowOutboxFallback) {
+            int landed = countLandedRemoteFiles(toDownload, runStageDir);
+            if (landed != toDownload.size()) {
+              throw new IOException(
+                  "Downloaded only "
+                      + landed
+                      + " of "
+                      + toDownload.size()
+                      + " pending robot log file(s).");
             }
           }
         } catch (IOException | RuntimeException dlEx) {
@@ -315,7 +410,14 @@ public final class RunPullPipeline {
           options.outputDir() != null
               ? options.outputDir()
               : hubRootDir.resolve(DEFAULT_LOGS_SUBDIR_NAME);
-      Files.createDirectories(targetDir);
+      Path effectiveCodeGuard =
+          forbiddenCodeDir != null ? forbiddenCodeDir : hubRootDir.resolve("code");
+      if (allowOutboxFallback
+          && !preferOutboxOnly
+          && LocalFileSupport.isInsideDirectory(targetDir, effectiveCodeGuard)) {
+        throw new IOException(
+            "Backup destination must stay outside the code/ deploy inbox: " + targetDir);
+      }
       boolean hasCustomZip =
           options.customZipFileName() != null && !options.customZipFileName().isBlank();
       String zipName =
@@ -328,32 +430,100 @@ public final class RunPullPipeline {
       List<String> writtenEntries = writeDirectoryToZip(runStageDir, tempZip);
       String expectedSha = LocalFileSupport.sha256Hex(tempZip);
       Path finalZip = null;
-      try {
-        finalZip = publishCompletedZip(tempZip, targetDir, zipName, hasCustomZip);
-        zipVerifier.verify(finalZip, expectedSha, writtenEntries);
-      } catch (IOException | RuntimeException pubEx) {
-        if (finalZip != null) {
-          try {
-            Files.deleteIfExists(finalZip);
-          } catch (IOException delEx) {
-            pubEx.addSuppressed(delEx);
+      boolean savedToOutbox = false;
+      boolean teamDirAvailable =
+          !preferOutboxOnly
+              && (!allowOutboxFallback
+                  || (!Files.isRegularFile(targetDir)
+                      && (Files.isDirectory(targetDir)
+                          || (targetDir.getParent() != null
+                              && Files.isDirectory(targetDir.getParent())))));
+      IOException teamPublishError = null;
+      if (teamDirAvailable) {
+        try {
+          Files.createDirectories(targetDir);
+          finalZip = publishCompletedZip(tempZip, targetDir, zipName, hasCustomZip);
+          zipVerifier.verify(finalZip, expectedSha, writtenEntries);
+        } catch (IOException | RuntimeException pubEx) {
+          if (finalZip != null) {
+            try {
+              Files.deleteIfExists(finalZip);
+            } catch (IOException delEx) {
+              pubEx.addSuppressed(delEx);
+            }
+            finalZip = null;
           }
+          if (!allowOutboxFallback) {
+            if (draft != null) {
+              draft.archive(RunReceiptStore.ArtifactState.FAILED, pubEx.getMessage(), zipName);
+              draft.upload(RunReceiptStore.ArtifactState.FAILED, "Not copied to team folder");
+            }
+            throw pubEx;
+          }
+          teamPublishError =
+              pubEx instanceof IOException io ? io : new IOException(pubEx.getMessage(), pubEx);
         }
-        if (draft != null) {
-          draft.archive(RunReceiptStore.ArtifactState.FAILED, pubEx.getMessage(), zipName);
-          draft.upload(RunReceiptStore.ArtifactState.FAILED, "Not verified in team folder");
+      }
+      if (finalZip == null) {
+        if (!allowOutboxFallback) {
+          throw new IOException("No writable log backup destination: " + targetDir);
         }
-        throw pubEx;
+        try {
+          if (Files.isRegularFile(logsOutboxDir)) {
+            throw new IOException("Local outbox path is blocked by a file: " + logsOutboxDir);
+          }
+          if (!Files.isRegularFile(tempZip)) {
+            writeDirectoryToZip(runStageDir, tempZip);
+            expectedSha = LocalFileSupport.sha256Hex(tempZip);
+          }
+          Files.createDirectories(logsOutboxDir);
+          finalZip = publishCompletedZip(tempZip, logsOutboxDir, zipName, false);
+          zipVerifier.verify(finalZip, expectedSha, writtenEntries);
+          writeOutboxMetaQuietly(
+              finalZip,
+              expectedSha,
+              draft != null ? draft.receiptId() : "",
+              options.runId(),
+              attemptId != null ? attemptId : "",
+              options.nowMs());
+          savedToOutbox = true;
+        } catch (IOException | RuntimeException outboxEx) {
+          if (finalZip != null) {
+            try {
+              Files.deleteIfExists(finalZip);
+            } catch (IOException delEx) {
+              outboxEx.addSuppressed(delEx);
+            }
+          }
+          if (teamPublishError != null) {
+            outboxEx.addSuppressed(teamPublishError);
+          }
+          if (draft != null) {
+            draft.archive(RunReceiptStore.ArtifactState.FAILED, outboxEx.getMessage(), zipName);
+            draft.upload(RunReceiptStore.ArtifactState.FAILED, "No writable backup destination");
+          }
+          throw outboxEx;
+        }
       }
 
       if (draft != null) {
-        draft.archive(
-            RunReceiptStore.ArtifactState.VERIFIED,
-            writtenEntries.size() + " entry ZIP verified",
-            finalZip.getFileName().toString());
-        draft.upload(
-            RunReceiptStore.ArtifactState.VERIFIED,
-            "Verified in team folder (Drive syncs when online)");
+        if (savedToOutbox) {
+          draft.archive(
+              RunReceiptStore.ArtifactState.VERIFIED,
+              "Saved locally in outbox (" + writtenEntries.size() + " entry ZIP verified)",
+              finalZip.getFileName().toString());
+          draft.upload(
+              RunReceiptStore.ArtifactState.PENDING,
+              "Queued — team folder unavailable; will copy on reconnect");
+        } else {
+          draft.archive(
+              RunReceiptStore.ArtifactState.VERIFIED,
+              writtenEntries.size() + " entry ZIP verified",
+              finalZip.getFileName().toString());
+          draft.upload(
+              RunReceiptStore.ArtifactState.VERIFIED,
+              "Copied to team folder (SHA-256 matched locally; not yet mentor confirmed)");
+        }
         draft.commitSuccess();
         receiptCommitted = true;
       }
@@ -374,7 +544,12 @@ public final class RunPullPipeline {
       }
 
       return new CompletedRunBundle(
-          options.runId(), null, finalZip, "COMPLETE", snapshot, decisions);
+          options.runId(),
+          null,
+          finalZip,
+          savedToOutbox ? "QUEUED_LOCAL_OUTBOX" : "COMPLETE",
+          snapshot,
+          decisions);
     } catch (IOException | RuntimeException ex) {
       if (draft != null && !receiptCommitted) {
         draft.commitFailure(ex.getMessage(), false);
@@ -382,6 +557,187 @@ public final class RunPullPipeline {
       throw ex;
     } finally {
       deleteRecursivelyQuietly(tempStageRoot);
+    }
+  }
+
+  /**
+   * Copies verified ZIP archives saved in {@link #logsOutboxDir()} into {@code targetLogsDir} once
+   * the team folder is reachable, skipping duplicates whose SHA-256 already matches on disk.
+   */
+  public OutboxFlushResult flushPendingLogsOutbox(Path targetLogsDir, Path forbiddenCodeDir) {
+    synchronized (outboxLock) {
+      if (targetLogsDir == null) {
+        return new OutboxFlushResult(
+            0, countOutboxZips(), List.of("No team logs folder configured."));
+      }
+      Path codeGuard = forbiddenCodeDir != null ? forbiddenCodeDir : hubRootDir.resolve("code");
+      if (LocalFileSupport.isInsideDirectory(targetLogsDir, codeGuard)) {
+        return new OutboxFlushResult(
+            0,
+            countOutboxZips(),
+            List.of("Refused to flush logs inside code/ deploy inbox: " + targetLogsDir));
+      }
+      if (!Files.isDirectory(logsOutboxDir)) {
+        return new OutboxFlushResult(0, 0, List.of());
+      }
+      List<Path> zips;
+      try (Stream<Path> s = Files.list(logsOutboxDir)) {
+        zips =
+            s.filter(Files::isRegularFile)
+                .filter(p -> {
+                  String n = p.getFileName().toString();
+                  return n.endsWith(".zip") && !n.startsWith(".");
+                })
+                .sorted(Comparator.comparing(p -> p.getFileName().toString()))
+                .toList();
+      } catch (IOException ex) {
+        return new OutboxFlushResult(0, 0, List.of("Could not list outbox: " + ex.getMessage()));
+      }
+      if (zips.isEmpty()) {
+        return new OutboxFlushResult(0, 0, List.of());
+      }
+      boolean available =
+          !Files.isRegularFile(targetLogsDir)
+              && (Files.isDirectory(targetLogsDir)
+                  || (targetLogsDir.getParent() != null
+                      && Files.isDirectory(targetLogsDir.getParent())));
+      if (!available) {
+        return new OutboxFlushResult(
+            0,
+            zips.size(),
+            List.of("Team folder unavailable; " + zips.size() + " archive(s) queued."));
+      }
+      int copied = 0;
+      int remaining = 0;
+      List<String> notes = new ArrayList<>();
+      for (Path zip : zips) {
+        String name = zip.getFileName().toString();
+        Path metaFile = zip.resolveSibling(name + ".meta.json");
+        String metaSha = "";
+        String receiptId = "";
+        if (Files.isRegularFile(metaFile)) {
+          try {
+            Map<String, String> m =
+                FluxJson.parseFlatObject(Files.readString(metaFile, StandardCharsets.UTF_8));
+            metaSha = FluxJson.optionalString(m, "sha256", "");
+            receiptId = FluxJson.optionalString(m, "receiptId", "");
+          } catch (IOException | IllegalArgumentException ignored) {
+          }
+        }
+        try {
+          String expectedSha = !metaSha.isBlank() ? metaSha : LocalFileSupport.sha256Hex(zip);
+          zipVerifier.verify(zip, expectedSha, null);
+          Files.createDirectories(targetLogsDir);
+          Path existingDest = targetLogsDir.resolve(name);
+          String publishedName = name;
+          boolean alreadyPresent = false;
+          if (Files.isRegularFile(existingDest)) {
+            try {
+              zipVerifier.verify(existingDest, expectedSha, null);
+              alreadyPresent = true;
+            } catch (IOException ignored) {
+              alreadyPresent = false;
+            }
+          }
+          if (!alreadyPresent) {
+            Path tmpCopy = logsOutboxDir.resolve(".flush-" + UUID.randomUUID() + ".zip.tmp");
+            Path published = null;
+            try {
+              Files.copy(zip, tmpCopy, StandardCopyOption.REPLACE_EXISTING);
+              published = publishCompletedZip(tmpCopy, targetLogsDir, name, false);
+              zipVerifier.verify(published, expectedSha, null);
+              publishedName = published.getFileName().toString();
+            } catch (IOException | RuntimeException ex) {
+              if (published != null) {
+                try {
+                  Files.deleteIfExists(published);
+                } catch (IOException delEx) {
+                  ex.addSuppressed(delEx);
+                }
+              }
+              throw ex;
+            } finally {
+              try {
+                Files.deleteIfExists(tmpCopy);
+              } catch (IOException ignored) {
+              }
+            }
+          }
+          Files.deleteIfExists(zip);
+          Files.deleteIfExists(metaFile);
+          RunReceiptStore rStore = this.receiptStore;
+          if (rStore != null && !receiptId.isBlank()) {
+            rStore.markCopiedToTeamFolder(
+                receiptId,
+                publishedName,
+                "Copied to team folder (SHA-256 matched locally; not yet mentor confirmed)");
+          }
+          copied++;
+          notes.add(
+              alreadyPresent
+                  ? publishedName + " already present in team folder (duplicate skipped)."
+                  : "Copied " + publishedName + " to team folder (not yet mentor confirmed).");
+        } catch (IOException | RuntimeException ex) {
+          remaining++;
+          notes.add("Deferred " + name + ": " + ex.getMessage());
+        }
+      }
+      return new OutboxFlushResult(copied, remaining, List.copyOf(notes));
+    }
+  }
+
+  public boolean hasPendingLogsOutbox() {
+    return countOutboxZips() > 0;
+  }
+
+  private int countOutboxZips() {
+    if (!Files.isDirectory(logsOutboxDir)) {
+      return 0;
+    }
+    try (Stream<Path> s = Files.list(logsOutboxDir)) {
+      return (int)
+          s.filter(Files::isRegularFile)
+              .filter(p -> {
+                String n = p.getFileName().toString();
+                return n.endsWith(".zip") && !n.startsWith(".");
+              })
+              .count();
+    } catch (IOException ex) {
+      return 0;
+    }
+  }
+
+  private static void writeOutboxMetaQuietly(
+      Path zipFile,
+      String sha256,
+      String receiptId,
+      String runId,
+      String attemptId,
+      long createdAtEpochMs) {
+    try {
+      String json =
+          "{\n"
+              + "  \"zipFileName\": "
+              + FluxJson.quote(zipFile.getFileName().toString())
+              + ",\n"
+              + "  \"sha256\": "
+              + FluxJson.quote(sha256)
+              + ",\n"
+              + "  \"receiptId\": "
+              + FluxJson.quote(receiptId != null ? receiptId : "")
+              + ",\n"
+              + "  \"runId\": "
+              + FluxJson.quote(runId != null ? runId : "")
+              + ",\n"
+              + "  \"attemptId\": "
+              + FluxJson.quote(attemptId != null ? attemptId : "")
+              + ",\n"
+              + "  \"createdAtEpochMs\": "
+              + createdAtEpochMs
+              + "\n}\n";
+      LocalFileSupport.writeStringAtomic(
+          zipFile.resolveSibling(zipFile.getFileName().toString() + ".meta.json"), json, true);
+    } catch (IOException ignored) {
     }
   }
 
@@ -436,7 +792,7 @@ public final class RunPullPipeline {
                       RunReceiptStore.ArtifactState.VERIFIED, "ZIP verified"),
                   new RunReceiptStore.ArtifactStatus(
                       RunReceiptStore.ArtifactState.VERIFIED,
-                      "Verified in team folder (Drive syncs when online)"),
+                      "Copied to team folder (SHA-256 matched locally; not yet mentor confirmed)"),
                   false,
                   false,
                   "No retry needed.",
@@ -609,6 +965,9 @@ public final class RunPullPipeline {
       }
 
       Path existingZip = resolveSafeExistingZip(targetDir, zipName);
+      if (existingZip == null) {
+        existingZip = resolveSafeExistingZip(logsOutboxDir, zipName);
+      }
       if (addedFiles) {
         Path mergedDir = Files.createDirectories(tempStageRoot.resolve("merged"));
         String rootFolder =
@@ -685,7 +1044,7 @@ public final class RunPullPipeline {
         upload =
             new RunReceiptStore.ArtifactStatus(
                 RunReceiptStore.ArtifactState.VERIFIED,
-                "Verified in team folder (Drive syncs when online)");
+                "Copied to team folder (SHA-256 matched locally; not yet mentor confirmed)");
         if (!newlySynced.isEmpty()) {
           ledger.recordSynced(newlySynced);
         }
@@ -698,7 +1057,7 @@ public final class RunPullPipeline {
             upload =
                 new RunReceiptStore.ArtifactStatus(
                     RunReceiptStore.ArtifactState.VERIFIED,
-                    "Verified in team folder (Drive syncs when online)");
+                    "Copied to team folder (SHA-256 matched locally; not yet mentor confirmed)");
             recovered.add("upload");
           }
         }
@@ -1702,7 +2061,7 @@ public final class RunPullPipeline {
                 zipPath.getFileName().toString())
             .upload(
                 RunReceiptStore.ArtifactState.VERIFIED,
-                "Verified in team folder (Drive syncs when online)");
+                "Copied to team folder (SHA-256 matched locally; not yet mentor confirmed)");
     recordAudioReceipt(draft, pending.runDir());
     draft.commitSuccess();
   }

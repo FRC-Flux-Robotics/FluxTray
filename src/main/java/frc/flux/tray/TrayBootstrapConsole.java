@@ -20,6 +20,7 @@ final class TrayBootstrapConsole {
 
   private static final Pattern SAFE_HOST_PATTERN = Pattern.compile("^[A-Za-z0-9][A-Za-z0-9._:-]*$");
   static final String LAPTOP_CHECK_LAUNCHER_NAME = "check-laptop.cmd";
+  static final String DRIVE_ENTRY_LAUNCHER_NAME = "Start-Practice.cmd";
 
   private TrayBootstrapConsole() {}
 
@@ -58,6 +59,36 @@ final class TrayBootstrapConsole {
       Path stateDir,
       boolean identityOnly,
       boolean allowSerialReplacement) {
+    return buildBootstrapArgs(
+        jarPath,
+        robotId,
+        host,
+        platform,
+        stablePackageZip,
+        stateDir,
+        null,
+        null,
+        null,
+        null,
+        null,
+        identityOnly,
+        allowSerialReplacement);
+  }
+
+  static List<String> buildBootstrapArgs(
+      Path jarPath,
+      String robotId,
+      String host,
+      String platform,
+      Path stablePackageZip,
+      Path stateDir,
+      Path hubDir,
+      Path logsDir,
+      Path dsLogDir,
+      String expectedSerial,
+      String attemptId,
+      boolean identityOnly,
+      boolean allowSerialReplacement) {
     Objects.requireNonNull(jarPath, "jarPath must not be null");
     String normalizedId = RobotBootstrapper.normalizeAndValidateRobotId(robotId);
     List<String> args = new ArrayList<>();
@@ -83,9 +114,37 @@ final class TrayBootstrapConsole {
     if (allowSerialReplacement) {
       args.add("--allow-serial-replacement");
     }
+    if (expectedSerial != null && !expectedSerial.isBlank()) {
+      String normSerial = RobotSetupStateStore.normalizeHardwareSerial(expectedSerial);
+      if (!normSerial.matches("^[0-9A-F]{4,32}$")) {
+        throw new IllegalArgumentException(
+            "Invalid expected hardware serial: '" + expectedSerial + "'");
+      }
+      args.add("--expected-serial");
+      args.add(normSerial);
+    }
     if (stateDir != null && !stateDir.toString().isBlank()) {
       args.add("--state-dir");
       args.add(stateDir.toAbsolutePath().toString());
+    }
+    if (hubDir != null && !hubDir.toString().isBlank()) {
+      args.add("--hub");
+      args.add(hubDir.toAbsolutePath().toString());
+    }
+    if (logsDir != null && !logsDir.toString().isBlank()) {
+      args.add("--logs-dir");
+      args.add(logsDir.toAbsolutePath().toString());
+    }
+    if (dsLogDir != null && !dsLogDir.toString().isBlank()) {
+      args.add("--ds-logs");
+      args.add(dsLogDir.toAbsolutePath().toString());
+    }
+    if (attemptId != null && !attemptId.isBlank()) {
+      if (!AttemptJournal.isSafeAttemptId(attemptId)) {
+        throw new IllegalArgumentException("Invalid attempt ID: '" + attemptId + "'");
+      }
+      args.add("--attempt-id");
+      args.add(attemptId.trim());
     }
     return List.copyOf(args);
   }
@@ -123,6 +182,38 @@ final class TrayBootstrapConsole {
       Path stateDir,
       boolean identityOnly,
       boolean allowSerialReplacement) {
+    return formatDisplayCommand(
+        javaExe,
+        jarPath,
+        robotId,
+        host,
+        platform,
+        stablePackageZip,
+        stateDir,
+        null,
+        null,
+        null,
+        null,
+        null,
+        identityOnly,
+        allowSerialReplacement);
+  }
+
+  static String formatDisplayCommand(
+      Path javaExe,
+      Path jarPath,
+      String robotId,
+      String host,
+      String platform,
+      Path stablePackageZip,
+      Path stateDir,
+      Path hubDir,
+      Path logsDir,
+      Path dsLogDir,
+      String expectedSerial,
+      String attemptId,
+      boolean identityOnly,
+      boolean allowSerialReplacement) {
     List<String> args =
         buildBootstrapArgs(
             jarPath,
@@ -131,6 +222,11 @@ final class TrayBootstrapConsole {
             platform,
             stablePackageZip,
             stateDir,
+            hubDir,
+            logsDir,
+            dsLogDir,
+            expectedSerial,
+            attemptId,
             identityOnly,
             allowSerialReplacement);
     StringBuilder sb = new StringBuilder();
@@ -199,6 +295,37 @@ final class TrayBootstrapConsole {
       boolean identityOnly,
       boolean allowSerialReplacement)
       throws IOException {
+    return launchInWindowsConsole(
+        jarPath,
+        robotId,
+        host,
+        platform,
+        stablePackageZip,
+        stateDir,
+        null,
+        null,
+        null,
+        null,
+        null,
+        identityOnly,
+        allowSerialReplacement);
+  }
+
+  static Process launchInWindowsConsole(
+      Path jarPath,
+      String robotId,
+      String host,
+      String platform,
+      Path stablePackageZip,
+      Path stateDir,
+      Path hubDir,
+      Path logsDir,
+      Path dsLogDir,
+      String expectedSerial,
+      String attemptId,
+      boolean identityOnly,
+      boolean allowSerialReplacement)
+      throws IOException {
     if (!isWindows()) {
       throw new UnsupportedOperationException("Visible console launch is only wired for Windows.");
     }
@@ -214,6 +341,11 @@ final class TrayBootstrapConsole {
             platform,
             stablePackageZip,
             stateDir,
+            hubDir,
+            logsDir,
+            dsLogDir,
+            expectedSerial,
+            attemptId,
             identityOnly,
             allowSerialReplacement);
     Path tempDir = Files.createTempDirectory("fluxtray-init-");
@@ -246,12 +378,14 @@ final class TrayBootstrapConsole {
     if (runningJarPath != null && runningJarPath.getParent() != null) {
       Path jarDir = runningJarPath.toAbsolutePath().getParent();
       candidates.add(jarDir.resolve(LAPTOP_CHECK_LAUNCHER_NAME));
+      candidates.add(jarDir.resolve(DRIVE_ENTRY_LAUNCHER_NAME));
       if (jarDir.getParent() != null) {
         candidates.add(jarDir.getParent().resolve("scripts").resolve(LAPTOP_CHECK_LAUNCHER_NAME));
       }
     }
     candidates.add(Path.of("scripts", LAPTOP_CHECK_LAUNCHER_NAME));
     if (hubDir != null) {
+      candidates.add(hubDir.resolve(DRIVE_ENTRY_LAUNCHER_NAME));
       candidates.add(hubDir.resolve(LAPTOP_CHECK_LAUNCHER_NAME));
     }
     for (Path cand : candidates) {

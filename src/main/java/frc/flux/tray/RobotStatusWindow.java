@@ -87,6 +87,7 @@ final class RobotStatusWindow {
   private final JButton attachNoteBtn = new JButton(TrayLabels.BTN_ATTACH_NOTE);
   private final JButton linkVideoBtn = new JButton(TrayLabels.BTN_LINK_VIDEO);
   private final JButton retryReceiptBtn = new JButton(TrayLabels.BTN_RETRY_MISSING);
+  private final JButton confirmMentorBtn = new JButton(TrayLabels.BTN_CONFIRM_MENTOR);
   private final JButton dismissReceiptBtn = new JButton(TrayLabels.BTN_DISMISS_ALERT);
   private final JButton dismissAlertsBtn = new JButton(TrayLabels.BTN_DISMISS_ALERTS);
   private volatile StagedChange currentStaged = null;
@@ -226,6 +227,7 @@ final class RobotStatusWindow {
     attachNoteBtn.setEnabled(false);
     linkVideoBtn.setEnabled(false);
     retryReceiptBtn.setEnabled(false);
+    confirmMentorBtn.setEnabled(false);
     dismissReceiptBtn.setEnabled(false);
     openArchiveBtn.addActionListener(e -> openSelectedArchive());
     attachNoteBtn.addActionListener(e -> promptAttachNote());
@@ -243,10 +245,12 @@ final class RobotStatusWindow {
         refreshNow(System.currentTimeMillis());
       }
     });
+    confirmMentorBtn.addActionListener(e -> promptConfirmMentor());
     receiptBtns.add(openArchiveBtn);
     receiptBtns.add(attachNoteBtn);
     receiptBtns.add(linkVideoBtn);
     receiptBtns.add(retryReceiptBtn);
+    receiptBtns.add(confirmMentorBtn);
     receiptBtns.add(dismissReceiptBtn);
     receiptsPanel.add(receiptBtns, BorderLayout.SOUTH);
     tabs.addTab(TrayLabels.TAB_RUNS, receiptsPanel);
@@ -646,7 +650,7 @@ final class RobotStatusWindow {
             "Report "
                 + saved.incidentId()
                 + " — state: "
-                + saved.deliveryState()
+                + saved.deliveryState().displayLabel()
                 + "\n"
                 + saved.deliveryDetail(),
             "Problem Report Saved",
@@ -838,6 +842,7 @@ final class RobotStatusWindow {
       attachNoteBtn.setEnabled(false);
       linkVideoBtn.setEnabled(false);
       retryReceiptBtn.setEnabled(false);
+      confirmMentorBtn.setEnabled(false);
       dismissReceiptBtn.setEnabled(false);
       return;
     }
@@ -846,6 +851,8 @@ final class RobotStatusWindow {
     attachNoteBtn.setEnabled(true);
     linkVideoBtn.setEnabled(true);
     retryReceiptBtn.setEnabled(sel.hasRetryableMissing());
+    confirmMentorBtn.setEnabled(
+        sel.evidenceState() == RunReceiptStore.EvidenceState.COPIED_TO_TEAM_FOLDER);
     dismissReceiptBtn.setEnabled(sel.needsAttention() && !sel.dismissed());
   }
 
@@ -868,6 +875,28 @@ final class RobotStatusWindow {
     } catch (Exception ignored) {
     }
     TrayDialogs.showCopyableText("Run Archive", zip.get().toAbsolutePath().toString());
+  }
+
+  private void promptConfirmMentor() {
+    RunReceipt sel = selectedRun();
+    if (sel == null) {
+      return;
+    }
+    Object res =
+        JOptionPane.showInputDialog(
+            frame,
+            "Only confirm after a mentor on another device opened "
+                + (sel.zipFileName().isBlank() ? sel.runId() : sel.zipFileName())
+                + ".\nOptional note (e.g. mentor name / date):",
+            "Confirm Mentor Received",
+            JOptionPane.PLAIN_MESSAGE,
+            null,
+            null,
+            sel.mentorConfirmedNote());
+    if (res instanceof String text) {
+      controller.receiptStore().confirmMentorReceipt(sel.receiptId(), text);
+      refreshRunList();
+    }
   }
 
   private void promptAttachNote() {

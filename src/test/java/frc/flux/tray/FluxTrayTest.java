@@ -195,7 +195,8 @@ public final class FluxTrayTest {
               TrayLaptopUpdateTest::testTrayUx06SeparatedLaptopUpdatesStageVerifyAndRecover,
               TrayLabelsTest::testTrayUx11UiLabelsCatalogAndSingleSource,
               TraySetupAndLaptopTest::testUt05PlatformAndPostHeartbeatPrevStablePromotion,
-              TraySetupAndLaptopTest::testReview13FullInitializationAndDiagnostics);
+              TraySetupAndLaptopTest::testReview13FullInitializationAndDiagnostics,
+              TraySetupAndLaptopTest::testGetReadyRepairPlanGates);
       int ran = 0;
       for (RunnableTest suite : suites) {
         suite.run();

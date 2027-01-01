@@ -30,7 +30,10 @@ param(
   [string]$ShareReportPath = "",
   [string]$BundleDir = "",
   [switch]$SkipRobotCheck,
-  [switch]$OpenSetup
+  [switch]$OpenSetup,
+  [string]$AttemptId = "",
+  [string]$WizardStatusFile = "",
+  [int]$WizardAckTimeoutSec = 15
 )
 
 $ErrorActionPreference = "Stop"
@@ -42,6 +45,9 @@ $attemptSaved = $true
 $attemptFinished = $false
 $attemptResult = "IN_PROGRESS"
 $attemptExitCode = ""
+$attemptPhase = "start"
+$attemptNextAction = ""
+$attemptLastVerifiedChange = ""
 $attemptSummary = "Starting laptop check"
 $attemptStartedIso = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
 $attemptStartedMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
@@ -52,9 +58,37 @@ try {
 } catch {
   $attemptProcStartMs = [long]0
 }
-$attemptId = "{0}_LAPTOP_SETUP_{1}_{2}" -f (Get-Date).ToUniversalTime().ToString("yyyyMMdd-HHmmss-fff"), $PID, ([Guid]::NewGuid().ToString("N").Substring(0, 8))
+$attemptId = ""
+if (-not [string]::IsNullOrWhiteSpace($AttemptId)) {
+  $candId = $AttemptId.Trim()
+  if (($candId -match '^[A-Za-z0-9._-]{4,96}$') -and (-not $candId.Contains(".."))) {
+    $attemptId = $candId
+  }
+}
+if ([string]::IsNullOrEmpty($attemptId)) {
+  $attemptId = "{0}_LAPTOP_SETUP_{1}_{2}" -f (Get-Date).ToUniversalTime().ToString("yyyyMMdd-HHmmss-fff"), $PID, ([Guid]::NewGuid().ToString("N").Substring(0, 8))
+}
 $attemptsRoot = Join-Path $StateDir "attempts"
 $attemptDir = Join-Path $attemptsRoot $attemptId
+$existingEventsPath = Join-Path $attemptDir "events.log"
+if (Test-Path -LiteralPath $existingEventsPath -PathType Leaf) {
+  try {
+    foreach ($evLine in (Get-Content -LiteralPath $existingEventsPath -Encoding UTF8 -ErrorAction Stop)) {
+      if (-not [string]::IsNullOrWhiteSpace($evLine)) {
+        $attemptEvents.Add($evLine) | Out-Null
+      }
+    }
+  } catch { }
+}
+$lastVerifiedFile = Join-Path $attemptsRoot "last-verified-change.json"
+if (Test-Path -LiteralPath $lastVerifiedFile -PathType Leaf) {
+  try {
+    $lvRaw = Get-Content -LiteralPath $lastVerifiedFile -Raw -Encoding UTF8 -ErrorAction Stop
+    if ($lvRaw -match '"summary"\s*:\s*"((?:\\.|[^"\\])*)"') {
+      $attemptLastVerifiedChange = ConvertTo-SanitizedLine $Matches[1]
+    }
+  } catch { }
+}
 $attemptAltDir = if (-not [string]::IsNullOrWhiteSpace($env:TEMP)) { Join-Path $env:TEMP "FluxTray-Reports" } else { "" }
 $attemptAltDest = if (-not [string]::IsNullOrWhiteSpace($attemptAltDir)) { "$attemptAltDir (or a USB drive)" } else { "a removable USB drive" }
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -176,6 +210,7 @@ function Reconcile-InterruptedSetupAttempts {
   $nowIso = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
   $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
   Get-ChildItem -Path $attemptsRoot -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+    if ($_.Name -eq $attemptId) { return }
     $jsonPath = Join-Path $_.FullName "attempt.json"
     if (-not (Test-Path $jsonPath)) { return }
     try {
@@ -203,6 +238,9 @@ function Reconcile-InterruptedSetupAttempts {
       $updated = $raw -replace '"result"\s*:\s*"IN_PROGRESS"', '"result": "INTERRUPTED"'
       $updated = $updated -replace '"finishedAtEpochMs"\s*:\s*\d+', ('"finishedAtEpochMs": ' + $nowMs)
       $updated = $updated -replace '"exitCode"\s*:\s*"[^"]*"', '"exitCode": "INTERRUPTED"'
+      if ($updated -match '"nextAction"\s*:\s*"[^"]*"') {
+        $updated = $updated -replace '"nextAction"\s*:\s*"[^"]*"', '"nextAction": "Re-run Start Practice to inspect status before making changes."'
+      }
       Write-TextAtomic $jsonPath $updated
       $repPath = Join-Path $_.FullName "report.txt"
       $note = "`n$nowIso [PHASE] startup-recovery: Process ended before finishing; marked INTERRUPTED (never resumed).`nResult               : INTERRUPTED`n"
@@ -216,6 +254,9 @@ function Write-AttemptFiles([string]$NewEventLine) {
   $finMs = if ($attemptResult -eq "IN_PROGRESS") { [long]0 } else { $nowMs }
   $finIso = if ($attemptResult -eq "IN_PROGRESS") { "(still running)" } else { (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ") }
   $safeSummary = ConvertTo-SanitizedLine $attemptSummary
+  $safePhase = ConvertTo-SanitizedLine $attemptPhase
+  $safeNext = ConvertTo-SanitizedLine $attemptNextAction
+  $safeLastVer = ConvertTo-SanitizedLine $attemptLastVerifiedChange
   $json = @"
 {
   "attemptId": "$(Escape-JsonString $attemptId)",
@@ -233,7 +274,9 @@ function Write-AttemptFiles([string]$NewEventLine) {
   "appVersion": "setup-ct-laptop.ps1",
   "targetVersion": "",
   "observedVersion": "",
-  "lastVerifiedChange": "",
+  "lastPhase": "$(Escape-JsonString $safePhase)",
+  "lastVerifiedChange": "$(Escape-JsonString $safeLastVer)",
+  "nextAction": "$(Escape-JsonString $safeNext)",
   "exitCode": "$(Escape-JsonString $attemptExitCode)",
   "summary": "$(Escape-JsonString $safeSummary)"
 }
@@ -244,10 +287,13 @@ function Write-AttemptFiles([string]$NewEventLine) {
     "Attempt ID           : $attemptId",
     "Operation            : LAPTOP_SETUP",
     "Result               : $attemptResult",
+    "Phase                : $safePhase",
     "Started (UTC)        : $attemptStartedIso",
     "Finished (UTC)       : $finIso",
     "Intended Robot       : $RobotId",
+    "Last Verified Change : $safeLastVer",
     "Summary              : $safeSummary",
+    "Next Action          : $safeNext",
     "",
     "Timeline & Sanitized Output",
     "---------------------------"
@@ -271,6 +317,7 @@ function Record-AttemptPhase([string]$Phase, [string]$Detail) {
   $ts = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
   $line = "$ts [PHASE] $(ConvertTo-SanitizedLine $Phase): $(ConvertTo-SanitizedLine $Detail)"
   $attemptEvents.Add($line) | Out-Null
+  $script:attemptPhase = $Phase
   $script:attemptSummary = $Detail
   Write-AttemptFiles $line
 }
@@ -657,14 +704,14 @@ function Sync-PendingLaptopChecks([string]$HubDirPath, [string]$ResolvedLaptopId
     return [pscustomobject]@{ Status = "NONE"; Detail = "No pending laptop-check reports." }
   }
   if ([string]::IsNullOrWhiteSpace($HubDirPath) -or (-not (Test-Path -LiteralPath $HubDirPath))) {
-    return [pscustomobject]@{ Status = "QUEUED_OFFLINE"; Detail = "Drive Hub unavailable; $($pendingFiles.Count) file(s) queued in $PendingDirPath." }
+    return [pscustomobject]@{ Status = "QUEUED"; Detail = "Queued — Drive Hub unavailable; $($pendingFiles.Count) file(s) saved locally in $PendingDirPath." }
   }
   try {
     $hubFull = [System.IO.Path]::GetFullPath($HubDirPath).TrimEnd("\")
     $codeFull = [System.IO.Path]::GetFullPath((Join-Path $hubFull "code")).TrimEnd("\") + "\"
     $destDir = [System.IO.Path]::GetFullPath((Join-Path (Join-Path $hubFull "laptop-checks") $safeId))
     if (($destDir + "\").StartsWith($codeFull, [System.StringComparison]::OrdinalIgnoreCase)) {
-      return [pscustomobject]@{ Status = "WARN"; Detail = "Refused to write laptop-checks inside code/ inbox." }
+      return [pscustomobject]@{ Status = "QUEUED"; Detail = "Queued — Refused to write laptop-checks inside code/ inbox." }
     }
     New-Item -ItemType Directory -Force -Path $destDir | Out-Null
     $synced = 0
@@ -673,12 +720,12 @@ function Sync-PendingLaptopChecks([string]$HubDirPath, [string]$ResolvedLaptopId
       $destFile = Join-Path $destDir $f.Name
       $tmpDest = $destFile + "." + $PID + ".tmp"
       try {
-        $alreadyOk = (Test-Path -LiteralPath $destFile) -and ((Get-Item -LiteralPath $destFile -ErrorAction Stop).Length -eq $f.Length)
+        $alreadyOk = (Test-Path -LiteralPath $destFile) -and (Test-SameFileHash $f.FullName $destFile)
         if (-not $alreadyOk) {
           Copy-Item -LiteralPath $f.FullName -Destination $tmpDest -Force -ErrorAction Stop
           Move-Item -LiteralPath $tmpDest -Destination $destFile -Force -ErrorAction Stop
         }
-        if ((Test-Path -LiteralPath $destFile) -and ((Get-Item -LiteralPath $destFile -ErrorAction Stop).Length -eq $f.Length)) {
+        if ((Test-Path -LiteralPath $destFile) -and (Test-SameFileHash $f.FullName $destFile)) {
           Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
           $synced++
         } else {
@@ -694,12 +741,42 @@ function Sync-PendingLaptopChecks([string]$HubDirPath, [string]$ResolvedLaptopId
       }
     }
     if ($failed -eq 0) {
-      return [pscustomobject]@{ Status = "SYNCED"; Detail = "Synced $synced file(s) to laptop-checks\$safeId\." }
+      return [pscustomobject]@{ Status = "COPIED_TO_TEAM_FOLDER"; Detail = "Copied to team folder: laptop-checks\$safeId\ ($synced file(s); not yet mentor confirmed on another device)." }
     }
-    return [pscustomobject]@{ Status = "WARN"; Detail = "Synced $synced file(s) to laptop-checks\$safeId\; $failed file(s) remain queued." }
+    return [pscustomobject]@{ Status = "QUEUED"; Detail = "Queued — Copied $synced file(s) to laptop-checks\$safeId\; $failed file(s) remain queued locally." }
   } catch {
-    return [pscustomobject]@{ Status = "WARN"; Detail = "Could not sync to Drive ($($_.Exception.Message)); $($pendingFiles.Count) file(s) remain queued." }
+    return [pscustomobject]@{ Status = "QUEUED"; Detail = "Queued — Could not copy to Drive ($($_.Exception.Message)); $($pendingFiles.Count) file(s) remain queued locally." }
   }
+}
+
+function Wait-ForSetupWizardAck([string]$StateDirPath, [string]$RequestId, [int]$TimeoutSec) {
+  if ([string]::IsNullOrWhiteSpace($RequestId)) {
+    return [pscustomobject]@{ Matched = $false; Status = "FAILED"; Detail = "Missing wizard request ID." }
+  }
+  $ackPath = [System.IO.Path]::Combine($StateDirPath, "open-setup.ack")
+  $sec = [Math]::Max(0, $TimeoutSec)
+  $deadline = [DateTimeOffset]::UtcNow.AddSeconds($sec)
+  do {
+    if (Test-Path -LiteralPath $ackPath -PathType Leaf) {
+      try {
+        $kv = @{}
+        foreach ($line in (Get-Content -LiteralPath $ackPath -Encoding UTF8 -ErrorAction Stop)) {
+          $eq = $line.IndexOf("=")
+          if ($eq -gt 0) {
+            $kv[$line.Substring(0, $eq).Trim().ToUpperInvariant()] = $line.Substring($eq + 1).Trim()
+          }
+        }
+        if ($kv.ContainsKey("REQUEST_ID") -and $kv["REQUEST_ID"] -eq $RequestId) {
+          $st = if ($kv.ContainsKey("STATUS")) { $kv["STATUS"].ToUpperInvariant() } else { "UNKNOWN" }
+          $det = if ($kv.ContainsKey("DETAIL")) { $kv["DETAIL"] } else { "" }
+          return [pscustomobject]@{ Matched = $true; Status = $st; Detail = $det }
+        }
+      } catch { }
+    }
+    if ([DateTimeOffset]::UtcNow -ge $deadline) { break }
+    Start-Sleep -Milliseconds 250
+  } while ($true)
+  return [pscustomobject]@{ Matched = $false; Status = "TIMEOUT"; Detail = "Timed out after $sec s waiting for FluxTray wizard acknowledgement ($RequestId)." }
 }
 
 function Test-VerifiedBundle([string]$DirPath) {
@@ -823,11 +900,15 @@ function Parse-RobotStatusOutput([string]$RawText, [string]$ExpectedRobotId) {
   $obsStamp = if ($text -match '(?m)^Deploy Stamp\s*:\s*([^\r\n]+)') { $matches[1].Trim() } else { "UNKNOWN" }
   $obsPrev = if ($text -match '(?m)^prev_stable\.jar\s*:\s*(\S+)') { $matches[1].Trim() } else { "UNKNOWN" }
   $obsRunMeta = if ($text -match '(?m)^Run Metadata\s*:\s*([^\r\n]+)') { $matches[1].Trim() } else { "UNKNOWN" }
+  $obsEffectiveCfg = if ($text -match '(?m)^Effective Config\s*:\s*([^\r\n]+)') { $matches[1].Trim() } else { "UNKNOWN" }
+  $obsRecovery = if ($text -match '(?m)^Recovery Copy\s*:\s*([^\r\n]+)') { $matches[1].Trim() } else { "UNKNOWN" }
+  $obsCheckedAt = if ($text -match '(?m)^Checked At\s*:\s*([^\r\n]+)') { $matches[1].Trim() } else { "" }
+  $obsVerdict = if ($text -match '(?m)^Setup Verdict\s*:\s*([^\r\n]+)') { $matches[1].Trim() } else { "" }
   $obsErrRaw = if ($text -match '(?m)^Recent Log Errors\s*:\s*([^\r\n]+)') { $matches[1].Trim() } else { "UNKNOWN" }
   $obsErrCnt = if ($obsErrRaw -match '^(\d+)$') { [int]$matches[1] } else { -1 }
   $hasFwMismatch = $text -match 'FirmwareVersNotCompatible'
   $hasSerialMismatch = $obsSerialMatch.StartsWith("MISMATCH")
-  $summaryLine = "id=$obsId, serial=$obsSerial ($obsSerialMatch), hb=$obsHbLive, stamp=$obsStamp, runMeta=$obsRunMeta, prev_stable=$obsPrev, logErrors=$obsErrRaw; unchecked: battery, live config, all CAN firmware"
+  $summaryLine = "id=$obsId, serial=$obsSerial ($obsSerialMatch), hb=$obsHbLive, stamp=$obsStamp, runMeta=$obsRunMeta, cfg=$obsEffectiveCfg, recovery=$obsRecovery, logErrors=$obsErrRaw; unchecked: battery, live config, all CAN firmware"
   $issues = @()
   if ($obsId -eq "UNKNOWN" -or (-not [string]::Equals($obsId, $ExpectedRobotId, [System.StringComparison]::OrdinalIgnoreCase))) {
     $issues += "expected $ExpectedRobotId"
@@ -850,12 +931,25 @@ function Parse-RobotStatusOutput([string]$RawText, [string]$ExpectedRobotId) {
   }
   if ($obsStamp -eq "ABSENT" -or $obsStamp -eq "UNKNOWN") {
     $issues += "deploy stamp missing"
+  } elseif ($obsStamp -notmatch '\[STABLE\]') {
+    $issues += "deploy stamp is not STABLE ($obsStamp)"
   }
   if ($obsRunMeta.StartsWith("UNKNOWN")) {
     $issues += "robot run metadata unavailable ($obsRunMeta)"
+  } elseif ($obsRunMeta -match '(?:^|\s)robot=(\S+)') {
+    $metaRobot = $matches[1].Trim()
+    if ($metaRobot -eq "UNKNOWN" -or (-not [string]::Equals($metaRobot, $ExpectedRobotId, [System.StringComparison]::OrdinalIgnoreCase))) {
+      $issues += "run metadata robot mismatch ($metaRobot)"
+    }
   }
   if ($obsPrev -ne "PRESENT") {
     $issues += "prev_stable.jar $obsPrev"
+  }
+  if ($obsEffectiveCfg.StartsWith("UNKNOWN")) {
+    $issues += "effective config unavailable ($obsEffectiveCfg)"
+  }
+  if (-not $obsRecovery.StartsWith("READABLE")) {
+    $issues += "recovery copy $obsRecovery"
   }
   if ($hasFwMismatch) {
     $issues += "CAN firmware mismatch (FirmwareVersNotCompatible)"
@@ -870,6 +964,10 @@ function Parse-RobotStatusOutput([string]$RawText, [string]$ExpectedRobotId) {
     HardwareSerial    = $obsSerial
     SerialMatch       = $obsSerialMatch
     RunMeta           = $obsRunMeta
+    EffectiveConfig   = $obsEffectiveCfg
+    RecoveryCopy      = $obsRecovery
+    CheckedAt         = $obsCheckedAt
+    SetupVerdict      = $obsVerdict
     Summary           = $summaryLine
     Issues            = $issues
     HasFwMismatch     = [bool]$hasFwMismatch
@@ -882,12 +980,22 @@ $resolvedLaptopId = Resolve-LaptopId $InstallDir $LaptopId ([bool]$CheckOnly)
 $modeLabel = if ($CheckOnly) { "Check only (no changes)" } elseif ($IncludeSourceCheckout) { "Developer setup (includes source checkout)" } else { "Routine check & repair (no source checkout)" }
 Reconcile-InterruptedSetupAttempts
 Record-AttemptPhase "start" "Laptop setup started for $RobotId ($modeLabel, laptop=$resolvedLaptopId)"
+if ((-not $CheckOnly) -and (-not $script:attemptSaved)) {
+  $blockMsg = "Laptop blocked — Local attempt record is not writable; free disk space or fix permissions on $StateDir and retry."
+  Write-Host "ERROR: $blockMsg" -ForegroundColor Red
+  if ($OpenSetup -and (-not [string]::IsNullOrWhiteSpace($WizardStatusFile))) {
+    try { Write-TextAtomic $WizardStatusFile ("Blocked — Local attempt record is not writable.`r`n") } catch { }
+  }
+  exit 1
+}
 
 $savedSharePath = ""
+$robotStatusLine = ""
+$wizardStatusLine = ""
 $exitCode = 1
 
 try {
-  Write-Host "FLUX 10413 Start Practice / Laptop Setup (rev 2026-12-31f)" -ForegroundColor Cyan
+  Write-Host "FLUX 10413 Start Practice / Laptop Setup (rev 2026-12-31g)" -ForegroundColor Cyan
   Write-Section "1. Required Tools (Java 17+, OpenSSH & Driver Station)"
 
   $wpilibJdkBin = "C:\Users\Public\wpilib\2026\jdk\bin"
@@ -1109,9 +1217,13 @@ try {
   }
 
   $javawExe = Resolve-JavawPath $javawExe
-  $codeDir = [System.IO.Path]::Combine($HubDir, "code")
-  $logsDir = [System.IO.Path]::Combine($HubDir, "logs")
-  $trayLaunchArgs = "-jar `"{0}`" --tray --code-dir `"{1}`" --logs-dir `"{2}`"" -f $dstTray, $codeDir, $logsDir
+  $cleanHubArg = if (-not [string]::IsNullOrWhiteSpace($HubDir)) { $HubDir.Trim().TrimEnd("\") } else { "" }
+  $codeDir = if (-not [string]::IsNullOrEmpty($cleanHubArg)) { [System.IO.Path]::Combine($cleanHubArg, "code") } else { "" }
+  $logsDir = if (-not [string]::IsNullOrEmpty($cleanHubArg)) { [System.IO.Path]::Combine($cleanHubArg, "logs") } else { "" }
+  $trayLaunchArgs = "-jar `"{0}`" --tray" -f $dstTray
+  if (-not [string]::IsNullOrEmpty($cleanHubArg)) {
+    $trayLaunchArgs = '{0} --hub "{1}" --code-dir "{2}" --logs-dir "{3}"' -f $trayLaunchArgs, $cleanHubArg, $codeDir, $logsDir
+  }
   $startupDir = [Environment]::GetFolderPath("Startup")
   $shortcutPath = Join-Path $startupDir "FluxTray 10413.lnk"
   if (Should-RunCheck "startup_shortcut") {
@@ -1413,44 +1525,67 @@ try {
 
   $robotDiagStatus = "NOT_CONNECTED"
   $robotDiagId = ""
-  $robotStatusLine = "NOT_CONNECTED ($RobotHost unreachable or skipped)"
+  if ($SkipRobotCheck) {
+    $robotStatusLine = "Robot check skipped — Re-run Start Practice without --skip-robot when connected."
+  } elseif ((-not $javaOk) -or (-not $trayStaged)) {
+    $robotStatusLine = "Robot check blocked — Fix Java and FluxTray.jar first, then retry."
+  } else {
+    $robotStatusLine = "Robot check blocked — Connect the robot (USB $RobotHost or robot Wi-Fi, Disabled) and retry."
+  }
   if ((-not $SkipRobotCheck) -and $javaOk -and $trayStaged -and (Should-RunCheck "robot_diag")) {
     Write-Section "5. Attached Robot Diagnostics (Read-Only, No Motion)"
-    $rRes = Invoke-NativeCapture "java" @("-Djava.awt.headless=true", "-jar", $dstTray, "--robot-status", "--host", $RobotHost, "--robot", $RobotId, "--roborio")
+    $rRes = Invoke-NativeCapture "java" @("-Djava.awt.headless=true", "-jar", $dstTray, "--robot-status", "--host", $RobotHost, "--robot", $RobotId, "--roborio", "--state-dir", $StateDir)
     if ($rRes.ExitCode -eq 2 -or ($rRes.Output -match 'Generation\s*:\s*UNREACHABLE')) {
       $robotDiagStatus = "NOT_CONNECTED"
-      $robotStatusLine = "NOT_CONNECTED ($RobotHost unreachable)"
-      Add-CheckResult "robot_diag" "OPTIONAL" "SKIP" "Attached Robot (Read-Only)" "Laptop ready - Robot not connected ($RobotHost unreachable)." "Connect robot by USB (172.22.11.2) or robot Wi-Fi, Disabled and off-field, to inspect it." $false
+      $robotStatusLine = "Robot check blocked — Connect the robot (USB $RobotHost or robot Wi-Fi, Disabled) and retry."
+      Add-CheckResult "robot_diag" "OPTIONAL" "SKIP" "Attached Robot (Read-Only)" "Robot not connected ($RobotHost unreachable)." "Connect robot by USB (172.22.11.2) or robot Wi-Fi, Disabled and off-field, to inspect it." $false
     } elseif ($rRes.ExitCode -eq 0) {
       $parsed = Parse-RobotStatusOutput $rRes.RawOutput $RobotId
       $robotDiagId = $parsed.RobotId
-      if ($parsed.Ok) {
+      $checkedAt = if (-not [string]::IsNullOrWhiteSpace($parsed.CheckedAt)) { $parsed.CheckedAt } else { (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ") }
+      if ($parsed.Ok -and ([string]::IsNullOrWhiteSpace($parsed.SetupVerdict) -or $parsed.SetupVerdict -eq "Robot setup verified")) {
         $robotDiagStatus = "CONNECTED_OK"
-        $robotStatusLine = "CONNECTED_OK ($robotDiagId, serial verified; check DS/Elastic/Tuner X for battery, live config, all CAN firmware)"
+        $robotStatusLine = "Robot setup verified (checked $checkedAt) — Robot setup verified is not permission to enable."
         Add-CheckResult "robot_diag" "OPTIONAL" "PASS" "Attached Robot (Read-Only)" $parsed.Summary "" $false
+      } elseif ($parsed.SetupVerdict -eq "Identity only") {
+        $robotDiagStatus = "NEEDS_ATTENTION"
+        $robotStatusLine = "Identity only (checked $checkedAt) — Run guided Initialize Robot with a clean STABLE package."
+        Add-CheckResult "robot_diag" "OPTIONAL" "WARN" "Attached Robot (Read-Only)" "$($parsed.Summary) [Identity only]" "Keep robot Disabled and run guided Initialize Robot with a clean STABLE package." $false
+      } elseif ($parsed.SetupVerdict.StartsWith("Installed, not verified")) {
+        $robotDiagStatus = "NEEDS_ATTENTION"
+        $robotStatusLine = "$($parsed.SetupVerdict) (checked $checkedAt)"
+        Add-CheckResult "robot_diag" "OPTIONAL" "WARN" "Attached Robot (Read-Only)" "$($parsed.Summary) [$($parsed.SetupVerdict)]" "Keep robot Disabled and review robot status before enabling." $false
       } else {
         $robotDiagStatus = "NEEDS_ATTENTION"
-        $robotStatusLine = "NEEDS_ATTENTION ($($parsed.Issues -join '; '))"
+        $vText = if ($parsed.SetupVerdict.StartsWith("Robot check blocked")) { $parsed.SetupVerdict } else { "Robot check blocked — $($parsed.Issues -join '; ')" }
+        $robotStatusLine = "$vText (checked $checkedAt)"
         $rFix = if ($parsed.HasSerialMismatch) { "STOP: Wrong controller hardware serial ($($parsed.SerialMatch)). Check cables or run supervised controller replacement (mentor)." } elseif ($parsed.HasFwMismatch) { "Update mismatched CAN device firmware in Phoenix Tuner X before enabling drive. Do NOT enable." } else { "Review robot status ($($parsed.Issues -join '; ')); keep robot Disabled and run guided Initialize Robot if needed." }
         Add-CheckResult "robot_diag" "OPTIONAL" "WARN" "Attached Robot (Read-Only)" "$($parsed.Summary) [ATTENTION: $($parsed.Issues -join '; ')]" $rFix $false
       }
     } else {
       $robotDiagStatus = "UNKNOWN"
-      $robotStatusLine = "UNKNOWN (probe exited $($rRes.ExitCode))"
+      $robotStatusLine = "Robot check blocked — Status probe exited $($rRes.ExitCode); confirm USB/Wi-Fi connection and retry."
       Add-CheckResult "robot_diag" "OPTIONAL" "WARN" "Attached Robot (Read-Only)" "UNKNOWN (probe exited $($rRes.ExitCode))." "Confirm USB/Wi-Fi connection and retry." $false
     }
   }
 
   $preLaunchReqFail = 0
   foreach ($r in $checkResults) {
-    if ($r.Status -eq "FAIL" -and $r.Tier -eq "REQUIRED") { $preLaunchReqFail++ }
+    if ($r.Tier -eq "REQUIRED" -and ($r.Status -eq "FAIL" -or $r.Status -eq "WARN")) { $preLaunchReqFail++ }
   }
+  $cleanStateArg = if (-not [string]::IsNullOrWhiteSpace($StateDir)) { $StateDir.Trim().TrimEnd("\") } else { "" }
   $effectiveLaunchArgs = $trayLaunchArgs
-  if ($OpenSetup) {
-    $effectiveLaunchArgs = '{0} --open-setup --robot "{1}" --host "{2}"' -f $trayLaunchArgs, $RobotId, $RobotHost
+  if (-not [string]::IsNullOrEmpty($cleanStateArg)) {
+    $effectiveLaunchArgs = '{0} --state-dir "{1}"' -f $effectiveLaunchArgs, $cleanStateArg
   }
-  $explicitLaunchRetry = (Should-RunCheck "fluxtray_launch") -and (-not (Should-RunCheck "fluxtray_jar"))
-  if ((-not $CheckOnly) -and (-not $NoLaunch) -and (-not $trayStopBlocked) -and ((Should-RunCheck "fluxtray_jar") -or (Should-RunCheck "fluxtray_launch"))) {
+  $setupRequestId = ""
+  $setupRequestDispatched = $false
+  if ($OpenSetup) {
+    $setupRequestId = [Guid]::NewGuid().ToString("N")
+    $effectiveLaunchArgs = '{0} --open-setup --robot "{1}" --host "{2}" --setup-request-id "{3}" --attempt-id "{4}"' -f $effectiveLaunchArgs, $RobotId, $RobotHost, $setupRequestId, $attemptId
+  }
+  $explicitLaunchRetry = ((Should-RunCheck "fluxtray_launch") -or (Should-RunCheck "setup_wizard")) -and (-not (Should-RunCheck "fluxtray_jar"))
+  if ((-not $CheckOnly) -and (-not $NoLaunch) -and (-not $trayStopBlocked) -and ((Should-RunCheck "fluxtray_jar") -or (Should-RunCheck "fluxtray_launch") -or (Should-RunCheck "setup_wizard"))) {
     if ($preLaunchReqFail -gt 0 -or (-not $trayStaged) -or (-not $javaOk)) {
       if ($explicitLaunchRetry) {
         Add-CheckResult "fluxtray_launch" "REQUIRED" "FAIL" "FluxTray Running" "Cannot retry launch because a required check failed or FluxTray.jar/Java is not ready." "Run full Start Practice (option 1) to stage FluxTray.jar first." $false
@@ -1462,13 +1597,16 @@ try {
       $alreadyNote = "Already running (left untouched)."
       if ($OpenSetup) {
         try {
-          Write-TextAtomic (Join-Path $StateDir "open-setup.request") "$RobotId`n"
-          $alreadyNote = "Already running; requested guided Initialize Robot window (opens within ~2 s)."
+          $reqNowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+          $reqBody = "REQUEST_ID=$setupRequestId`nATTEMPT_ID=$attemptId`nROBOT_ID=$RobotId`nHOST=$RobotHost`nCREATED_EPOCH_MS=$reqNowMs`n"
+          Write-TextAtomic (Join-Path $StateDir "open-setup.request") $reqBody
+          $setupRequestDispatched = $true
+          $alreadyNote = "Already running; sent open-setup request ($setupRequestId)."
         } catch {
-          $alreadyNote = "Already running; open right-click F -> Code (Advanced) -> Initialize Robot... manually."
+          $alreadyNote = "Already running; could not write open-setup request ($($_.Exception.Message))."
         }
       }
-      Add-CheckResult "fluxtray_launch" "OPTIONAL" "PASS" "FluxTray Running" $alreadyNote "" $false
+      Add-CheckResult "fluxtray_launch" "REQUIRED" "PASS" "FluxTray Running" $alreadyNote "" $false
     } else {
       try {
         $launchExe = Resolve-JavawPath $javawExe
@@ -1476,8 +1614,9 @@ try {
         Start-Sleep -Seconds 2
         if (@(Get-RunningFluxTrayProcesses).Count -gt 0) {
           $trayRelaunchVerified = $true
-          $startedMsg = if ($OpenSetup) { "Started FluxTray 10413 and opened guided Initialize Robot (no writes until confirmed)." } else { "Started FluxTray 10413 (check the F icon in the system tray / ^ overflow)." }
-          Add-CheckResult "fluxtray_launch" "OPTIONAL" "PASS" "FluxTray Running" $startedMsg "" $false
+          if ($OpenSetup) { $setupRequestDispatched = $true }
+          $startedMsg = "Started FluxTray 10413 (check the F icon in the system tray / ^ overflow)."
+          Add-CheckResult "fluxtray_launch" "REQUIRED" "PASS" "FluxTray Running" $startedMsg "" $false
         } elseif ($replacedTray -and (Test-Path -LiteralPath $prevBackup -PathType Leaf)) {
           $revMsg = "Reverted to previous local FluxTray.jar."
           try {
@@ -1490,10 +1629,8 @@ try {
           }
           $trayStaged = $false
           Add-CheckResult "fluxtray_launch" "REQUIRED" "FAIL" "FluxTray Running" "Updated FluxTray.jar did not stay running after launch. $revMsg" "Inspect %USERPROFILE%\.fluxtray\fluxtray.log and retry." $false
-        } elseif ($explicitLaunchRetry) {
-          Add-CheckResult "fluxtray_launch" "REQUIRED" "FAIL" "FluxTray Running" "Retried FluxTray launch, but process did not stay running." "Inspect %USERPROFILE%\.fluxtray\fluxtray.log and run full Start Practice (option 1)." $false
         } else {
-          Add-CheckResult "fluxtray_launch" "OPTIONAL" "WARN" "FluxTray Running" "Launched FluxTray 10413, but process not detected yet." "Double-click the FluxTray 10413 Desktop shortcut if the F icon does not appear." $false
+          Add-CheckResult "fluxtray_launch" "REQUIRED" "FAIL" "FluxTray Running" "Launched FluxTray 10413, but the process did not stay running." "Inspect %USERPROFILE%\.fluxtray\fluxtray.log and retry." $false
         }
       } catch {
         $lErr = $_.Exception.Message
@@ -1509,11 +1646,29 @@ try {
           }
           $trayStaged = $false
           Add-CheckResult "fluxtray_launch" "REQUIRED" "FAIL" "FluxTray Running" "Could not start updated FluxTray ($lErr); $revMsg" "Inspect %USERPROFILE%\.fluxtray\fluxtray.log and retry." $false
-        } elseif ($explicitLaunchRetry) {
-          Add-CheckResult "fluxtray_launch" "REQUIRED" "FAIL" "FluxTray Running" "Could not start FluxTray on retry ($lErr)." "Inspect %USERPROFILE%\.fluxtray\fluxtray.log and run full Start Practice (option 1)." $false
         } else {
-          Add-CheckResult "fluxtray_launch" "OPTIONAL" "WARN" "FluxTray Running" "Could not start FluxTray ($lErr)." "Double-click the FluxTray 10413 Desktop shortcut." $false
+          Add-CheckResult "fluxtray_launch" "REQUIRED" "FAIL" "FluxTray Running" "Could not start FluxTray ($lErr)." "Inspect %USERPROFILE%\.fluxtray\fluxtray.log and retry." $false
         }
+      }
+    }
+  }
+
+  if ($OpenSetup) {
+    if ($CheckOnly -or $NoLaunch) {
+      $wizardStatusLine = "Skipped (-CheckOnly or -NoLaunch)"
+      Add-CheckResult "setup_wizard" "OPTIONAL" "SKIP" "Guided Setup Wizard" "Skipped because -CheckOnly or -NoLaunch was passed." "" $false
+    } elseif (-not $setupRequestDispatched) {
+      $wizardStatusLine = "Blocked — FluxTray was not running or open-setup request could not be sent."
+      Add-CheckResult "setup_wizard" "REQUIRED" "FAIL" "Guided Setup Wizard" $wizardStatusLine "Fix laptop checks or FluxTray launch, then retry." $false
+    } else {
+      $ack = Wait-ForSetupWizardAck $StateDir $setupRequestId $WizardAckTimeoutSec
+      if ($ack.Matched -and $ack.Status -eq "OPENED") {
+        $wizardStatusLine = "Opened (request acknowledged)"
+        Add-CheckResult "setup_wizard" "REQUIRED" "PASS" "Guided Setup Wizard" "Wizard opened and acknowledged (request=$setupRequestId)." "" $false
+      } else {
+        $ackDetail = if (-not [string]::IsNullOrWhiteSpace($ack.Detail)) { $ack.Detail } else { "no acknowledgement received" }
+        $wizardStatusLine = "Blocked — Wizard did not confirm opening ($($ack.Status): $ackDetail)."
+        Add-CheckResult "setup_wizard" "REQUIRED" "FAIL" "Guided Setup Wizard" $wizardStatusLine "Open right-click F -> Initialize Robot... or retry Start Practice." $false
       }
     }
   }
@@ -1528,15 +1683,24 @@ try {
   }
 
   $reqFail = 0
+  $laptopReqFail = 0
   $optWarn = 0
+  $firstFix = ""
   $failedIds = New-Object System.Collections.Generic.List[string]
   $javaFailed = $false
   $jarFailed = $false
   foreach ($r in $checkResults) {
-    if ($r.Id -eq "java" -and $r.Status -eq "FAIL") { $javaFailed = $true }
-    if ($r.Id -eq "fluxtray_jar" -and $r.Status -eq "FAIL") { $jarFailed = $true }
-    if ($r.Status -eq "FAIL") {
-      if ($r.Tier -eq "REQUIRED") { $reqFail++ } else { $optWarn++ }
+    if ($r.Id -eq "java" -and ($r.Status -eq "FAIL" -or $r.Status -eq "WARN")) { $javaFailed = $true }
+    if ($r.Id -eq "fluxtray_jar" -and ($r.Status -eq "FAIL" -or $r.Status -eq "WARN")) { $jarFailed = $true }
+    if ($r.Tier -eq "REQUIRED" -and ($r.Status -eq "FAIL" -or $r.Status -eq "WARN")) {
+      $reqFail++
+      if ($r.Id -ne "setup_wizard") { $laptopReqFail++ }
+      $failedIds.Add($r.Id) | Out-Null
+      if ([string]::IsNullOrEmpty($firstFix) -and (-not [string]::IsNullOrWhiteSpace($r.Fix))) {
+        $firstFix = $r.Fix
+      }
+    } elseif ($r.Status -eq "FAIL") {
+      $optWarn++
       $failedIds.Add($r.Id) | Out-Null
     } elseif ($r.Status -eq "WARN") {
       $optWarn++
@@ -1555,35 +1719,31 @@ try {
   if ($reqFail -eq 0) {
     $script:attemptResult = "SUCCESS"
     $script:attemptExitCode = "0"
-    $script:attemptSummary = if ($optWarn -eq 0) { "Laptop check passed (0 warnings)." } else { "Laptop check passed with $optWarn warning(s)." }
+    $script:attemptSummary = if ($optWarn -eq 0) { "Laptop checks passed (0 warnings)." } else { "Laptop checks passed with $optWarn optional warning(s)." }
+    $script:attemptNextAction = if ($robotDiagStatus -eq "CONNECTED_OK") { "Robot setup verified is not permission to enable." } else { $robotStatusLine }
     $exitCode = 0
   } else {
     $script:attemptResult = "FAILED"
     $script:attemptExitCode = "1"
-    $script:attemptSummary = "$reqFail required check(s) failed ($($failedIds -join ', '))."
+    $script:attemptSummary = "$reqFail required check(s) failed/blocked ($($failedIds -join ', '))."
+    $script:attemptNextAction = if (-not [string]::IsNullOrWhiteSpace($firstFix)) { $firstFix } else { "Review failed checks ($($failedIds -join ', ')) and retry." }
     $exitCode = 1
   }
 
   Write-Section "Summary & Shareable Report"
-  if ($reqFail -eq 0) {
-    if ($robotDiagStatus -eq "CONNECTED_OK") {
-      Write-Host "Laptop ready - Robot connected ($robotDiagId, serial verified). Battery, live config, and all-device CAN firmware still require DS/Elastic/Tuner X." -ForegroundColor Green
-    } elseif ($robotDiagStatus -eq "NEEDS_ATTENTION" -or $robotDiagStatus -eq "UNKNOWN") {
-      Write-Host "Laptop checks passed, BUT robot needs attention (do NOT enable drive)." -ForegroundColor Yellow
-      if (-not $OpenSetup) {
-        Write-Host "Next step: pick [I] in Start Practice (or right-click F -> Code (Advanced) -> Initialize Robot...) for explicitly confirmed setup." -ForegroundColor Yellow
-      }
-    } else {
-      Write-Host "Laptop ready - Robot not connected." -ForegroundColor Green
+  if ($laptopReqFail -eq 0) {
+    Write-Host "Laptop checks passed" -ForegroundColor Green
+    if ($optWarn -gt 0) {
+      Write-Host "Optional warnings   : $optWarn (review listed fixes)" -ForegroundColor Yellow
     }
-  }
-  if ($reqFail -eq 0 -and $optWarn -eq 0) {
-    Write-Host "PREFLIGHT READY (laptop checks only; 0 required failures, 0 warnings)." -ForegroundColor Green
-  } elseif ($reqFail -eq 0) {
-    Write-Host "LAPTOP REQUIRED CHECKS PASSED ($optWarn optional warning(s) — review listed fixes)." -ForegroundColor Yellow
   } else {
-    Write-Host "ACTION NEEDED: $reqFail required check(s) failed ($($failedIds -join ', '))." -ForegroundColor Red
+    $nextFix = if (-not [string]::IsNullOrWhiteSpace($firstFix)) { $firstFix } else { "Review failed checks ($($failedIds -join ', ')) and retry." }
+    Write-Host "Laptop blocked — $nextFix" -ForegroundColor Red
   }
+  if ($OpenSetup) {
+    Write-Host ("Guided setup wizard : {0}" -f $wizardStatusLine) -ForegroundColor Cyan
+  }
+  Write-Host ("Robot status        : {0}" -f $robotStatusLine) -ForegroundColor Cyan
 
   $shareText = Build-ShareableReportText $modeLabel $reqFail $optWarn
   $savedSharePath = Write-ShareableReport $shareText
@@ -1616,13 +1776,16 @@ try {
   } catch { }
   $syncRes = Sync-PendingLaptopChecks $HubDir $resolvedLaptopId $pendingChecksDir
   $syncLine = "[{0}] {1}" -f $syncRes.Status, (ConvertTo-ShareableLine $syncRes.Detail)
-  Write-Host ("Drive report sync : {0}" -f $syncLine) -ForegroundColor Cyan
+  Write-Host ("Evidence status     : {0}" -f $syncLine) -ForegroundColor Cyan
   Record-AttemptPhase "laptop-checks-sync" $syncLine
   if (-not [string]::IsNullOrWhiteSpace($SyncStatusFile)) {
     try { Write-TextAtomic $SyncStatusFile ($syncLine + "`r`n") } catch { }
   }
   if (-not [string]::IsNullOrWhiteSpace($RobotStatusFile)) {
     try { Write-TextAtomic $RobotStatusFile ((ConvertTo-ShareableLine $robotStatusLine) + "`r`n") } catch { }
+  }
+  if ((-not [string]::IsNullOrWhiteSpace($WizardStatusFile)) -and (-not [string]::IsNullOrWhiteSpace($wizardStatusLine))) {
+    try { Write-TextAtomic $WizardStatusFile ((ConvertTo-ShareableLine $wizardStatusLine) + "`r`n") } catch { }
   }
   if (-not [string]::IsNullOrWhiteSpace($FailedChecksFile) -and $failedIds.Count -gt 0) {
     try { Write-TextAtomic $FailedChecksFile (($failedIds -join ",") + "`r`n") } catch { }
@@ -1641,8 +1804,10 @@ try {
   $errMsg = ConvertTo-SanitizedLine $_.Exception.Message
   $errDetail = if ($errLine -gt 0) { "$errMsg (line $errLine)" } else { $errMsg }
   $script:attemptSummary = $errDetail
+  $script:attemptNextAction = "Open the shareable report and fix the reported error, then retry."
   $exitCode = 1
   try {
+    try { Write-ChecksJson (Join-Path $attemptDir "checks.json") } catch { }
     $errReport = Build-ShareableReportText $modeLabel 1 $warnings.Count
     $errReport += "`r`nUnexpected Error  : $(ConvertTo-ShareableLine $errDetail)`r`n"
     if (-not [string]::IsNullOrWhiteSpace($_.ScriptStackTrace)) {
@@ -1656,6 +1821,14 @@ try {
     $savedSharePath = Write-ShareableReport $errReport
     if (-not [string]::IsNullOrWhiteSpace($ReportPointerFile) -and -not [string]::IsNullOrWhiteSpace($savedSharePath)) {
       Write-TextAtomic $ReportPointerFile ($savedSharePath + "`n")
+    }
+    if (-not [string]::IsNullOrWhiteSpace($RobotStatusFile)) {
+      $errRobot = if (-not [string]::IsNullOrWhiteSpace($robotStatusLine)) { $robotStatusLine } else { "Robot check blocked — Setup stopped unexpectedly ($errDetail)." }
+      try { Write-TextAtomic $RobotStatusFile ((ConvertTo-ShareableLine $errRobot) + "`r`n") } catch { }
+    }
+    if ($OpenSetup -and (-not [string]::IsNullOrWhiteSpace($WizardStatusFile))) {
+      $errWiz = if (-not [string]::IsNullOrWhiteSpace($wizardStatusLine)) { $wizardStatusLine } else { "Blocked — Setup stopped unexpectedly ($errDetail)." }
+      try { Write-TextAtomic $WizardStatusFile ((ConvertTo-ShareableLine $errWiz) + "`r`n") } catch { }
     }
     $pendingChecksDir = Join-Path $StateDir "laptop-checks-pending"
     $utcStamp = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")

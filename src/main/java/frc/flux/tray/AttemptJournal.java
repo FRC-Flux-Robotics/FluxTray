@@ -40,6 +40,8 @@ public final class AttemptJournal {
   static final String REPORT_TXT = "report.txt";
   static final String LAST_VERIFIED_FILE = "last-verified-change.json";
   private static final int MAX_RETAINED_LINES = 400;
+  private static final java.util.regex.Pattern SAFE_ATTEMPT_ID =
+      java.util.regex.Pattern.compile("^[A-Za-z0-9._-]{4,96}$");
   private static final DateTimeFormatter ID_FMT =
       DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS", Locale.ROOT).withZone(ZoneOffset.UTC);
 
@@ -114,7 +116,61 @@ public final class AttemptJournal {
       String exitCode,
       String summary,
       Path attemptDir,
-      Path reportFile) {
+      Path reportFile,
+      String parentAttemptId,
+      String lastPhase,
+      String nextAction) {
+
+    public AttemptRecord(
+        String attemptId,
+        AttemptKind kind,
+        AttemptResult result,
+        long startedAtEpochMs,
+        long updatedAtEpochMs,
+        long finishedAtEpochMs,
+        long pid,
+        long processStartEpochMs,
+        String intendedRobot,
+        String observedRobot,
+        String platform,
+        String appVersion,
+        String targetVersion,
+        String observedVersion,
+        String lastVerifiedChange,
+        String exitCode,
+        String summary,
+        Path attemptDir,
+        Path reportFile) {
+      this(
+          attemptId,
+          kind,
+          result,
+          startedAtEpochMs,
+          updatedAtEpochMs,
+          finishedAtEpochMs,
+          pid,
+          processStartEpochMs,
+          intendedRobot,
+          observedRobot,
+          platform,
+          appVersion,
+          targetVersion,
+          observedVersion,
+          lastVerifiedChange,
+          exitCode,
+          summary,
+          attemptDir,
+          reportFile,
+          "",
+          "",
+          "");
+    }
+
+    public AttemptRecord {
+      parentAttemptId = parentAttemptId != null ? parentAttemptId : "";
+      lastPhase = lastPhase != null ? lastPhase : "";
+      nextAction = nextAction != null ? nextAction : "";
+    }
 
     public String startedAtIso() {
       return startedAtEpochMs > 0L ? Instant.ofEpochMilli(startedAtEpochMs).toString() : "";
@@ -183,6 +239,14 @@ public final class AttemptJournal {
     this.terminalListener = listener;
   }
 
+  public static boolean isSafeAttemptId(String candidate) {
+    if (candidate == null) {
+      return false;
+    }
+    String trimmed = candidate.trim();
+    return SAFE_ATTEMPT_ID.matcher(trimmed).matches() && !trimmed.contains("..");
+  }
+
   /**
    * Starts a brand-new attempt record synchronously before the operation begins. Never reopens or
    * resumes a previous attempt folder.
@@ -193,6 +257,19 @@ public final class AttemptJournal {
       String platform,
       String targetVersion,
       String initialSummary) {
+    return startAttempt(kind, intendedRobot, platform, targetVersion, initialSummary, "");
+  }
+
+  /**
+   * Starts a brand-new attempt linked to an originating launcher/helper {@code parentAttemptId}.
+   */
+  public AttemptHandle startAttempt(
+      AttemptKind kind,
+      String intendedRobot,
+      String platform,
+      String targetVersion,
+      String initialSummary,
+      String parentAttemptId) {
     Objects.requireNonNull(kind, "kind must not be null");
     long now = clockMs.getAsLong();
     String id =
@@ -205,6 +282,8 @@ public final class AttemptJournal {
             + UUID.randomUUID().toString().substring(0, 8);
     Path dir = attemptsRoot.resolve(id);
     String lastVerified = readLastVerifiedChange();
+    String cleanParent =
+        (parentAttemptId != null && isSafeAttemptId(parentAttemptId)) ? parentAttemptId.trim() : "";
     AttemptHandle handle =
         new AttemptHandle(
             this,
@@ -217,9 +296,85 @@ public final class AttemptJournal {
             LocalFileSupport.sanitizeLine(safe(targetVersion)),
             lastVerified,
             LocalFileSupport.sanitizeLine(safe(initialSummary)),
+            cleanParent,
             dir);
     handle.persistInitial();
     return handle;
+  }
+
+  /**
+   * Appends a linked downstream phase/outcome into an existing launcher/helper attempt record so
+   * launcher, helper, and setup result stay correlated under one attempt ID without clobbering the
+   * launcher's own terminal result.
+   */
+  public synchronized boolean recordLinkedOutcome(
+      String parentAttemptId, String phase, String outcome, String nextAction, String detail) {
+    if (!isSafeAttemptId(parentAttemptId)) {
+      return false;
+    }
+    Path root = attemptsRoot.toAbsolutePath().normalize();
+    Path dir = root.resolve(parentAttemptId.trim()).normalize();
+    if (!dir.startsWith(root) || !Files.isDirectory(dir)) {
+      return false;
+    }
+    Path jsonFile = dir.resolve(ATTEMPT_JSON);
+    if (!Files.isRegularFile(jsonFile)) {
+      return false;
+    }
+    Optional<AttemptRecord> parsed = readAttempt(dir);
+    if (parsed.isEmpty()) {
+      return false;
+    }
+    AttemptRecord rec = parsed.get();
+    long now = clockMs.getAsLong();
+    String cleanPhase = LocalFileSupport.sanitizeLine(safe(phase));
+    String cleanOutcome = LocalFileSupport.sanitizeLine(safe(outcome));
+    String cleanNext = LocalFileSupport.sanitizeLine(safe(nextAction));
+    String cleanDetail = LocalFileSupport.sanitizeLine(safe(detail));
+    String line =
+        Instant.ofEpochMilli(now)
+            + " [PHASE] "
+            + (cleanPhase.isEmpty() ? "linked-setup" : cleanPhase)
+            + " ("
+            + (cleanOutcome.isEmpty() ? "UPDATE" : cleanOutcome)
+            + "): "
+            + cleanDetail;
+    AttemptRecord updated =
+        new AttemptRecord(
+            rec.attemptId(),
+            rec.kind(),
+            rec.result(),
+            rec.startedAtEpochMs(),
+            now,
+            rec.finishedAtEpochMs(),
+            rec.pid(),
+            rec.processStartEpochMs(),
+            rec.intendedRobot(),
+            rec.observedRobot(),
+            rec.platform(),
+            rec.appVersion(),
+            rec.targetVersion(),
+            rec.observedVersion(),
+            readLastVerifiedChange().equals("none recorded")
+                ? rec.lastVerifiedChange()
+                : readLastVerifiedChange(),
+            rec.exitCode(),
+            rec.summary(),
+            dir,
+            dir.resolve(REPORT_TXT),
+            rec.parentAttemptId(),
+            cleanPhase.isEmpty() ? rec.lastPhase() : cleanPhase,
+            cleanNext.isEmpty() ? rec.nextAction() : cleanNext);
+    try {
+      writer.appendLine(dir.resolve(EVENTS_LOG), line, true);
+      writer.writeStringAtomic(jsonFile, formatAttemptJson(updated, cleanOutcome), true);
+      writer.writeStringAtomic(
+          dir.resolve(REPORT_TXT), formatReportText(updated, readEvents(dir), cleanOutcome), true);
+      return true;
+    } catch (IOException ex) {
+      recordSaveFailure(dir, ex);
+      return false;
+    }
   }
 
   /**
@@ -270,7 +425,10 @@ public final class AttemptJournal {
                 "Interrupted before finishing (window closed or system restarted). Start a new"
                     + " attempt; this record is never resumed.",
                 dir,
-                dir.resolve(REPORT_TXT));
+                dir.resolve(REPORT_TXT),
+                rec.parentAttemptId(),
+                rec.lastPhase().isEmpty() ? "interrupted" : rec.lastPhase(),
+                "Start a fresh attempt (interrupted attempts are never resumed).");
         String eventLine =
             Instant.ofEpochMilli(now)
                 + " [PHASE] startup-recovery: Process ended before completion; marked INTERRUPTED.";
@@ -348,7 +506,10 @@ public final class AttemptJournal {
               FluxJson.optionalString(m, "exitCode", ""),
               FluxJson.optionalString(m, "summary", ""),
               attemptDir,
-              attemptDir.resolve(REPORT_TXT)));
+              attemptDir.resolve(REPORT_TXT),
+              FluxJson.optionalString(m, "parentAttemptId", ""),
+              FluxJson.optionalString(m, "lastPhase", ""),
+              FluxJson.optionalString(m, "nextAction", "")));
     } catch (IOException | IllegalArgumentException ex) {
       return Optional.empty();
     }
@@ -427,15 +588,31 @@ public final class AttemptJournal {
   }
 
   static String formatAttemptJson(AttemptRecord r) {
+    return formatAttemptJson(r, "");
+  }
+
+  static String formatAttemptJson(AttemptRecord r, String linkedOutcome) {
     return "{\n"
         + "  \"attemptId\": "
         + FluxJson.quote(r.attemptId())
+        + ",\n"
+        + "  \"parentAttemptId\": "
+        + FluxJson.quote(r.parentAttemptId())
         + ",\n"
         + "  \"kind\": "
         + FluxJson.quote(r.kind().name())
         + ",\n"
         + "  \"result\": "
         + FluxJson.quote(r.result().name())
+        + ",\n"
+        + "  \"lastPhase\": "
+        + FluxJson.quote(r.lastPhase())
+        + ",\n"
+        + "  \"nextAction\": "
+        + FluxJson.quote(r.nextAction())
+        + (linkedOutcome != null && !linkedOutcome.isBlank()
+            ? ",\n  \"linkedSetupOutcome\": " + FluxJson.quote(linkedOutcome)
+            : "")
         + ",\n"
         + "  \"startedAtEpochMs\": "
         + r.startedAtEpochMs()
@@ -485,12 +662,25 @@ public final class AttemptJournal {
   }
 
   static String formatReportText(AttemptRecord r, List<String> events) {
+    return formatReportText(r, events, "");
+  }
+
+  static String formatReportText(AttemptRecord r, List<String> events, String linkedOutcome) {
     StringBuilder sb = new StringBuilder(1024);
     sb.append("FLUX 10413 — FluxTray Attempt Report\n");
     sb.append("====================================\n");
     sb.append("Attempt ID           : ").append(r.attemptId()).append('\n');
+    if (!r.parentAttemptId().isEmpty()) {
+      sb.append("Launcher Attempt ID  : ").append(r.parentAttemptId()).append('\n');
+    }
     sb.append("Operation            : ").append(r.kind()).append('\n');
     sb.append("Result               : ").append(r.result()).append('\n');
+    if (!r.lastPhase().isEmpty()) {
+      sb.append("Phase                : ").append(r.lastPhase()).append('\n');
+    }
+    if (linkedOutcome != null && !linkedOutcome.isBlank()) {
+      sb.append("Linked Setup Outcome : ").append(linkedOutcome).append('\n');
+    }
     sb.append("Started (UTC)        : ").append(r.startedAtIso()).append('\n');
     sb.append("Finished (UTC)       : ")
         .append(r.finishedAtIso().isEmpty() ? "(still running)" : r.finishedAtIso())
@@ -514,6 +704,9 @@ public final class AttemptJournal {
         .append(r.exitCode().isEmpty() ? "(none)" : r.exitCode())
         .append('\n');
     sb.append("Summary              : ").append(r.summary()).append('\n');
+    if (!r.nextAction().isEmpty()) {
+      sb.append("Next Action          : ").append(r.nextAction()).append('\n');
+    }
     sb.append("\nTimeline & Sanitized Output\n");
     sb.append("---------------------------\n");
     for (String ev : events) {
@@ -556,6 +749,7 @@ public final class AttemptJournal {
     private final String platform;
     private final String appVersion;
     private final String lastVerifiedChange;
+    private final String parentAttemptId;
     private final Path attemptDir;
     private final List<String> events = new ArrayList<>();
 
@@ -563,6 +757,8 @@ public final class AttemptJournal {
     private String observedRobot = "";
     private String observedVersion = "";
     private String exitCode = "";
+    private String lastPhase = "start";
+    private String nextAction = "";
     private String summary;
     private long updatedAtEpochMs;
     private long finishedAtEpochMs = 0L;
@@ -580,6 +776,7 @@ public final class AttemptJournal {
         String targetVersion,
         String lastVerifiedChange,
         String summary,
+        String parentAttemptId,
         Path attemptDir) {
       this.journal = journal;
       this.attemptId = attemptId;
@@ -592,11 +789,20 @@ public final class AttemptJournal {
       this.targetVersion = targetVersion;
       this.lastVerifiedChange = lastVerifiedChange;
       this.summary = summary;
+      this.parentAttemptId = parentAttemptId != null ? parentAttemptId : "";
       this.attemptDir = attemptDir;
     }
 
     public String attemptId() {
       return attemptId;
+    }
+
+    public String parentAttemptId() {
+      return parentAttemptId;
+    }
+
+    public String effectiveAttemptId() {
+      return parentAttemptId.isEmpty() ? attemptId : parentAttemptId;
     }
 
     public Path attemptDir() {
@@ -631,7 +837,10 @@ public final class AttemptJournal {
           exitCode,
           summary,
           attemptDir,
-          attemptDir.resolve(REPORT_TXT));
+          attemptDir.resolve(REPORT_TXT),
+          parentAttemptId,
+          lastPhase,
+          nextAction);
     }
 
     void persistInitial() {
@@ -675,15 +884,27 @@ public final class AttemptJournal {
       persistMetadataQuietly();
     }
 
+    public synchronized void setNextAction(String nextAction) {
+      if (result.isTerminal() || nextAction == null) {
+        return;
+      }
+      this.nextAction = LocalFileSupport.sanitizeLine(nextAction);
+      persistMetadataQuietly();
+    }
+
     public synchronized void recordPhase(String phase, String detail) {
       if (result.isTerminal()) {
         return;
       }
       updatedAtEpochMs = journal.clockMs.getAsLong();
+      String cleanPhase = LocalFileSupport.sanitizeLine(safe(phase));
+      if (!cleanPhase.isEmpty()) {
+        this.lastPhase = cleanPhase;
+      }
       String line =
           Instant.ofEpochMilli(updatedAtEpochMs)
               + " [PHASE] "
-              + LocalFileSupport.sanitizeLine(safe(phase))
+              + cleanPhase
               + ": "
               + LocalFileSupport.sanitizeLine(safe(detail));
       appendAndPersist(line);

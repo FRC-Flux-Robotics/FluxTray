@@ -126,10 +126,29 @@ jobs:
           if ($lid -ne 'ci-test-01') { throw "Unexpected laptop ID: $lid" }
           Write-TextAtomic (Join-Path $pending '20261231T000000Z_PASS_deadbeef.txt') "smoke report`r`n"
           $syncRes = Sync-PendingLaptopChecks $hub $lid $pending
-          if ($syncRes.Status -ne 'SYNCED') { throw "Expected SYNCED, got $($syncRes.Status): $($syncRes.Detail)" }
+          if ($syncRes.Status -ne 'COPIED_TO_TEAM_FOLDER') { throw "Expected COPIED_TO_TEAM_FOLDER, got $($syncRes.Status): $($syncRes.Detail)" }
           $syncedFile = Join-Path $hub 'laptop-checks\ci-test-01\20261231T000000Z_PASS_deadbeef.txt'
           if (-not (Test-Path -LiteralPath $syncedFile)) { throw "Missing synced report at $syncedFile" }
+          $offPending = Join-Path $tmp 'off-pending'
+          New-Item -ItemType Directory -Force -Path $offPending | Out-Null
+          Write-TextAtomic (Join-Path $offPending '20261231T000001Z_PASS_cafebabe.txt') "offline`r`n"
+          $offRes = Sync-PendingLaptopChecks (Join-Path $tmp 'missing-hub') $lid $offPending
+          if ($offRes.Status -ne 'QUEUED') { throw "Expected QUEUED when offline, got $($offRes.Status)" }
           Write-Host "Sync runtime check OK ($($syncRes.Detail))"
+
+          # Exercise Wait-ForSetupWizardAck (wrong ID, timeout, FAILED, OPENED).
+          $ackState = Join-Path $tmp 'ack-state'
+          New-Item -ItemType Directory -Force -Path $ackState | Out-Null
+          Write-TextAtomic (Join-Path $ackState 'open-setup.ack') "REQUEST_ID=other`nSTATUS=OPENED`nDETAIL=old`n"
+          $aWrong = Wait-ForSetupWizardAck $ackState 'req-1' 0
+          if ($aWrong.Matched -or $aWrong.Status -ne 'TIMEOUT') { throw "Expected TIMEOUT for mismatched request ID, got $($aWrong.Status)" }
+          Write-TextAtomic (Join-Path $ackState 'open-setup.ack') "REQUEST_ID=req-1`nSTATUS=FAILED`nDETAIL=headless`n"
+          $aFail = Wait-ForSetupWizardAck $ackState 'req-1' 1
+          if (-not $aFail.Matched -or $aFail.Status -ne 'FAILED') { throw "Expected FAILED ack, got $($aFail.Status)" }
+          Write-TextAtomic (Join-Path $ackState 'open-setup.ack') "REQUEST_ID=req-2`nSTATUS=OPENED`nDETAIL=ok`n"
+          $aOk = Wait-ForSetupWizardAck $ackState 'req-2' 1
+          if (-not $aOk.Matched -or $aOk.Status -ne 'OPENED') { throw "Expected OPENED ack, got $($aOk.Status)" }
+          Write-Host "Wizard ack checks OK"
 
           # Exercise SemVer bundle selection, manifest verification, tamper/partial rejection, and safe cleanup.
           $bHub = Join-Path $tmp 'bundle-hub'
@@ -171,10 +190,18 @@ jobs:
           if (-not (Test-Path -LiteralPath (Join-Path $cDir 'FluxTray.jar.bak'))) { throw "Cleanup deleted active rollback FluxTray.jar.bak!" }
           Write-Host "Bundle verification and safe cleanup OK"
 
-          # Verify Parse-RobotStatusOutput checks serial match, run metadata, unreadable logs, ENABLED/FMS, prev_stable, fw mismatch.
-          $okRaw = "Robot Identity    : CHASSIS_3`nHardware Serial   : 025CDDCC`nExpected Serial   : 025CDDCC (CHASSIS_3)`nSerial Match      : MATCH`nHeartbeat Live    : FRESH_DISABLED (jvmRunning=true, age=0s, pid=123)`nDeploy Stamp      : STABLE_v2027.1.0_roborio-2026 [STABLE] git=6a318b5a`nRun Metadata      : robot=CHASSIS_3 git=6a318b5a cfg=87ad3d87 ch=STABLE`nprev_stable.jar   : PRESENT`nRecent Log Errors : 0"
+          # Verify Parse-RobotStatusOutput checks serial match, run metadata, effective config, recovery copy, unreadable logs, ENABLED/FMS, prev_stable, fw mismatch.
+          $okRaw = "Robot Identity    : CHASSIS_3`nHardware Serial   : 025CDDCC`nExpected Serial   : 025CDDCC (CHASSIS_3)`nSerial Match      : MATCH`nHeartbeat Live    : FRESH_DISABLED (jvmRunning=true, age=0s, pid=123)`nDeploy Stamp      : STABLE_v2027.1.0_roborio-2026 [STABLE] git=6a318b5a`nRun Metadata      : robot=CHASSIS_3 git=6a318b5a cfg=87ad3d87 ch=STABLE preset=default`nEffective Config  : channel=STABLE, preset=default, cfg=87ad3d87`nRecovery Copy     : READABLE (STABLE_v2027.1.0_roborio-2026 git=6a318b5a)`nChecked At        : 2026-12-31T23:00:00Z`nprev_stable.jar   : PRESENT`nRecent Log Errors : 0`nSetup Verdict     : Robot setup verified"
           $pOk = Parse-RobotStatusOutput $okRaw 'CHASSIS_3'
           if (-not $pOk.Ok) { throw "Expected healthy status OK, got: $($pOk.Issues -join '; ')" }
+          $recBad = $okRaw.Replace('Recovery Copy     : READABLE (STABLE_v2027.1.0_roborio-2026 git=6a318b5a)', 'Recovery Copy     : INCOMPLETE (parameters.csv missing)')
+          if ((Parse-RobotStatusOutput $recBad 'CHASSIS_3').Ok) { throw "Expected incomplete recovery copy to fail!" }
+          $cfgBad = $okRaw.Replace('Effective Config  : channel=STABLE, preset=default, cfg=87ad3d87', 'Effective Config  : UNKNOWN (absent)')
+          if ((Parse-RobotStatusOutput $cfgBad 'CHASSIS_3').Ok) { throw "Expected unknown effective config to fail!" }
+          $expBad = $okRaw.Replace('[STABLE]', '[EXPERIMENTAL]')
+          if ((Parse-RobotStatusOutput $expBad 'CHASSIS_3').Ok) { throw "Expected non-STABLE stamp to fail!" }
+          $mrBad = $okRaw.Replace('robot=CHASSIS_3', 'robot=FUEL')
+          if ((Parse-RobotStatusOutput $mrBad 'CHASSIS_3').Ok) { throw "Expected run-meta robot mismatch to fail!" }
           $enRaw = $okRaw.Replace('FRESH_DISABLED', 'FRESH_ENABLED')
           $pEn = Parse-RobotStatusOutput $enRaw 'CHASSIS_3'
           if ($pEn.Ok -or -not (($pEn.Issues -join ' ') -match 'ENABLED')) { throw "Expected ENABLED to be flagged!" }
@@ -244,8 +271,22 @@ jobs:
           $ptr = (Get-Content -LiteralPath $ptrFile -Raw).Trim()
           if (-not (Test-Path -LiteralPath $ptr)) { throw "Report pointer target missing: $ptr" }
           $syncTxt = (Get-Content -LiteralPath $syncFile -Raw).Trim()
-          if (-not $syncTxt.StartsWith('[SYNCED]')) { throw "Expected [SYNCED] in sync status file, got: $syncTxt" }
-          Write-Host "End-to-end -CheckOnly OK ($syncTxt)"
+          if (-not $syncTxt.StartsWith('[COPIED_TO_TEAM_FOLDER]')) { throw "Expected [COPIED_TO_TEAM_FOLDER] in sync status file, got: $syncTxt" }
+          if (-not ($out -match 'Laptop blocked')) { throw "Expected Laptop blocked banner on exit 1" }
+          # Verify -AttemptId is reused without self-reconciling to INTERRUPTED.
+          $reuseId = 'win-ci-reuse-1234'
+          $reuseDir = Join-Path (Join-Path $state 'attempts') $reuseId
+          New-Item -ItemType Directory -Force -Path $reuseDir | Out-Null
+          Write-TextAtomic (Join-Path $reuseDir 'attempt.json') ('{"attemptId":"' + $reuseId + '","result":"IN_PROGRESS","pid":0,"processStartEpochMs":0,"finishedAtEpochMs":0,"exitCode":""}')
+          Write-TextAtomic (Join-Path $reuseDir 'events.log') "2026-12-31 [PHASE] launcher-start: seeded`n"
+          $prevEap2 = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ps1Path -AttemptId $reuseId -CheckOnly -NoLaunch -SkipRobotCheck -HubDir $hub -InstallDir $inst -StateDir $state -OnlyChecks 'windows_version' > $null 2>&1
+          $ErrorActionPreference = $prevEap2
+          $reuseJson = Get-Content -LiteralPath (Join-Path $reuseDir 'attempt.json') -Raw -Encoding UTF8
+          if ($reuseJson -match 'INTERRUPTED') { throw "Self-reconciled reused -AttemptId to INTERRUPTED!" }
+          if (-not ($reuseJson -match '"result"\s*:\s*"SUCCESS"')) { throw "Expected reused -AttemptId to finish SUCCESS, got: $reuseJson" }
+          Write-Host "End-to-end -CheckOnly and attempt-id reuse OK ($syncTxt)"
           exit 0
 
       - name: Run check-laptop.cmd --check --no-launch
@@ -260,14 +301,14 @@ jobs:
             echo Expected exit code 1 when Driver Station is absent, got %RC%
             exit /b 1
           )
-          findstr /C:"Laptop required checks passed." "%RUNNER_TEMP%\cmd-out.txt" >nul
+          findstr /C:"Laptop checks passed" "%RUNNER_TEMP%\cmd-out.txt" >nul
           if not errorlevel 1 (
             echo Failure exit printed success banner!
             exit /b 1
           )
-          findstr /C:"Drive report sync" "%RUNNER_TEMP%\cmd-out.txt" >nul
+          findstr /C:"Evidence status" "%RUNNER_TEMP%\cmd-out.txt" >nul
           if errorlevel 1 (
-            echo Missing Drive report sync line!
+            echo Missing Evidence status line!
             exit /b 1
           )
           REM Also verify PS 5.1 syntax of check-laptop.cmd interactive menu branch by invoking --help-less invalid flag (rc=2).
@@ -288,10 +329,10 @@ jobs:
             echo Expected interactive check-only exit 1, got %IRC%
             exit /b 1
           )
-          findstr /C:"Drive report sync:" "%RUNNER_TEMP%\cmd-interactive.txt" >nul
+          findstr /C:"Evidence status    :" "%RUNNER_TEMP%\cmd-interactive.txt" >nul
           if errorlevel 1 (
             type "%RUNNER_TEMP%\cmd-interactive.txt"
-            echo Missing bottom Drive report sync line in interactive output!
+            echo Missing bottom Evidence status line in interactive output!
             exit /b 1
           )
           REM Verify Start-Practice bundle-manifest verification (valid bundle runs; tampered bundle fails closed before PS1).
@@ -335,6 +376,66 @@ jobs:
             echo Expected -OpenSetup to be forwarded to setup-ct-laptop.ps1!
             exit /b 1
           )
+          REM Verify spaces in Drive path, early attempt records for corrupt bundle and missing helper, unwritable FLUX_STATE_DIR blocking --repair, and [I] exit-code propagation.
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$s = Join-Path $env:RUNNER_TEMP 'My Drive\FLUX 10413 Hub'; if (Test-Path $s) { Remove-Item -Recurse -Force $s }; $b = Join-Path $s 'bundles\v2027.1.4-ci'; New-Item -ItemType Directory -Force -Path $b | Out-Null; Copy-Item 'scripts\check-laptop.cmd' (Join-Path $s 'Start-Practice.cmd'); [IO.File]::WriteAllText((Join-Path $b 'setup-ct-laptop.ps1'), 'Write-Host BAD', (New-Object Text.UTF8Encoding($false))); [IO.File]::WriteAllText((Join-Path $b 'bundle-manifest.sha256'), ('0' * 64) + '  setup-ct-laptop.ps1', (New-Object Text.UTF8Encoding($false)))"
+          set "FLUX_STATE_DIR=%RUNNER_TEMP%\st-badbundle"
+          if exist "%FLUX_STATE_DIR%" rmdir /s /q "%FLUX_STATE_DIR%"
+          call "%RUNNER_TEMP%\My Drive\FLUX 10413 Hub\Start-Practice.cmd" --check --no-launch --skip-robot > "%RUNNER_TEMP%\cmd-spacebad.txt" 2>&1
+          if not "%ERRORLEVEL%"=="1" (
+            type "%RUNNER_TEMP%\cmd-spacebad.txt"
+            echo Expected exit 1 for corrupt bundle under path with spaces
+            exit /b 1
+          )
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$a = @(Get-ChildItem -LiteralPath (Join-Path $env:FLUX_STATE_DIR 'attempts') -Directory); if ($a.Count -ne 1) { throw 'Expected 1 attempt dir for corrupt bundle' }; $j = Get-Content (Join-Path $a[0].FullName 'attempt.json') -Raw | ConvertFrom-Json; if ($j.result -ne 'FAILED' -or $j.lastPhase -ne 'bundle-verify') { throw ('Unexpected bundle attempt: ' + $j.result + '/' + $j.lastPhase) }"
+          if errorlevel 1 exit /b 1
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$m = Join-Path $env:RUNNER_TEMP 'cmd-missing'; if (Test-Path $m) { Remove-Item -Recurse -Force $m }; New-Item -ItemType Directory -Force -Path $m | Out-Null; Copy-Item 'scripts\check-laptop.cmd' (Join-Path $m 'Start-Practice.cmd')"
+          set "FLUX_STATE_DIR=%RUNNER_TEMP%\st-missing"
+          if exist "%FLUX_STATE_DIR%" rmdir /s /q "%FLUX_STATE_DIR%"
+          call "%RUNNER_TEMP%\cmd-missing\Start-Practice.cmd" --check <nul > "%RUNNER_TEMP%\cmd-miss.txt" 2>&1
+          if not "%ERRORLEVEL%"=="2" (
+            echo Expected exit 2 for missing setup-ct-laptop.ps1
+            exit /b 1
+          )
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$a = @(Get-ChildItem -LiteralPath (Join-Path $env:FLUX_STATE_DIR 'attempts') -Directory); if ($a.Count -ne 1) { throw 'Expected 1 attempt dir for missing helper' }; $j = Get-Content (Join-Path $a[0].FullName 'attempt.json') -Raw | ConvertFrom-Json; if ($j.result -ne 'FAILED' -or $j.lastPhase -ne 'find-helper') { throw ('Unexpected missing-helper attempt: ' + $j.result + '/' + $j.lastPhase) }"
+          if errorlevel 1 exit /b 1
+          REM Unwritable FLUX_STATE_DIR (regular file blocking directory creation) blocks --repair with exit 1.
+          echo locked > "%RUNNER_TEMP%\st-file"
+          set "FLUX_STATE_DIR=%RUNNER_TEMP%\st-file"
+          call "%RUNNER_TEMP%\cmd-bhub\Start-Practice.cmd" --repair --no-launch --skip-robot > "%RUNNER_TEMP%\cmd-ro.txt" 2>&1
+          if not "%ERRORLEVEL%"=="1" (
+            type "%RUNNER_TEMP%\cmd-ro.txt"
+            echo Expected exit 1 when FLUX_STATE_DIR is unwritable during --repair
+            exit /b 1
+          )
+          findstr /C:"Report not saved" "%RUNNER_TEMP%\cmd-ro.txt" >nul
+          if errorlevel 1 (
+            type "%RUNNER_TEMP%\cmd-ro.txt"
+            echo Expected explicit Report not saved message!
+            exit /b 1
+          )
+          REM Interactive post-run [I] propagates non-zero helper exit code on [Q].
+          set "FLUX_STATE_DIR=%RUNNER_TEMP%\st-wizrc"
+          if exist "%FLUX_STATE_DIR%" rmdir /s /q "%FLUX_STATE_DIR%"
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$d = Join-Path $env:RUNNER_TEMP 'cmd-wiz'; if (Test-Path $d) { Remove-Item -Recurse -Force $d }; New-Item -ItemType Directory -Force -Path $d | Out-Null; Copy-Item 'scripts\check-laptop.cmd' (Join-Path $d 'Start-Practice.cmd'); [IO.File]::WriteAllText((Join-Path $d 'setup-ct-laptop.ps1'), 'param([switch]$OpenSetup, [string]$WizardStatusFile, [Parameter(ValueFromRemainingArguments=$true)]$Rest) if ($OpenSetup) { if ($WizardStatusFile) { Set-Content -LiteralPath $WizardStatusFile -Value ''Blocked - test'' }; exit 4 }; exit 0', (New-Object Text.UTF8Encoding($false)))"
+          (
+            echo 1
+            echo I
+            echo Q
+          ) > "%RUNNER_TEMP%\cmd-wiz-in.txt"
+          call "%RUNNER_TEMP%\cmd-wiz\Start-Practice.cmd" < "%RUNNER_TEMP%\cmd-wiz-in.txt" > "%RUNNER_TEMP%\cmd-wiz-out.txt" 2>&1
+          if not "%ERRORLEVEL%"=="4" (
+            type "%RUNNER_TEMP%\cmd-wiz-out.txt"
+            echo Expected post-run [I] exit code 4 to propagate on [Q], got %ERRORLEVEL%
+            exit /b 1
+          )
+          REM Verify findstr IN_PROGRESS guard does not clobber a finalized SUCCESS attempt whose summary mentions IN_PROGRESS.
+          set "FLUX_STATE_DIR=%RUNNER_TEMP%\st-nocl"
+          if exist "%FLUX_STATE_DIR%" rmdir /s /q "%FLUX_STATE_DIR%"
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$d = Join-Path $env:RUNNER_TEMP 'cmd-nocl'; if (Test-Path $d) { Remove-Item -Recurse -Force $d }; New-Item -ItemType Directory -Force -Path $d | Out-Null; Copy-Item 'scripts\check-laptop.cmd' (Join-Path $d 'Start-Practice.cmd'); [IO.File]::WriteAllText((Join-Path $d 'setup-ct-laptop.ps1'), 'param([string]$AttemptId, [string]$StateDir, [Parameter(ValueFromRemainingArguments=$true)]$Rest) $f = Join-Path (Join-Path (Join-Path $StateDir ''attempts'') $AttemptId) ''attempt.json''; [IO.File]::WriteAllText($f, ''{\"attemptId\":\"'' + $AttemptId + ''\",\"result\": \"SUCCESS\",\"summary\": \"prior IN_PROGRESS cleared\"}'', (New-Object Text.UTF8Encoding($false))); exit 0', (New-Object Text.UTF8Encoding($false)))"
+          call "%RUNNER_TEMP%\cmd-nocl\Start-Practice.cmd" --check --no-launch --skip-robot >nul 2>&1
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$a = @(Get-ChildItem -LiteralPath (Join-Path $env:FLUX_STATE_DIR 'attempts') -Directory); $j = Get-Content (Join-Path $a[0].FullName 'attempt.json') -Raw; if (-not ($j -match 'prior IN_PROGRESS cleared')) { throw ('Clobbered finalized attempt.json: ' + $j) }"
+          if errorlevel 1 exit /b 1
+          set "FLUX_STATE_DIR="
           exit /b 0
 
       - name: Compile FluxTray with Windows javac @argfile (UT-09 compile check)

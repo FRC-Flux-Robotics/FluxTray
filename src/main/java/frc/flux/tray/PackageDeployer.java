@@ -282,6 +282,7 @@ public final class PackageDeployer {
   private volatile String lastDeployRestartWarning = "";
   private volatile List<String> lastDeployDifferingCsvs = List.of();
   private volatile boolean lastDeploySwapped = false;
+  private volatile boolean lastDeployModifiedController = false;
   private volatile boolean lastStablePromoted = false;
   private volatile boolean lastDeployCleanStable = false;
   private volatile RobotHeartbeatGuard.HeartbeatSample lastPreRestartSample = null;
@@ -374,6 +375,180 @@ public final class PackageDeployer {
 
   public boolean didLastDeploySwapConfigs() {
     return lastDeploySwapped;
+  }
+
+  public boolean didLastDeployModifyController() {
+    return lastDeployModifiedController;
+  }
+
+  /** Read-only summary of whether both recovery code and recovery settings are readable. */
+  public record RecoveryCopyStatus(String state, String summary) {
+    public boolean isReadable() {
+      return "READABLE".equals(state);
+    }
+  }
+
+  /**
+   * Checks both recovery code ({@code jars/prev_stable.jar}) and recovery settings ({@code
+   * jars/prev_stable_deploy/}, {@code deploy-stamp.json}, {@code configs/parameters.csv}) without
+   * writing to the controller.
+   */
+  public static RecoveryCopyStatus inspectRecoveryCopy(RobotFileOps robot) {
+    try {
+      String jarSha = robot.remoteFileSha256("jars/prev_stable.jar");
+      boolean jarReadable = jarSha != null && !jarSha.isBlank();
+      String deploySha = robot.remoteDirectorySha256("jars/prev_stable_deploy");
+      boolean deployReadable = deploySha != null && !deploySha.isBlank();
+      String rawStamp =
+          robot.readRemoteText("jars/prev_stable_deploy/" + FluxContracts.DEPLOY_STAMP_FILENAME);
+      DeployStamp stamp = DeployStamp.fromJson(rawStamp);
+      boolean stampValid =
+          stamp != null
+              && !stamp.packageName().isBlank()
+              && !stamp.gitSha().isBlank()
+              && "STABLE".equalsIgnoreCase(stamp.channel());
+      String rawParams = robot.readRemoteText("jars/prev_stable_deploy/configs/parameters.csv");
+      boolean paramsReadable = rawParams != null && !rawParams.isBlank();
+      if (!jarReadable && !deployReadable) {
+        return new RecoveryCopyStatus(
+            "MISSING", "jars/prev_stable.jar and jars/prev_stable_deploy are absent or unreadable");
+      }
+      List<String> problems = new ArrayList<>();
+      if (!jarReadable) {
+        problems.add("jars/prev_stable.jar missing/unreadable");
+      }
+      if (!deployReadable) {
+        problems.add("jars/prev_stable_deploy missing/unreadable");
+      }
+      if (!stampValid) {
+        problems.add("prev_stable_deploy/deploy-stamp.json missing/invalid");
+      }
+      if (!paramsReadable) {
+        problems.add("prev_stable_deploy/configs/parameters.csv missing/unreadable");
+      }
+      if (!problems.isEmpty()) {
+        return new RecoveryCopyStatus("INCOMPLETE", String.join("; ", problems));
+      }
+      return new RecoveryCopyStatus(
+          "READABLE",
+          stamp.packageName()
+              + " git="
+              + stamp.gitSha()
+              + (stamp.configSha().isBlank() ? "" : " cfg=" + stamp.configSha()));
+    } catch (IOException | RuntimeException ex) {
+      String msg = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
+      return new RecoveryCopyStatus("UNKNOWN", msg);
+    }
+  }
+
+  /**
+   * Returns the live {@link DeployStamp} if the controller already runs the exact clean {@code
+   * STABLE} package, matching deploy config, fresh {@code DISABLED} heartbeat, matching {@code
+   * run-meta.json}, and readable matching {@code jars/prev_stable.*} recovery copy. Strictly
+   * read-only on the controller.
+   */
+  static Optional<DeployStamp> checkAlreadyVerifiedStable(
+      Path fluxPkgZip, RobotFileOps robot, String expectedRobotId) throws IOException {
+    if (fluxPkgZip == null || !Files.isRegularFile(fluxPkgZip)) {
+      return Optional.empty();
+    }
+    Path tempExtract = null;
+    try {
+      tempExtract = Files.createTempDirectory("fluxpkg-verify-");
+      PackageArchiveValidator.extractZip(fluxPkgZip, tempExtract);
+      PackageManifest manifest =
+          PackageArchiveValidator.validateExtractedPackage(
+              tempExtract, fluxPkgZip.getFileName().toString(), robot.controllerPlatform());
+      if (!"STABLE".equalsIgnoreCase(manifest.channel()) || manifest.gitDirty()) {
+        return Optional.empty();
+      }
+      try {
+        PackageArchiveValidator.validateRemoteArchitecture(
+            manifest.targetPlatform(), robot.readControllerArchitecture());
+      } catch (PackageValidationException archMismatch) {
+        return Optional.empty();
+      }
+      RobotHeartbeatGuard.HeartbeatSample sample = robot.readRobotStateHeartbeatSample();
+      long nowMs = robot.clockMs().getAsLong();
+      if (new PostRestartVerifier.FreshnessTracker(null, 0L)
+              .checkFreshDisabled(sample, nowMs, false)
+          != null) {
+        return Optional.empty();
+      }
+      RobotFileOps.HeartbeatStatus hb = sample != null ? sample.status() : null;
+      if (expectedRobotId != null
+          && FluxContracts.isKnownRobotId(expectedRobotId)
+          && (hb == null || !expectedRobotId.equalsIgnoreCase(hb.robotId()))) {
+        return Optional.empty();
+      }
+      String activeJarTarget = robot.resolveActiveJarRemotePath();
+      String incomingJarSha = DriveWatcher.sha256File(tempExtract.resolve(DEFAULT_JAR_NAME));
+      String liveJarSha = robot.remoteFileSha256(activeJarTarget);
+      if (liveJarSha == null || !liveJarSha.equalsIgnoreCase(incomingJarSha)) {
+        return Optional.empty();
+      }
+      String rawLiveStamp = robot.readRemoteText(REMOTE_DEPLOY_STAMP_PATH);
+      DeployStamp liveStamp = DeployStamp.fromJson(rawLiveStamp);
+      if (liveStamp == null
+          || !"STABLE".equalsIgnoreCase(liveStamp.channel())
+          || !manifest.packageName().equals(liveStamp.packageName())
+          || !manifest.gitSha().equalsIgnoreCase(liveStamp.gitSha())
+          || !manifest.configSha().equalsIgnoreCase(liveStamp.configSha())) {
+        return Optional.empty();
+      }
+      String rawDirective = robot.readRemoteText("deploy/configs/" + FluxFig.ACTIVE_PROFILE_FILE);
+      if (rawDirective != null && !rawDirective.isBlank()) {
+        try {
+          FluxFig.ActiveProfileDirective dir = FluxFig.parseActiveProfileDirective(rawDirective);
+          if (dir.mode() != FluxFig.Mode.PRODUCTION
+              || !"STABLE".equalsIgnoreCase(dir.channel())
+              || (dir.preset() != null
+                  && !dir.preset().isBlank()
+                  && !"STABLE".equalsIgnoreCase(dir.preset()))) {
+            return Optional.empty();
+          }
+        } catch (IllegalArgumentException badDir) {
+          return Optional.empty();
+        }
+      }
+      Path deployDir = tempExtract.resolve("deploy");
+      Files.createDirectories(deployDir);
+      if (!detectPackageVsLiveConfigDiffs(deployDir.resolve("configs"), robot).isEmpty()) {
+        return Optional.empty();
+      }
+      Files.writeString(
+          deployDir.resolve(FluxContracts.DEPLOY_STAMP_FILENAME),
+          rawLiveStamp,
+          StandardCharsets.UTF_8);
+      String expectedDeploySha = RobotFileOps.localDirectorySha256(deployDir);
+      String liveDeploySha = robot.remoteDirectorySha256("deploy");
+      if (liveDeploySha == null || !expectedDeploySha.equalsIgnoreCase(liveDeploySha)) {
+        return Optional.empty();
+      }
+      if (PostRestartVerifier.verifyBootRunMeta(
+              robot, PostRestartVerifier.Expectation.forPackage(liveStamp, expectedRobotId), -1L)
+          != null) {
+        return Optional.empty();
+      }
+      Path pkgConfigsDir = deployDir.resolve("configs");
+      boolean hasParams = Files.isRegularFile(pkgConfigsDir.resolve("parameters.csv"));
+      String stableCfgSha = hasParams ? new FluxFig(pkgConfigsDir).getConfigSha256() : null;
+      if (verifyRecoveryCopy(
+              robot,
+              incomingJarSha,
+              liveDeploySha,
+              manifest.packageName(),
+              manifest.gitSha(),
+              manifest.configSha(),
+              stableCfgSha,
+              hasParams)
+          != null) {
+        return Optional.empty();
+      }
+      return Optional.of(liveStamp);
+    } finally {
+      PackageArchiveValidator.deleteRecursively(tempExtract);
+    }
   }
 
   /**
@@ -512,6 +687,7 @@ public final class PackageDeployer {
     lastDeployRestartWarning = "";
     lastDeployDifferingCsvs = List.of();
     lastDeploySwapped = false;
+    lastDeployModifiedController = false;
     lastStablePromoted = false;
     lastDeployCleanStable = false;
     lastPreRestartSample = null;
@@ -583,6 +759,7 @@ public final class PackageDeployer {
       if (!progress.jarUploaded) {
         if (remoteActiveJarSha == null || !remoteActiveJarSha.equalsIgnoreCase(incomingJarSha)) {
           robot.uploadFileAtomic(jarPath, activeJarTarget);
+          lastDeployModifiedController = true;
         }
         progress.jarUploaded = true;
       }
@@ -630,6 +807,7 @@ public final class PackageDeployer {
           robot.replaceRemoteDirectoryAtomic(deployDir, "deploy");
           progress.deploySwapped = true;
           lastDeploySwapped = true;
+          lastDeployModifiedController = true;
         } catch (IOException | RuntimeException deployEx) {
           try {
             if (progress.hadPreviousJar && robot.remoteFileExists("jars/prev_1.jar")) {
@@ -669,6 +847,7 @@ public final class PackageDeployer {
       if (!progress.restarted) {
         robot.restartRobotCode();
         progress.restarted = true;
+        lastDeployModifiedController = true;
       }
 
       // UT-05: promote jars/prev_stable.* only after a new JVM instance reports DISABLED with the

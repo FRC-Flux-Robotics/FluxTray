@@ -60,6 +60,7 @@ public final class TrayLabels {
   public static final String BTN_ATTACH_NOTE = "Attach Note...";
   public static final String BTN_LINK_VIDEO = "Link Phone Video...";
   public static final String BTN_RETRY_MISSING = "Retry Missing Files";
+  public static final String BTN_CONFIRM_MENTOR = "Confirm Mentor Received...";
   public static final String BTN_DISMISS_ALERT = "Dismiss Alert";
   public static final String BTN_DISMISS_ALERTS = "Dismiss Alerts";
   public static final String BTN_RESET_SETTINGS_STABLE = "Reset Settings to STABLE (keeps code)...";
@@ -126,6 +127,7 @@ public final class TrayLabels {
     kv(sb, "authoritativeUpdateRepo", GitHubReleaseUpdater.DEFAULT_REPO, true, "  ");
     kv(sb, "unverifiedPrefix", PostRestartVerifier.UNVERIFIED_PREFIX, true, "  ");
     kv(sb, "laptopCheckLauncher", TrayBootstrapConsole.LAPTOP_CHECK_LAUNCHER_NAME, true, "  ");
+    kv(sb, "driveEntryLauncher", TrayBootstrapConsole.DRIVE_ENTRY_LAUNCHER_NAME, true, "  ");
     kv(sb, "presetPracticeSuffix", PRESET_PRACTICE_SUFFIX, true, "  ");
 
     sb.append("  \"statuses\": [\n");
@@ -199,6 +201,7 @@ public final class TrayLabels {
             BTN_ATTACH_NOTE,
             BTN_LINK_VIDEO,
             BTN_RETRY_MISSING,
+            BTN_CONFIRM_MENTOR,
             BTN_DISMISS_ALERT,
             BTN_RESET_SETTINGS_STABLE,
             BTN_CHECK_NOW,

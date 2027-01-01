@@ -58,11 +58,25 @@ public final class ProblemReportStore {
       DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss", Locale.ROOT).withZone(ZoneOffset.UTC);
 
   public enum DeliveryState {
-    LOCAL,
-    QUEUED,
-    COPIED,
-    VERIFIED,
-    FAILED
+    LOCAL("Evidence saved locally"),
+    QUEUED("Queued"),
+    COPIED("Queued"),
+    VERIFIED("Copied to team folder"),
+    MENTOR_CONFIRMED("Mentor confirmed"),
+    FAILED("Delivery blocked");
+
+    private final String displayLabel;
+
+    DeliveryState(String displayLabel) {
+      this.displayLabel = displayLabel;
+    }
+
+    /**
+     * Plain-language delivery label; only {@link #MENTOR_CONFIRMED} means another device opened it.
+     */
+    public String displayLabel() {
+      return displayLabel;
+    }
   }
 
   public record ReportContext(
@@ -359,7 +373,8 @@ public final class ProblemReportStore {
     ProblemReport existing =
         readReport(dir)
             .orElseThrow(() -> new IOException("Problem report not found: " + incidentId));
-    if (existing.deliveryState() == DeliveryState.VERIFIED) {
+    if (existing.deliveryState() == DeliveryState.VERIFIED
+        || existing.deliveryState() == DeliveryState.MENTOR_CONFIRMED) {
       return existing;
     }
     ProblemReport updated =
@@ -519,7 +534,9 @@ public final class ProblemReportStore {
                 copied.symptoms(),
                 expectedSha,
                 zipName,
-                "Verified in team folder (" + zipName + ", SHA-256 matched; Drive uploads online).",
+                "Copied to team folder ("
+                    + zipName
+                    + ", SHA-256 matched locally; not yet mentor confirmed on another device).",
                 dir,
                 localZip);
         writer.writeStringAtomic(dir.resolve(INCIDENT_JSON), formatIncidentJson(verified), true);
@@ -570,6 +587,46 @@ public final class ProblemReportStore {
         return failed;
       }
     }
+  }
+
+  /**
+   * Manually records that a mentor on another device opened this problem report archive. Never set
+   * automatically from a local Drive folder copy.
+   */
+  public ProblemReport confirmMentorReceived(String incidentId, String note) throws IOException {
+    Path dir = reportsRoot.resolve(sanitizeId(incidentId));
+    ProblemReport existing =
+        readReport(dir)
+            .orElseThrow(() -> new IOException("Problem report not found: " + incidentId));
+    if (existing.deliveryState() != DeliveryState.VERIFIED
+        && existing.deliveryState() != DeliveryState.MENTOR_CONFIRMED) {
+      throw new IOException(
+          "Report must be copied to the team folder before marking mentor confirmed (current: "
+              + existing.deliveryState().displayLabel()
+              + ").");
+    }
+    String cleanNote = sanitize(note != null ? note.replace('\r', ' ').replace('\n', ' ') : "");
+    String detail =
+        cleanNote.isBlank()
+            ? "Mentor confirmed opening the matching receipt on another device."
+            : "Mentor confirmed: " + cleanNote;
+    ProblemReport confirmed =
+        new ProblemReport(
+            existing.incidentId(),
+            existing.sourceAttemptId(),
+            existing.autoSaved(),
+            DeliveryState.MENTOR_CONFIRMED,
+            existing.createdAtEpochMs(),
+            clockMs.getAsLong(),
+            existing.robotName(),
+            existing.symptoms(),
+            existing.localZipSha256(),
+            existing.deliveredFileName(),
+            detail,
+            existing.reportDir(),
+            existing.localZip());
+    writer.writeStringAtomic(dir.resolve(INCIDENT_JSON), formatIncidentJson(confirmed), true);
+    return confirmed;
   }
 
   /** Exports a verified sanitized ZIP directly to a removable USB drive folder or ZIP path. */

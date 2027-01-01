@@ -97,6 +97,9 @@ final class TrayLabelsTest {
         json.contains("  \"laptopCheckLauncher\": \"check-laptop.cmd\",\n"),
         "Catalog includes literal laptop check launcher");
     assertTrue(
+        json.contains("  \"driveEntryLauncher\": \"Start-Practice.cmd\",\n"),
+        "Catalog includes literal Drive entry launcher");
+    assertTrue(
         json.contains("  \"presetPracticeSuffix\": \"[Practice]\",\n"),
         "Catalog includes literal preset practice suffix");
     assertTrue(

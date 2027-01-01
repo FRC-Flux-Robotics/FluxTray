@@ -170,31 +170,55 @@ public final class TrayUi {
     }
   }
 
-  static void launch(FluxTrayCli.ParsedCommand cmd, String[] rawArgs, LongSupplier clockMs)
+  private static String nonBlankOption(
+      FluxTrayCli.ParsedCommand cmd, String flag, String fallback) {
+    String raw = cmd.optionOrNull(flag);
+    return (raw != null && !raw.isBlank()) ? raw.trim() : fallback;
+  }
+
+  static int launch(FluxTrayCli.ParsedCommand cmd, String[] rawArgs, LongSupplier clockMs)
       throws AWTException {
+    Path stateDir = FluxTrayMain.resolveStateDir(cmd);
     if (GraphicsEnvironment.isHeadless() || !SystemTray.isSupported()) {
       System.out.println(
           "FluxTray: Headless environment detected (SystemTray UI not supported on this display)."
               + " Use explicit CLI verbs such as --pull-logs or --help.");
-      return;
+      if (cmd.hasFlag("--open-setup")) {
+        String reqId = cmd.optionOrNull("--setup-request-id");
+        String attId = cmd.optionOrNull("--attempt-id");
+        RobotSetupStateStore.writeSetupAck(
+            stateDir,
+            new RobotSetupStateStore.SetupAck(
+                reqId != null ? reqId : "",
+                attId != null ? attId : "",
+                "FAILED",
+                ProcessHandle.current().pid(),
+                clockMs.getAsLong(),
+                "SystemTray/GUI is not supported on this display."));
+        return 1;
+      }
+      return 0;
     }
 
     Path hubDir =
         Path.of(
-            cmd.optionOrDefault(
-                "--hub", System.getProperty("flux.hub.dir", RunPullPipeline.DEFAULT_HUB_DIR_NAME)));
+            nonBlankOption(
+                cmd,
+                "--hub",
+                System.getProperty("flux.hub.dir", RunPullPipeline.DEFAULT_HUB_DIR_NAME)));
     Path codeDir =
         Path.of(
-            cmd.optionOrDefault(
+            nonBlankOption(
+                cmd,
                 "--code-dir",
                 System.getProperty("flux.code.dir", hubDir.resolve("code").toString())));
     Path logsDir =
         Path.of(
-            cmd.optionOrDefault(
+            nonBlankOption(
+                cmd,
                 "--logs-dir",
                 System.getProperty("flux.logs.dir", hubDir.resolve("logs").toString())));
     Path dsLogDir = Path.of(cmd.optionOrDefault("--ds-logs", FluxTrayMain.DEFAULT_DS_LOGS_DIR));
-    Path stateDir = FluxTrayMain.resolveStateDir(cmd);
     Path logFile =
         Path.of(cmd.optionOrDefault("--log-file", stateDir.resolve("fluxtray.log").toString()));
     Path lockFile = stateDir.resolve(SingleInstanceLock.LOCK_FILE_NAME);
@@ -203,11 +227,39 @@ public final class TrayUi {
     try {
       Optional<SingleInstanceLock> acquired = SingleInstanceLock.tryAcquire(lockFile);
       if (acquired.isEmpty()) {
+        if (cmd.hasFlag("--open-setup")) {
+          RobotSetupStateStore.SetupRequest fwd =
+              new RobotSetupStateStore.SetupRequest(
+                  cmd.optionOrDefault("--setup-request-id", ""),
+                  cmd.optionOrDefault("--attempt-id", ""),
+                  cmd.optionOrDefault("--robot", ""),
+                  cmd.optionOrDefault("--host", ""),
+                  clockMs.getAsLong());
+          try {
+            RobotSetupStateStore.writeSetupRequest(stateDir, fwd);
+          } catch (IOException fwdEx) {
+            RobotSetupStateStore.writeSetupAck(
+                stateDir,
+                new RobotSetupStateStore.SetupAck(
+                    fwd.requestId(),
+                    fwd.attemptId(),
+                    "FAILED",
+                    ProcessHandle.current().pid(),
+                    clockMs.getAsLong(),
+                    "Could not forward open-setup request: " + fwdEx.getMessage()));
+            String errMsg =
+                "Another FluxTray instance is running and open-setup request could not be written: "
+                    + fwdEx.getMessage();
+            FluxTrayMain.appendTrayLog(logFile, "ERROR", errMsg);
+            System.err.println("FluxTray ERROR: " + errMsg);
+            return 1;
+          }
+        }
         String msg =
             "Another FluxTray instance is already running (lock held: " + lockFile + "); exiting.";
         FluxTrayMain.appendTrayLog(logFile, "WARN", msg);
         System.err.println("FluxTray: " + msg);
-        return;
+        return 0;
       }
       instanceLock = acquired.get();
     } catch (IOException lockEx) {
@@ -215,7 +267,19 @@ public final class TrayUi {
           "Failed to acquire single-instance lock " + lockFile + ": " + lockEx.getMessage();
       FluxTrayMain.appendTrayLog(logFile, "ERROR", msg);
       System.err.println("FluxTray: " + msg);
-      return;
+      if (cmd.hasFlag("--open-setup")) {
+        RobotSetupStateStore.writeSetupAck(
+            stateDir,
+            new RobotSetupStateStore.SetupAck(
+                cmd.optionOrDefault("--setup-request-id", ""),
+                cmd.optionOrDefault("--attempt-id", ""),
+                "FAILED",
+                ProcessHandle.current().pid(),
+                clockMs.getAsLong(),
+                msg));
+        return 1;
+      }
+      return 0;
     }
 
     RobotSafetyLockout lockout = new RobotSafetyLockout();
@@ -337,6 +401,15 @@ public final class TrayUi {
     }
     List<AttemptJournal.AttemptRecord> recovered =
         controller.attemptJournal().reconcileInterruptedOnStartup();
+    long curStartMs =
+        ProcessHandle.current()
+            .info()
+            .startInstant()
+            .map(java.time.Instant::toEpochMilli)
+            .orElse(0L);
+    controller
+        .setupStore()
+        .reconcileInterruptedOnStartup(null, ProcessHandle.current().pid(), curStartMs);
     if (!recovered.isEmpty()) {
       notify.notify(
           "WARN",
@@ -444,29 +517,74 @@ public final class TrayUi {
     AtomicReference<RobotSetupDialog> setupDialogRef = new AtomicReference<>();
     String initialSetupRobot = cmd.optionOrNull("--robot");
     String initialSetupHost = cmd.optionOrNull("--host");
-    Runnable openSetupDialog =
-        () ->
+    java.util.function.Consumer<RobotSetupStateStore.SetupRequest> openSetupWithRequest =
+        req ->
             runOnEdt(() -> {
-              RobotSetupDialog existing = setupDialogRef.get();
-              if (existing != null && existing.isOpen()) {
-                existing.showAndPauseAutoDeploy();
-                return;
-              }
-              Path defaultStable = findDefaultStablePackage(defaultBrowseDir, hubDir);
-              RobotSetupDialog created =
-                  new RobotSetupDialog(
-                      controller,
-                      runningJarPath,
+              String reqId = req != null ? req.requestId() : "";
+              String attId = req != null ? req.attemptId() : "";
+              String reqRobot =
+                  (req != null && !req.robotId().isBlank()) ? req.robotId() : initialSetupRobot;
+              String reqHost =
+                  (req != null && !req.host().isBlank()) ? req.host() : initialSetupHost;
+              try {
+                RobotSetupDialog existing = setupDialogRef.get();
+                RobotSetupDialog target;
+                if (existing != null && existing.isOpen()) {
+                  existing.setActiveRequest(reqRobot, reqHost, attId);
+                  existing.showAndPauseAutoDeploy();
+                  target = existing;
+                } else {
+                  Path defaultStable = findDefaultStablePackage(defaultBrowseDir, hubDir);
+                  RobotSetupDialog created =
+                      new RobotSetupDialog(
+                          controller,
+                          runningJarPath,
+                          stateDir,
+                          defaultStable,
+                          defaultBrowseDir,
+                          reqRobot,
+                          reqHost,
+                          attId,
+                          setAutoDeployPausedUi,
+                          controller::recordUserAlert);
+                  setupDialogRef.set(created);
+                  created.showAndPauseAutoDeploy();
+                  target = created;
+                }
+                if (!reqId.isBlank()) {
+                  boolean opened = target.isOpen();
+                  RobotSetupStateStore.writeSetupAck(
                       stateDir,
-                      defaultStable,
-                      defaultBrowseDir,
-                      initialSetupRobot,
-                      initialSetupHost,
-                      setAutoDeployPausedUi,
-                      controller::recordUserAlert);
-              setupDialogRef.set(created);
-              created.showAndPauseAutoDeploy();
+                      new RobotSetupStateStore.SetupAck(
+                          reqId,
+                          attId,
+                          opened ? "OPENED" : "FAILED",
+                          ProcessHandle.current().pid(),
+                          clockMs.getAsLong(),
+                          opened
+                              ? "Guided Initialize Robot window is open (read-only until"
+                                  + " confirmed)."
+                              : "Guided Initialize Robot window did not become visible."));
+                }
+              } catch (RuntimeException ex) {
+                if (!reqId.isBlank()) {
+                  RobotSetupStateStore.writeSetupAck(
+                      stateDir,
+                      new RobotSetupStateStore.SetupAck(
+                          reqId,
+                          attId,
+                          "FAILED",
+                          ProcessHandle.current().pid(),
+                          clockMs.getAsLong(),
+                          ex.getMessage() != null ? ex.getMessage() : ex.toString()));
+                }
+                controller.recordUserAlert(
+                    "ERROR",
+                    "Initialize Robot Failed",
+                    "Could not open wizard: " + ex.getMessage());
+              }
             });
+    Runnable openSetupDialog = () -> openSetupWithRequest.accept(null);
     Runnable openCheckLaptop =
         () ->
             runOnEdt(() -> {
@@ -686,26 +804,22 @@ public final class TrayUi {
     controller.verifyAppUpdateRelaunchOnStartup();
     LaptopUpdateStateStore.writeRelaunchReadyMarker(
         stateDir, ReleaseVersionHelper.detectCurrentVersion());
-    Path openSetupRequestFile = stateDir.resolve("open-setup.request");
     if (cmd.hasFlag("--open-setup")) {
-      try {
-        Files.deleteIfExists(openSetupRequestFile);
-      } catch (IOException ignored) {
-      }
-      openSetupDialog.run();
+      RobotSetupStateStore.consumeSetupRequest(stateDir);
+      RobotSetupStateStore.SetupRequest startupReq =
+          new RobotSetupStateStore.SetupRequest(
+              cmd.optionOrDefault("--setup-request-id", ""),
+              cmd.optionOrDefault("--attempt-id", ""),
+              cmd.optionOrDefault("--robot", ""),
+              cmd.optionOrDefault("--host", ""),
+              clockMs.getAsLong());
+      openSetupWithRequest.accept(startupReq);
     }
     scheduler.scheduleWithFixedDelay(
-        () -> {
-          try {
-            if (Files.deleteIfExists(openSetupRequestFile)) {
-              openSetupDialog.run();
-            }
-          } catch (IOException ignored) {
-          }
-        },
-        2L,
-        2L,
-        TimeUnit.SECONDS);
+        () -> RobotSetupStateStore.consumeSetupRequest(stateDir).ifPresent(openSetupWithRequest),
+        500L,
+        500L,
+        TimeUnit.MILLISECONDS);
     FluxTrayMain.appendTrayLog(
         logFile,
         "INFO",
@@ -723,6 +837,7 @@ public final class TrayUi {
             + controller.pendingFmsRunCount()
             + ")");
     System.out.println("FluxTray running in system tray (log: " + logFile + ").");
+    return 0;
   }
 
   private static Menu buildCodeMenu(
@@ -1016,7 +1131,9 @@ public final class TrayUi {
       if ("--open-setup".equalsIgnoreCase(tok)) {
         continue;
       }
-      if ("--robot".equalsIgnoreCase(tok)) {
+      if ("--robot".equalsIgnoreCase(tok)
+          || "--setup-request-id".equalsIgnoreCase(tok)
+          || "--attempt-id".equalsIgnoreCase(tok)) {
         i++;
         continue;
       }
