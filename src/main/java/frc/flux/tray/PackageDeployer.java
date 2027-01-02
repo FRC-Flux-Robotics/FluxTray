@@ -417,7 +417,10 @@ public final class PackageDeployer {
   public static RecoveryCopyStatus inspectRecoveryCopy(RobotFileOps robot) {
     try {
       String jarSha = robot.remoteFileSha256("jars/prev_stable.jar");
-      boolean jarReadable = jarSha != null && !jarSha.isBlank();
+      boolean jarReadable =
+          jarSha != null
+              && !jarSha.isBlank()
+              && !RemoteStatusProbe.EMPTY_FILE_SHA256.equalsIgnoreCase(jarSha);
       String deploySha = robot.remoteDirectorySha256("jars/prev_stable_deploy");
       boolean deployReadable = deploySha != null && !deploySha.isBlank();
       String rawStamp =
@@ -547,6 +550,12 @@ public final class PackageDeployer {
       Path pkgConfigsDir = deployDir.resolve("configs");
       boolean hasParams = Files.isRegularFile(pkgConfigsDir.resolve("parameters.csv"));
       String stableCfgSha = hasParams ? new FluxFig(pkgConfigsDir).getConfigSha256() : null;
+      if (preMeta != null
+          && (preMeta.identityUnreadable()
+              || preMeta.deployStampUnreadable()
+              || preMeta.activeProfileUnreadable())) {
+        return Optional.empty();
+      }
       String rawDirective =
           preMeta != null
               ? preMeta.activeProfileRaw()
@@ -774,7 +783,10 @@ public final class PackageDeployer {
       } catch (PackageValidationException archMismatch) {
         return Optional.empty();
       }
-      if (!meta.heartbeatError().isEmpty()) {
+      if (meta.identityUnreadable()
+          || meta.deployStampUnreadable()
+          || meta.activeProfileUnreadable()
+          || !meta.heartbeatError().isEmpty()) {
         return Optional.empty();
       }
       RobotHeartbeatGuard.HeartbeatSample sample = meta.heartbeatSample();
@@ -1432,6 +1444,13 @@ public final class PackageDeployer {
       recoveryOps.assertRobotDisabledForTransfer("restoreStable");
       if (!recoveryOps.remoteFileExists("jars/prev_stable.jar")) {
         throw new IOException("No jars/prev_stable.jar found on robot to restore.");
+      }
+      String prevJarSha = recoveryOps.remoteFileSha256("jars/prev_stable.jar");
+      if (prevJarSha == null || prevJarSha.isBlank()) {
+        throw new IOException("jars/prev_stable.jar is unreadable; refusing restore.");
+      }
+      if (RemoteStatusProbe.EMPTY_FILE_SHA256.equalsIgnoreCase(prevJarSha)) {
+        throw new IOException("jars/prev_stable.jar is empty (0 bytes); refusing restore.");
       }
       String activeJarTarget = recoveryOps.resolveActiveJarRemotePath();
       if (!recoveryOps.copyRemoteFile("jars/prev_stable.jar", activeJarTarget)) {

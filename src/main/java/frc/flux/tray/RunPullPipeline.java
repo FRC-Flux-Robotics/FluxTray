@@ -310,7 +310,8 @@ public final class RunPullPipeline {
               existingSpoolDirs, runStageDir, audioEnableMs, audioDisableMs, true);
       audioEnableMs = drained.enableMs();
       audioDisableMs = drained.disableMs();
-      recordAudioReceipt(draft, runStageDir, receiptKind, audioEnableMs);
+      recordAudioReceipt(
+          draft, runStageDir, receiptKind, audioEnableMs, !existingSpoolDirs.isEmpty());
 
       if (!toDownload.isEmpty()) {
         try {
@@ -853,9 +854,11 @@ public final class RunPullPipeline {
                   new RunReceiptStore.ArtifactStatus(
                       RunReceiptStore.ArtifactState.VERIFIED,
                       "Copied to team folder (SHA-256 matched locally; not yet mentor confirmed)"),
+                  RunReceiptStore.isMissingOrFailed(receipt.audio()),
                   false,
-                  false,
-                  "No retry needed.",
+                  RunReceiptStore.isMissingOrFailed(receipt.audio())
+                      ? "Audio is missing or empty; retry anytime on this laptop."
+                      : "No retry needed.",
                   "",
                   b.zipArchive().getFileName().toString(),
                   false,
@@ -1009,15 +1012,23 @@ public final class RunPullPipeline {
       if (needAudio) {
         Path matchedSpool = findMatchingAudioSpool(receipt.createdAtEpochMs());
         if (matchedSpool != null) {
-          copySpoolAudioIntoRunDir(matchedSpool, fetchedDir);
-          Path wav = fetchedDir.resolve(MultiMicAudioRecorder.AUDIO_FILE_NAME);
-          if (Files.isRegularFile(wav) && Files.size(wav) > 44L) {
+          Path spoolWav = matchedSpool.resolve(MultiMicAudioRecorder.AUDIO_FILE_NAME);
+          if (Files.isRegularFile(spoolWav) && Files.size(spoolWav) > 44L) {
+            copySpoolAudioIntoRunDir(matchedSpool, fetchedDir);
             audio =
                 new RunReceiptStore.ArtifactStatus(
                     RunReceiptStore.ArtifactState.VERIFIED, "Recovered from audio spool");
             consumedSpools = List.of(matchedSpool);
             recovered.add("audio");
             addedFiles = true;
+          } else if (Files.isRegularFile(spoolWav)) {
+            long emptySize = Files.size(spoolWav);
+            String detail = "mentor-audio.wav is empty (" + emptySize + " B, no PCM samples)";
+            audio =
+                new RunReceiptStore.ArtifactStatus(RunReceiptStore.ArtifactState.MISSING, detail);
+            notes.add("Pending audio spool " + detail + ".");
+          } else {
+            notes.add("Pending audio spool is missing mentor-audio.wav.");
           }
         } else {
           notes.add("No matching pending audio spool found.");
@@ -1133,7 +1144,7 @@ public final class RunPullPipeline {
           stillNeedsRobot
               || RunReceiptStore.isMissingOrFailed(archive)
               || RunReceiptStore.isMissingOrFailed(upload)
-              || audio.state() == RunReceiptStore.ArtifactState.FAILED
+              || RunReceiptStore.isMissingOrFailed(audio)
               || laptopLogs.state() == RunReceiptStore.ArtifactState.FAILED
               || (needLaptopLogs && RunReceiptStore.isMissingOrFailed(laptopLogs));
       String retryWhen =
@@ -2029,33 +2040,69 @@ public final class RunPullPipeline {
   }
 
   private void recordAudioReceipt(RunReceiptStore.ReceiptDraft draft, Path runStageDir) {
-    recordAudioReceipt(draft, runStageDir, "", 1L);
+    recordAudioReceipt(draft, runStageDir, "", 1L, true);
   }
 
   private void recordAudioReceipt(
       RunReceiptStore.ReceiptDraft draft,
       Path runStageDir,
       String receiptKind,
-      long audioEnableMs) {
+      long audioEnableMs,
+      boolean hadSpooledAudio) {
     if (draft == null) {
       return;
     }
     Path wav = runStageDir.resolve(MultiMicAudioRecorder.AUDIO_FILE_NAME);
     try {
-      if (Files.isRegularFile(wav) && Files.size(wav) > 44L) {
+      boolean exists = Files.isRegularFile(wav);
+      long size = exists ? Files.size(wav) : -1L;
+      boolean syncNoMic = isSyncExplicitlyNoMic(runStageDir);
+      if (exists && size > 44L) {
         draft.audio(
-            RunReceiptStore.ArtifactState.VERIFIED,
-            "mentor-audio.wav (" + (Files.size(wav) / 1024L) + " KB)");
-      } else if (!audioRecorder.isMicAvailable()) {
+            RunReceiptStore.ArtifactState.VERIFIED, "mentor-audio.wav (" + (size / 1024L) + " KB)");
+      } else if (exists && size == 0L) {
+        draft.audio(RunReceiptStore.ArtifactState.MISSING, "mentor-audio.wav is empty (0 B)");
+      } else if (exists && size <= 44L && (hadSpooledAudio || audioEnableMs > 0L) && !syncNoMic) {
+        draft.audio(
+            RunReceiptStore.ArtifactState.MISSING,
+            "mentor-audio.wav is empty (" + size + " B, no PCM samples)");
+      } else if (!exists
+          && hadSpooledAudio
+          && Files.isRegularFile(runStageDir.resolve(MultiMicAudioRecorder.AUDIO_SYNC_FILE_NAME))
+          && !syncNoMic) {
+        draft.audio(
+            RunReceiptStore.ArtifactState.MISSING,
+            "mentor-audio.wav missing (no audio samples recorded)");
+      } else if (!audioRecorder.isMicAvailable() || syncNoMic) {
         draft.audio(RunReceiptStore.ArtifactState.SKIPPED, "No microphone attached");
-      } else if ("MANUAL_PULL".equals(receiptKind) && audioEnableMs <= 0L) {
+      } else if ("MANUAL_PULL".equals(receiptKind) && audioEnableMs <= 0L && !hadSpooledAudio) {
         draft.audio(
             RunReceiptStore.ArtifactState.SKIPPED, "No active run recording during manual pull");
+      } else if (exists) {
+        draft.audio(
+            RunReceiptStore.ArtifactState.MISSING,
+            "mentor-audio.wav is empty (" + size + " B, no PCM samples)");
       } else {
-        draft.audio(RunReceiptStore.ArtifactState.MISSING, "No audio samples recorded");
+        draft.audio(
+            RunReceiptStore.ArtifactState.MISSING,
+            "mentor-audio.wav missing (no audio samples recorded)");
       }
     } catch (IOException ex) {
       draft.audio(RunReceiptStore.ArtifactState.FAILED, ex.getMessage());
+    }
+  }
+
+  private static boolean isSyncExplicitlyNoMic(Path runDir) {
+    Path syncFile = runDir.resolve(MultiMicAudioRecorder.AUDIO_SYNC_FILE_NAME);
+    if (!Files.isRegularFile(syncFile)) {
+      return false;
+    }
+    try {
+      Map<String, String> parsed =
+          FluxJson.parseFlatObject(Files.readString(syncFile, StandardCharsets.UTF_8));
+      return "false".equalsIgnoreCase(FluxJson.optionalString(parsed, "micAvailable", ""));
+    } catch (IOException | IllegalArgumentException ignored) {
+      return false;
     }
   }
 

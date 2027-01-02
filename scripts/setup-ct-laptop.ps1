@@ -1490,6 +1490,10 @@ $robotExpectedId = if (-not [string]::IsNullOrWhiteSpace($RobotId)) { $RobotId.T
 $robotObservedId = ""
 $robotStatusLine = ""
 $robotVerificationDepth = "NONE"
+$robotActiveSettings = "UNKNOWN"
+$robotRecoveryStatus = "UNKNOWN"
+$robotRecoverySummary = "not checked"
+$enableNotice = "Robot setup verified is not permission to enable."
 $robotHardwareHold = $true
 $robotHardwareStatus = "UNRESOLVED"
 $robotExpectedClearanceStatus = "UNRESOLVED"
@@ -1727,21 +1731,44 @@ try {
           $robotStatusLine = "Not verified — $robotReason"
           $robotNextAction = "Reconnect and retry (do not run repair on timeout)."
           Add-CheckResult "robot_diag" "REQUIRED" "FAIL" "Attached Robot (Read-Only)" $robotStatusLine $robotNextAction $false
-        } elseif ($rRes.ExitCode -eq 2) {
-          $robotDiagStatus = "NOT_CONNECTED"
-          $robotObservedId = ""
-          $robotVerificationDepth = "NONE"
-          $robotReason = "Robot not connected over USB or robot radio."
-          $robotStatusLine = "Not connected — Reconnect and retry (do not run Initialize/Repair for a disconnected robot)."
-          $robotNextAction = "Reconnect and retry."
+        } elseif ($rRes.ExitCode -eq 2 -and (Test-Path -LiteralPath $robotJsonPath -PathType Leaf)) {
+          $isUnreachable = $false
+          try {
+            $rj2 = (Get-Content -LiteralPath $robotJsonPath -Raw -Encoding UTF8 -ErrorAction Stop) | ConvertFrom-Json -ErrorAction Stop
+            if ($null -ne $rj2 -and [string]$rj2.robotStatus -eq "UNREACHABLE") {
+              $isUnreachable = $true
+              if ($null -ne $rj2.PSObject.Properties['activeSettings'] -and (-not [string]::IsNullOrWhiteSpace([string]$rj2.activeSettings))) { $robotActiveSettings = [string]$rj2.activeSettings }
+              if ($null -ne $rj2.PSObject.Properties['recoveryStatus'] -and (-not [string]::IsNullOrWhiteSpace([string]$rj2.recoveryStatus))) { $robotRecoveryStatus = [string]$rj2.recoveryStatus }
+              if ($null -ne $rj2.PSObject.Properties['recoverySummary'] -and (-not [string]::IsNullOrWhiteSpace([string]$rj2.recoverySummary))) { $robotRecoverySummary = [string]$rj2.recoverySummary }
+            }
+          } catch { $isUnreachable = $false }
+          if ($isUnreachable) {
+            $robotDiagStatus = "NOT_CONNECTED"
+            $robotObservedId = ""
+            $robotVerificationDepth = "NONE"
+            $robotReason = "Robot not connected over USB or robot radio."
+            $robotStatusLine = "Not connected — Reconnect and retry Get Ready (do not run Initialize/Repair for a disconnected robot)."
+            $robotNextAction = "Reconnect and retry Get Ready."
+          } else {
+            $robotDiagStatus = "NOT_VERIFIED"
+            $robotObservedId = ""
+            $robotVerificationDepth = "NONE"
+            $robotReason = "Robot status check exited 2 without an unreachable status."
+            $robotStatusLine = "Not verified — $robotReason"
+            $robotNextAction = "Open Initialize/Repair to inspect the laptop setup."
+          }
           Add-CheckResult "robot_diag" "REQUIRED" "FAIL" "Attached Robot (Read-Only)" $robotStatusLine $robotNextAction $false
         } elseif (Test-Path -LiteralPath $robotJsonPath -PathType Leaf) {
           try {
             $rj = (Get-Content -LiteralPath $robotJsonPath -Raw -Encoding UTF8 -ErrorAction Stop) | ConvertFrom-Json -ErrorAction Stop
+            if ($null -eq $rj) { throw "Empty robot readiness JSON." }
             $robotObservedId = if ($null -ne $rj.PSObject.Properties['observedRobotId']) { [string]$rj.observedRobotId } else { [string]$rj.robotId }
             if ($null -ne $rj.PSObject.Properties['expectedRobotId'] -and (-not [string]::IsNullOrWhiteSpace([string]$rj.expectedRobotId))) { $robotExpectedId = [string]$rj.expectedRobotId }
             $robotDiagId = $robotObservedId
             $robotVerificationDepth = [string]$rj.verificationDepth
+            if ($null -ne $rj.PSObject.Properties['activeSettings'] -and (-not [string]::IsNullOrWhiteSpace([string]$rj.activeSettings))) { $robotActiveSettings = [string]$rj.activeSettings }
+            if ($null -ne $rj.PSObject.Properties['recoveryStatus'] -and (-not [string]::IsNullOrWhiteSpace([string]$rj.recoveryStatus))) { $robotRecoveryStatus = [string]$rj.recoveryStatus }
+            if ($null -ne $rj.PSObject.Properties['recoverySummary'] -and (-not [string]::IsNullOrWhiteSpace([string]$rj.recoverySummary))) { $robotRecoverySummary = [string]$rj.recoverySummary }
             $robotHardwareHold = [bool]$rj.hardwareHold
             $robotHardwareStatus = [string]$rj.hardwareClearanceStatus
             if ($null -ne $rj.PSObject.Properties['expectedClearanceStatus'] -and (-not [string]::IsNullOrWhiteSpace([string]$rj.expectedClearanceStatus))) { $robotExpectedClearanceStatus = [string]$rj.expectedClearanceStatus }
@@ -1763,14 +1790,14 @@ try {
             $robotDiagStatus = "NOT_VERIFIED"
             $robotReason = "Structured robot readiness result was unreadable."
             $robotStatusLine = "Not verified — $robotReason"
-            $robotNextAction = "Retry Get Ready or inspect report."
+            $robotNextAction = "Retry Get Ready."
             Add-CheckResult "robot_diag" "REQUIRED" "FAIL" "Attached Robot (Read-Only)" $robotStatusLine $robotNextAction $false
           }
         } else {
           $robotDiagStatus = "NOT_VERIFIED"
           $robotReason = "Robot status check exited $($rRes.ExitCode) without a structured readiness result."
           $robotStatusLine = "Not verified — $robotReason"
-          $robotNextAction = "Retry Get Ready or open Initialize/Repair."
+          $robotNextAction = "Open Initialize/Repair to inspect the laptop setup."
           Add-CheckResult "robot_diag" "REQUIRED" "FAIL" "Attached Robot (Read-Only)" $robotStatusLine $robotNextAction $false
         }
       }
@@ -1782,10 +1809,14 @@ try {
     $laptopReqFail = 0
     $optWarn = 0
     $failedIds = New-Object System.Collections.Generic.List[string]
+    $laptopFailedIds = New-Object System.Collections.Generic.List[string]
     foreach ($r in $checkResults) {
       if ($r.Tier -eq "REQUIRED" -and ($r.Status -eq "FAIL" -or $r.Status -eq "WARN")) {
         $reqFail++
-        if ($r.Id -ne "robot_diag" -and $r.Id -ne "interrupted_setup") { $laptopReqFail++ }
+        if ($r.Id -ne "robot_diag" -and $r.Id -ne "interrupted_setup") {
+          $laptopReqFail++
+          $laptopFailedIds.Add($r.Id) | Out-Null
+        }
         $failedIds.Add($r.Id) | Out-Null
       } elseif ($r.Status -eq "WARN" -or $r.Status -eq "FAIL") {
         $optWarn++
@@ -1803,12 +1834,12 @@ try {
     } elseif (-not [string]::IsNullOrEmpty($robotNextAction)) {
       $robotNextAction
     } else {
-      "Open Initialize/Repair or ask a mentor."
+      "Stop and ask a mentor."
     }
     $finalReason = if ($overallPass) {
       "Laptop and robot checks passed ($robotVerificationDepth; hardware clearance CLEARED)."
     } elseif (-not $laptopPassed) {
-      "Laptop checks blocked ($($failedIds -join ', '))."
+      "Laptop checks blocked ($($laptopFailedIds -join ', '))."
     } elseif (-not [string]::IsNullOrEmpty($interruptedNote)) {
       $interruptedNote
     } else {
@@ -1828,12 +1859,17 @@ try {
     $dispRobotName = if (-not [string]::IsNullOrWhiteSpace($robotObservedId)) { $robotObservedId } else { "unknown" }
     $dispExpected = if (-not [string]::IsNullOrWhiteSpace($robotExpectedId)) { $robotExpectedId } else { "none" }
     $clrDisplay = if ($robotExpectedClearanceStatus -ne $robotHardwareStatus -and (-not [string]::IsNullOrWhiteSpace($robotExpectedClearanceStatus))) { "$robotHardwareStatus (expected $dispExpected clearance: $robotExpectedClearanceStatus)" } else { $robotHardwareStatus }
+    $cfgDisplay = if (-not [string]::IsNullOrWhiteSpace($robotActiveSettings)) { $robotActiveSettings } else { "UNKNOWN" }
+    $recDisplay = if (-not [string]::IsNullOrWhiteSpace($robotRecoverySummary)) { "$robotRecoveryStatus ($robotRecoverySummary)" } else { $robotRecoveryStatus }
     Write-Host ("Expected robot      : {0}" -f $dispExpected) -ForegroundColor Cyan
     Write-Host ("Observed robot      : {0} (match to physical label)" -f $dispRobotName) -ForegroundColor Cyan
     Write-Host ("Robot status        : {0}" -f $robotStatusLine) -ForegroundColor Cyan
+    Write-Host ("Active settings     : {0}" -f $cfgDisplay) -ForegroundColor Cyan
+    Write-Host ("Recovery backup     : {0}" -f $recDisplay) -ForegroundColor Cyan
     Write-Host ("Verification depth  : {0}" -f $robotVerificationDepth) -ForegroundColor Cyan
     Write-Host ("Hardware clearance  : {0}" -f $clrDisplay) -ForegroundColor Cyan
     Write-Host ("Next action         : {0}" -f $finalNext) -ForegroundColor Yellow
+    Write-Host ("Enable notice       : {0}" -f $enableNotice) -ForegroundColor Yellow
     $displayMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $tDispStartMs
     $totalElapsedMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $launchOriginMs
     if ($totalElapsedMs -gt $deadlineTotalMs) {
@@ -1844,6 +1880,11 @@ try {
       $robotDiagId = ""
       $dispRobotName = "unknown"
       $robotVerificationDepth = "NONE"
+      $robotActiveSettings = "UNKNOWN (timed out)"
+      $robotRecoveryStatus = "UNKNOWN"
+      $robotRecoverySummary = "timed out before result finished"
+      $cfgDisplay = $robotActiveSettings
+      $recDisplay = "$robotRecoveryStatus ($robotRecoverySummary)"
       $robotHardwareHold = $true
       $robotHardwareStatus = "UNRESOLVED"
       $clrDisplay = "UNRESOLVED"
@@ -1870,7 +1911,7 @@ try {
     $hwHoldTok = if ($robotHardwareHold) { "true" } else { "false" }
     $clrMatchTok = if ($robotClearanceMatches) { "true" } else { "false" }
     $timedOutTok = if ($robotTimedOut) { "true" } else { "false" }
-    $readinessJson = "{`n  `"schemaVersion`": 1,`n  `"attemptId`": `"$(Escape-JsonString $attemptId)`",`n  `"mode`": `"GET_READY`",`n  `"laptopStatus`": `"$laptopStateTok`",`n  `"laptopOnlyPass`": $laptopOnlyTok,`n  `"robotStatus`": `"$(Escape-JsonString $robotDiagStatus)`",`n  `"expectedRobotId`": `"$(Escape-JsonString $robotExpectedId)`",`n  `"observedRobotId`": `"$(Escape-JsonString $robotObservedId)`",`n  `"verificationDepth`": `"$(Escape-JsonString $robotVerificationDepth)`",`n  `"hardwareClearanceStatus`": `"$(Escape-JsonString $robotHardwareStatus)`",`n  `"expectedClearanceStatus`": `"$(Escape-JsonString $robotExpectedClearanceStatus)`",`n  `"hardwareClearanceMatches`": $clrMatchTok,`n  `"hardwareHold`": $hwHoldTok,`n  `"overallPass`": $overallTok,`n  `"timedOut`": $timedOutTok,`n  `"reason`": `"$(Escape-JsonString (ConvertTo-ShareableLine $finalReason))`",`n  `"nextAction`": `"$(Escape-JsonString (ConvertTo-ShareableLine $finalNext))`",`n  `"elapsedMs`": $totalElapsedMs,`n  `"launchMs`": $launchMs,`n  `"localChecksMs`": $localChecksMs,`n  `"robotReadMs`": $robotReadMs,`n  `"displayMs`": $displayMs`n}`n"
+    $readinessJson = "{`n  `"schemaVersion`": 1,`n  `"attemptId`": `"$(Escape-JsonString $attemptId)`",`n  `"mode`": `"GET_READY`",`n  `"laptopStatus`": `"$laptopStateTok`",`n  `"laptopOnlyPass`": $laptopOnlyTok,`n  `"robotStatus`": `"$(Escape-JsonString $robotDiagStatus)`",`n  `"expectedRobotId`": `"$(Escape-JsonString $robotExpectedId)`",`n  `"observedRobotId`": `"$(Escape-JsonString $robotObservedId)`",`n  `"activeSettings`": `"$(Escape-JsonString (ConvertTo-ShareableLine $cfgDisplay))`",`n  `"recoveryStatus`": `"$(Escape-JsonString $robotRecoveryStatus)`",`n  `"recoverySummary`": `"$(Escape-JsonString (ConvertTo-ShareableLine $robotRecoverySummary))`",`n  `"verificationDepth`": `"$(Escape-JsonString $robotVerificationDepth)`",`n  `"hardwareClearanceStatus`": `"$(Escape-JsonString $robotHardwareStatus)`",`n  `"expectedClearanceStatus`": `"$(Escape-JsonString $robotExpectedClearanceStatus)`",`n  `"hardwareClearanceMatches`": $clrMatchTok,`n  `"hardwareHold`": $hwHoldTok,`n  `"overallPass`": $overallTok,`n  `"timedOut`": $timedOutTok,`n  `"reason`": `"$(Escape-JsonString (ConvertTo-ShareableLine $finalReason))`",`n  `"nextAction`": `"$(Escape-JsonString (ConvertTo-ShareableLine $finalNext))`",`n  `"enableNotice`": `"$(Escape-JsonString $enableNotice)`",`n  `"elapsedMs`": $totalElapsedMs,`n  `"launchMs`": $launchMs,`n  `"localChecksMs`": $localChecksMs,`n  `"robotReadMs`": $robotReadMs,`n  `"displayMs`": $displayMs`n}`n"
     try { Write-TextAtomic (Join-Path $attemptDir "readiness-result.json") $readinessJson } catch { }
     if (-not [string]::IsNullOrWhiteSpace($ResultFile)) {
       try { Write-TextAtomic $ResultFile $readinessJson } catch { }
@@ -1881,9 +1922,12 @@ try {
         "Laptop status      : $laptopStateTok",
         "Expected robot     : $dispExpected",
         "Observed robot     : $dispRobotName",
+        "Active settings    : $(ConvertTo-ShareableLine $cfgDisplay)",
+        "Recovery backup    : $(ConvertTo-ShareableLine $recDisplay)",
         "Verification depth : $robotVerificationDepth",
         "Hardware clearance : $clrDisplay",
         "Next action        : $(ConvertTo-ShareableLine $finalNext)",
+        "Enable notice      : $enableNotice",
         "Elapsed            : ${totalElapsedMs} ms (launch=${launchMs}ms, local=${localChecksMs}ms, robot=${robotReadMs}ms, display=${displayMs}ms)"
       )
       try { Write-TextAtomic $ReadinessSummaryFile (($sumLines -join "`r`n") + "`r`n") } catch { }

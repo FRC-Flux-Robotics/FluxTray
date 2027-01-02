@@ -199,7 +199,9 @@ public final class FluxTrayTest {
               TraySetupAndLaptopTest::testGetReadyRepairPlanGates,
               TraySetupAndLaptopTest::testSessionNotesWizardProgressAndBatchedL1L2,
               TrayP0UsabilityTest::testBlocksSessionUpdatesDiagnosticsIncrementalPullAndAsyncAudio,
-              TraySetupAndLaptopTest::testCuj1aGetReadyAndCuj1bInitRepairContracts);
+              TraySetupAndLaptopTest::testCuj1aGetReadyAndCuj1bInitRepairContracts,
+              TrayStudentPracticeTest::testStudentGetReadySimulatedControllerGapsAndReadOnly,
+              TrayStudentPracticeTest::testOfflineStudentWorkflowAndBaselineRestore);
       int ran = 0;
       for (RunnableTest suite : suites) {
         suite.run();

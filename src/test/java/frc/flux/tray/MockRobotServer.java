@@ -423,7 +423,7 @@ public final class MockRobotServer implements RobotTransport {
     if (cmd.contains("sha256sum ")) {
       String p = extractSingleQuotedAfter(cmd, "sha256sum ");
       Path file = resolvePath(p);
-      if (!Files.isRegularFile(file)) {
+      if (!Files.isRegularFile(file) || !Files.isReadable(file)) {
         return new ExecResult(0, "", "");
       }
       return new ExecResult(0, DriveWatcherStateStore.sha256File(file) + "\n", "");
@@ -756,11 +756,12 @@ public final class MockRobotServer implements RobotTransport {
     StringBuilder out = new StringBuilder(1024);
     out.append(RemoteStatusProbe.META_HEADER_PREFIX).append(nonce).append('\n');
     appendBatchSection(out, nonce, "ARCH", exec("uname -m", null, null).stdout());
+    String marker = RemoteStatusProbe.unreadableMarker(nonce);
     appendBatchSection(
         out,
         nonce,
         "IDENTITY",
-        readFileTextOrEmpty(remoteHomeDir + "/" + FluxContracts.ROBOT_IDENTITY_FILENAME));
+        readFileTextOrMarker(remoteHomeDir + "/" + FluxContracts.ROBOT_IDENTITY_FILENAME, marker));
     appendBatchSection(out, nonce, "SERIAL", hardwareSerial + "\n");
     appendBatchSection(
         out,
@@ -768,40 +769,47 @@ public final class MockRobotServer implements RobotTransport {
         "HEARTBEAT",
         handleHeartbeatProbe("if [ -f " + RobotFileOps.shQuote(hbPath) + " ]").stdout());
     appendBatchSection(
-        out, nonce, "ROBOT_CMD", readFileTextOrEmpty(remoteHomeDir + "/robotCommand"));
+        out, nonce, "ROBOT_CMD", readFileTextOrMarker(remoteHomeDir + "/robotCommand", marker));
     appendBatchSection(
         out,
         nonce,
         "DEPLOY_STAMP",
-        readFileTextOrEmpty(remoteHomeDir + "/deploy/" + FluxContracts.DEPLOY_STAMP_FILENAME));
+        readFileTextOrMarker(
+            remoteHomeDir + "/deploy/" + FluxContracts.DEPLOY_STAMP_FILENAME, marker));
     appendBatchSection(
         out,
         nonce,
         "ACTIVE_PROFILE",
-        readFileTextOrEmpty(
-            remoteHomeDir + "/deploy/configs/" + frc.lib.fluxfig.FluxFig.ACTIVE_PROFILE_FILE));
-    appendBatchSection(
-        out,
-        nonce,
-        "PREV_JAR_EXISTS",
-        Files.isRegularFile(resolvePath(remoteHomeDir + "/jars/prev_stable.jar"))
-            ? "EXISTS\n"
-            : "");
-    appendBatchSection(
-        out,
-        nonce,
-        "PREV_DIR_EXISTS",
-        Files.isDirectory(resolvePath(remoteHomeDir + "/jars/prev_stable_deploy"))
-            ? "EXISTS\n"
-            : "");
+        readFileTextOrMarker(
+            remoteHomeDir + "/deploy/configs/" + frc.lib.fluxfig.FluxFig.ACTIVE_PROFILE_FILE,
+            marker));
+    Path prevJarPath = resolvePath(remoteHomeDir + "/jars/prev_stable.jar");
+    boolean prevJarOk =
+        Files.isRegularFile(prevJarPath)
+            && Files.isReadable(prevJarPath)
+            && Files.size(prevJarPath) > 0L;
+    appendBatchSection(out, nonce, "PREV_JAR_EXISTS", prevJarOk ? "EXISTS\n" : "");
+    Path prevDirPath = resolvePath(remoteHomeDir + "/jars/prev_stable_deploy");
+    boolean prevDirOk =
+        Files.isDirectory(prevDirPath)
+            && Files.isReadable(prevDirPath)
+            && Files.isExecutable(prevDirPath);
+    appendBatchSection(out, nonce, "PREV_DIR_EXISTS", prevDirOk ? "EXISTS\n" : "");
     appendBatchSection(
         out,
         nonce,
         "PREV_STAMP",
-        readFileTextOrEmpty(
-            remoteHomeDir + "/jars/prev_stable_deploy/" + FluxContracts.DEPLOY_STAMP_FILENAME));
+        readFileTextOrMarker(
+            remoteHomeDir + "/jars/prev_stable_deploy/" + FluxContracts.DEPLOY_STAMP_FILENAME,
+            marker));
+    Path prevParamsPath =
+        resolvePath(remoteHomeDir + "/jars/prev_stable_deploy/configs/parameters.csv");
     String prevParams =
-        readFileTextOrEmpty(remoteHomeDir + "/jars/prev_stable_deploy/configs/parameters.csv");
+        (Files.isRegularFile(prevParamsPath)
+                && Files.isReadable(prevParamsPath)
+                && Files.size(prevParamsPath) > 0L)
+            ? Files.readString(prevParamsPath, StandardCharsets.UTF_8)
+            : "";
     appendBatchSection(
         out,
         nonce,
@@ -811,7 +819,8 @@ public final class MockRobotServer implements RobotTransport {
         out,
         nonce,
         "LAST_STABLE_CFG_SHA",
-        readFileTextOrEmpty(remoteHomeDir + "/" + ConfigSwitcher.LAST_STABLE_CONFIG_SHA_FILE));
+        readFileTextOrMarker(
+            remoteHomeDir + "/" + ConfigSwitcher.LAST_STABLE_CONFIG_SHA_FILE, marker));
     appendBatchSection(
         out,
         nonce,
@@ -881,9 +890,20 @@ public final class MockRobotServer implements RobotTransport {
     return new ExecResult(0, out.toString(), "");
   }
 
-  private String readFileTextOrEmpty(String remoteFullPath) throws IOException {
+  private String readFileTextOrMarker(String remoteFullPath, String unreadableMarker)
+      throws IOException {
     Path file = resolvePath(remoteFullPath);
-    return Files.isRegularFile(file) ? Files.readString(file, StandardCharsets.UTF_8) : "";
+    if (!Files.exists(file) && !Files.isSymbolicLink(file)) {
+      return "";
+    }
+    if (!Files.isRegularFile(file) || !Files.isReadable(file)) {
+      return unreadableMarker;
+    }
+    try {
+      return Files.readString(file, StandardCharsets.UTF_8);
+    } catch (IOException ex) {
+      return unreadableMarker;
+    }
   }
 
   private static void appendBatchSection(

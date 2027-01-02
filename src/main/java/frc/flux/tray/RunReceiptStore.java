@@ -1007,7 +1007,7 @@ public final class RunReceiptStore {
               || isProblem(snapshot.state())
               || isProblem(archive.state())
               || isProblem(upload.state())
-              || audio.state() == ArtifactState.FAILED
+              || isProblem(audio.state())
               || laptopLogs.state() == ArtifactState.FAILED;
       String retryWhen;
       if (!needsAttention) {

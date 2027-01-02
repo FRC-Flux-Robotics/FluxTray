@@ -1893,12 +1893,15 @@ public final class FluxTrayMain {
       String hardwareSerial,
       String expectedHardwareSerial,
       String host,
+      String activeSettings,
+      String recoveryStatus,
+      String recoverySummary,
       long elapsedMs,
       long robotReadMs,
       String checkedAt) {
 
     String toJson() {
-      StringBuilder sb = new StringBuilder(640);
+      StringBuilder sb = new StringBuilder(768);
       sb.append("{\n");
       sb.append("  \"schemaVersion\": 1,\n");
       jsonStr(sb, "attemptId", attemptId, true);
@@ -1913,6 +1916,9 @@ public final class FluxTrayMain {
       jsonStr(sb, "expectedClearanceStatus", expectedClearanceStatus, true);
       sb.append("  \"hardwareClearanceMatches\": ").append(hardwareClearanceMatches).append(",\n");
       sb.append("  \"hardwareHold\": ").append(hardwareHold).append(",\n");
+      jsonStr(sb, "activeSettings", activeSettings, true);
+      jsonStr(sb, "recoveryStatus", recoveryStatus, true);
+      jsonStr(sb, "recoverySummary", recoverySummary, true);
       jsonStr(sb, "reason", reason, true);
       jsonStr(sb, "nextAction", nextAction, true);
       jsonStr(sb, "robotId", robotId, true);
@@ -2029,10 +2035,7 @@ public final class FluxTrayMain {
       String effSummary =
           (effectiveCfg != null && !effectiveCfg.isBlank())
               ? effectiveCfg
-              : (meta != null
-                  ? RobotSetupStateStore.formatEffectiveConfigSummary(
-                      meta.activeProfileRaw(), meta.newestRunMeta())
-                  : "");
+              : (meta != null ? RobotSetupStateStore.formatEffectiveConfigSummary(meta) : "");
       RobotSetupStateStore.VerifiedBaseline baseline =
           new RobotSetupStateStore.VerifiedBaseline(
               cleanLaptop,
@@ -2226,7 +2229,10 @@ public final class FluxTrayMain {
     String expectedSerial = RobotSetupStateStore.registeredSerialForRobot(expectedRobot).orElse("");
     String reason =
         "Robot check exceeded deadline (" + options.deadlineMs() + " ms); late results discarded.";
-    String next = "Reconnect and retry (or check cable/radio; do not start repair on timeout).";
+    String next = "Reconnect and retry Get Ready (do not run repair on timeout).";
+    String activeSettings = "UNKNOWN (timed out)";
+    String recoveryStatus = "UNKNOWN";
+    String recoverySummary = "timed out before recovery copy was read";
     ReadinessResult rr =
         new ReadinessResult(
             options.attemptId(),
@@ -2249,14 +2255,25 @@ public final class FluxTrayMain {
             "",
             expectedSerial,
             robot.activeHost(),
+            activeSettings,
+            recoveryStatus,
+            recoverySummary,
             elapsedMs,
             elapsedMs,
             checkedAt);
-    StringBuilder sb = new StringBuilder(256);
+    StringBuilder sb = new StringBuilder(384);
+    sb.append("Effective Config  : ").append(activeSettings).append('\n');
+    sb.append("Recovery Copy     : ")
+        .append(recoveryStatus)
+        .append(" (")
+        .append(recoverySummary)
+        .append(")\n");
+    sb.append("Hardware Clearance: HOLD [UNRESOLVED] — robot check timed out\n");
     sb.append("Verification Mode : TIMED_OUT\n");
     sb.append("Verification Depth: NONE\n");
     sb.append("Setup Verdict     : Not verified — ").append(reason).append('\n');
     sb.append("Next Action       : ").append(next).append('\n');
+    sb.append("Enable Notice     : ").append(RobotSetupStateStore.ENABLE_NOTICE).append('\n');
     sb.append("Elapsed Ms        : ").append(elapsedMs).append('\n');
     return new StatusRunOutcome(TIMEOUT_EXIT_CODE, sb.toString(), rr);
   }
@@ -2282,7 +2299,11 @@ public final class FluxTrayMain {
             false,
             RobotFileOps.RobotDiagnostics.empty());
     String reason = "Robot controller did not respond over USB or robot radio.";
-    String next = "Reconnect and retry (do not run Initialize/Repair for a disconnected robot).";
+    String next =
+        "Reconnect and retry Get Ready (do not run Initialize/Repair for a disconnected robot).";
+    String activeSettings = "UNKNOWN (robot unreachable)";
+    String recoveryStatus = "UNKNOWN";
+    String recoverySummary = "robot unreachable";
     ReadinessResult rr =
         new ReadinessResult(
             options.attemptId(),
@@ -2305,14 +2326,26 @@ public final class FluxTrayMain {
             "",
             expectedSerial,
             robot.activeHost(),
+            activeSettings,
+            recoveryStatus,
+            recoverySummary,
             elapsedMs,
             readMs,
             checkedAt);
-    StringBuilder sb = new StringBuilder(256);
+    StringBuilder sb = new StringBuilder(384);
     sb.append(formatStatusRecord(unreachable));
+    sb.append("Effective Config  : ").append(activeSettings).append('\n');
+    sb.append("Recovery Copy     : ")
+        .append(recoveryStatus)
+        .append(" (")
+        .append(recoverySummary)
+        .append(")\n");
+    sb.append("Hardware Clearance: HOLD [UNRESOLVED] — robot unreachable\n");
     sb.append("Verification Mode : UNREACHABLE\n");
     sb.append("Setup Verdict     : Robot unreachable — ").append(reason).append('\n');
     sb.append("Next Action       : ").append(next).append('\n');
+    sb.append("Enable Notice     : ").append(RobotSetupStateStore.ENABLE_NOTICE).append('\n');
+    sb.append("Elapsed Ms        : ").append(elapsedMs).append('\n');
     return new StatusRunOutcome(2, sb.toString(), rr);
   }
 
@@ -2390,13 +2423,18 @@ public final class FluxTrayMain {
         return buildUnreachableOutcome(robot, options, startNs, readMs);
       }
       String identity = "";
+      String identityError = "";
       String serial = "";
       if (meta != null) {
-        identity = meta.toIdentityResolution().robotId();
+        RobotFileOps.IdentityResolution idRes = meta.toIdentityResolution();
+        identity = idRes.robotId();
+        identityError = idRes.error();
         serial = meta.hardwareSerial();
       } else {
         try {
-          identity = robot.detectRobotIdentity();
+          RobotFileOps.IdentityResolution idRes = robot.inspectRobotIdentity();
+          identity = idRes.robotId();
+          identityError = idRes.error();
         } catch (IOException ignored) {
         }
         try {
@@ -2492,6 +2530,7 @@ public final class FluxTrayMain {
       String metaRobot = "UNKNOWN";
       String metaGit = "UNKNOWN";
       String metaCfg = "UNKNOWN";
+      String metaCh = "UNKNOWN";
       RobotFileOps.RemoteFileWithMtime metaFile = null;
       try {
         metaFile =
@@ -2502,7 +2541,7 @@ public final class FluxTrayMain {
           metaRobot = FluxJson.optionalString(parsedMeta, "robotId", "UNKNOWN");
           metaGit = FluxJson.optionalString(parsedMeta, "gitSha", "UNKNOWN");
           metaCfg = FluxJson.optionalString(parsedMeta, FluxContracts.CONFIG_SHA256_KEY, "UNKNOWN");
-          String metaCh = FluxJson.optionalString(parsedMeta, "configChannel", "UNKNOWN");
+          metaCh = FluxJson.optionalString(parsedMeta, "configChannel", "UNKNOWN");
           String metaPreset = FluxJson.optionalString(parsedMeta, "configPreset", "default");
           out.println(
               "Run Metadata      : robot="
@@ -2521,22 +2560,29 @@ public final class FluxTrayMain {
       } catch (IOException | IllegalArgumentException ex) {
         out.println("Run Metadata      : UNKNOWN (unreadable)");
       }
+      boolean activeProfileUnreadable = meta != null && meta.activeProfileUnreadable();
       String effectiveConfig =
-          meta != null
-              ? RobotSetupStateStore.formatEffectiveConfigSummary(meta.activeProfileRaw(), metaFile)
-              : RobotSetupStateStore.readEffectiveConfigSummary(robot);
+          activeProfileUnreadable
+              ? "UNKNOWN (active-profile.txt unreadable)"
+              : (meta != null
+                  ? RobotSetupStateStore.formatEffectiveConfigSummary(
+                      meta.activeProfileRaw(), metaFile)
+                  : RobotSetupStateStore.readEffectiveConfigSummary(robot));
       FluxFig.ActiveProfileDirective activeDir = null;
-      String directiveError = null;
-      try {
-        String rawDir =
-            meta != null
-                ? meta.activeProfileRaw()
-                : robot.readRemoteText("deploy/configs/" + FluxFig.ACTIVE_PROFILE_FILE);
-        if (rawDir != null && !rawDir.isBlank()) {
-          activeDir = FluxFig.parseActiveProfileDirective(rawDir);
+      String directiveError = activeProfileUnreadable ? "active-profile.txt is unreadable" : null;
+      if (directiveError == null) {
+        try {
+          String rawDir =
+              meta != null
+                  ? meta.activeProfileRaw()
+                  : robot.readRemoteText("deploy/configs/" + FluxFig.ACTIVE_PROFILE_FILE);
+          if (rawDir != null && !rawDir.isBlank()) {
+            activeDir = FluxFig.parseActiveProfileDirective(rawDir);
+          }
+        } catch (IOException | IllegalArgumentException ex) {
+          directiveError =
+              ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
         }
-      } catch (IOException | IllegalArgumentException ex) {
-        directiveError = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
       }
       RobotSetupStateStore setupStore =
           options.stateDir() != null
@@ -2630,13 +2676,16 @@ public final class FluxTrayMain {
           computeReadOnlySetupVerdict(
               rawExpected,
               identity,
+              identityError,
               serialMatch,
               hbTag,
               status.deployStamp(),
+              meta != null && meta.deployStampUnreadable(),
               runMetaPresent,
               metaRobot,
               metaGit,
               metaCfg,
+              metaCh,
               effectiveConfig,
               activeDir,
               directiveError,
@@ -2875,10 +2924,14 @@ public final class FluxTrayMain {
                     + (serial == null || serial.isBlank() ? "UNKNOWN" : serial)
                     + ")."
                 : "Hardware hold (" + effectiveClearanceStatus + "): " + clearance.reason();
-        verdict = verdict + " — Hardware hold (not cleared for practice)";
+        String swNote =
+            quick && "QUICK_METADATA".equals(verificationDepth)
+                ? "software matched quick metadata check"
+                : "software matched approved bundle";
+        verdict = "Hardware hold — not cleared for practice (" + swNote + "; stay Disabled)";
         nextAction =
-            "Hardware hold — stay Disabled and get a mentor to record hardware clearance (software"
-                + " repair cannot clear a hardware hold).";
+            "Stay Disabled and ask a mentor to record hardware clearance (software repair cannot"
+                + " clear a hardware hold).";
         exitCode = 1;
       } else {
         reason = verdict;
@@ -2889,9 +2942,9 @@ public final class FluxTrayMain {
         } else if ("NEEDS_REPAIR".equals(robotStatus)) {
           nextAction = "Open Initialize/Repair.";
         } else if ("NOT_VERIFIED".equals(robotStatus)) {
-          nextAction = "Reconnect and retry (or run full verification in Initialize/Repair).";
+          nextAction = "Reconnect and retry Get Ready (do not run repair yet).";
         } else {
-          nextAction = "Stop and get a mentor (do not reinstall).";
+          nextAction = "Stop and ask a mentor (do not reinstall).";
         }
         exitCode = 1;
       }
@@ -2953,6 +3006,9 @@ public final class FluxTrayMain {
               serial != null ? serial : "",
               regSerial.orElse(""),
               robot.activeHost(),
+              effectiveConfig,
+              recoveryCopy.state(),
+              recoveryCopy.summary(),
               elapsedMs,
               readMs,
               checkedAt);
@@ -2978,6 +3034,8 @@ public final class FluxTrayMain {
                 || serialMatch.startsWith("UNREGISTERED")))
         || (consistencyVerdict != null
             && (consistencyVerdict.contains("Expected robot")
+                || consistencyVerdict.contains("robot-identity.txt")
+                || consistencyVerdict.contains("Robot identity")
                 || consistencyVerdict.contains("CAN device firmware")))) {
       return "BLOCKED";
     }
@@ -2987,13 +3045,16 @@ public final class FluxTrayMain {
   private static String computeReadOnlySetupVerdict(
       String expectedRobot,
       String observedIdentity,
+      String identityError,
       String serialMatch,
       String hbTag,
       PackageDeployer.DeployStamp stamp,
+      boolean deployStampUnreadable,
       boolean runMetaPresent,
       String metaRobot,
       String metaGit,
       String metaCfg,
+      String metaCh,
       String effectiveConfig,
       FluxFig.ActiveProfileDirective activeDir,
       String directiveError,
@@ -3016,6 +3077,9 @@ public final class FluxTrayMain {
           + serialMatch
           + "); verify with a mentor.";
     }
+    if (identityError != null && !identityError.isBlank()) {
+      return "Robot check blocked — " + identityError;
+    }
     if (RobotFileOps.isUnknownRobotIdentity(observedIdentity)
         || (!expectedRobot.isBlank() && !expectedRobot.equalsIgnoreCase(observedIdentity.trim()))) {
       return "Robot check blocked — Expected robot "
@@ -3026,6 +3090,11 @@ public final class FluxTrayMain {
     }
     if (hasFwMismatch) {
       return "Robot check blocked — Update mismatched CAN device firmware in Phoenix Tuner X.";
+    }
+    if (deployStampUnreadable) {
+      return "Robot check blocked — Deploy stamp ("
+          + FluxContracts.DEPLOY_STAMP_FILENAME
+          + ") is unreadable; run guided Initialize Robot.";
     }
     if (stamp == null) {
       if ("FRESH_DISABLED".equals(hbTag) && scan.isOk() && scan.lines().isEmpty()) {
@@ -3081,6 +3150,14 @@ public final class FluxTrayMain {
           + ", mode="
           + activeDir.mode()
           + "); reset settings to STABLE or run guided Initialize Robot.";
+    }
+    if (metaCh != null
+        && !metaCh.isBlank()
+        && !"UNKNOWN".equalsIgnoreCase(metaCh)
+        && !"STABLE".equalsIgnoreCase(metaCh)) {
+      return "Robot check blocked — Running config channel ("
+          + metaCh
+          + ") is not STABLE; reset settings to STABLE in Initialize/Repair.";
     }
     if (!stamp.configSha().isBlank() && !stamp.configSha().equalsIgnoreCase(metaCfg)) {
       String dirSha = activeDir != null ? activeDir.expectedConfigSha256() : "";

@@ -33,6 +33,8 @@ final class RemoteStatusProbe {
 
   static final String META_HEADER_PREFIX = "FLUX_BATCH_PROBE_V1:";
   static final String HASH_HEADER_PREFIX = "FLUX_BATCH_HASH_V1:";
+  static final String EMPTY_FILE_SHA256 =
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
   static final Duration HASH_TIMEOUT =
       Duration.ofSeconds(SshRobotTransport.COMMAND_TIMEOUT_SEC * 3L);
 
@@ -57,7 +59,10 @@ final class RemoteStatusProbe {
       RemoteFileWithMtime runMetaInternal,
       RemoteFileWithMtime runMetaUsb,
       RobotDiagnostics diagnostics,
-      LogErrorScanResult logScan) {
+      LogErrorScanResult logScan,
+      boolean identityUnreadable,
+      boolean deployStampUnreadable,
+      boolean activeProfileUnreadable) {
 
     RemoteFileWithMtime newestRunMeta() {
       if (runMetaUsb != null
@@ -95,6 +100,11 @@ final class RemoteStatusProbe {
     }
 
     IdentityResolution toIdentityResolution() {
+      if (identityUnreadable) {
+        return new IdentityResolution(
+            RobotFileOps.UNKNOWN_ROBOT_IDENTITY,
+            FluxContracts.ROBOT_IDENTITY_FILENAME + " is unreadable");
+      }
       return RobotFileOps.inspectRobotIdentityFromValues(identityRaw, heartbeatStatus());
     }
 
@@ -103,7 +113,10 @@ final class RemoteStatusProbe {
     }
 
     RecoveryCopyStatus toFullRecoveryCopyStatus(HashSnapshot hashes) {
-      boolean jarOk = hashes != null && hashes.prevJarSha() != null;
+      boolean jarOk =
+          hashes != null
+              && hashes.prevJarSha() != null
+              && !EMPTY_FILE_SHA256.equalsIgnoreCase(hashes.prevJarSha());
       boolean dirOk = hashes != null && hashes.prevDeploySha() != null;
       return evaluateRecovery(jarOk, dirOk, false);
     }
@@ -161,60 +174,70 @@ final class RemoteStatusProbe {
     return "@@FLUX_END_" + nonce + "@@";
   }
 
+  static String unreadableMarker(String nonce) {
+    return "@@FLUX_UNREADABLE_" + nonce + "@@";
+  }
+
   static String buildMetadataScript(String remoteHomeDir, String heartbeatPath, String nonce) {
     String home = remoteHomeDir != null ? remoteHomeDir : "/home/lvuser";
     StringBuilder sb = new StringBuilder(2048);
     sb.append("printf '").append(META_HEADER_PREFIX).append("%s\\n' ").append(q(nonce));
+    sb.append("; u=")
+        .append(q(unreadableMarker(nonce)))
+        .append(
+            "; c(){ if [ -e \"$1\" ]||[ -L \"$1\" ];then [ -f \"$1\" ]&&[ -r \"$1\" ]&&cat"
+                + " \"$1\" 2>/dev/null||printf %s \"$u\";fi; }");
     appendSection(sb, nonce, "ARCH", "uname -m 2>/dev/null || true");
     appendSection(
-        sb, nonce, "IDENTITY", catIfFile(home + "/" + FluxContracts.ROBOT_IDENTITY_FILENAME));
+        sb, nonce, "IDENTITY", "c " + q(home + "/" + FluxContracts.ROBOT_IDENTITY_FILENAME));
     appendSection(sb, nonce, "SERIAL", RobotFileOps.buildReadHardwareSerialCommand());
     appendSection(
         sb, nonce, "HEARTBEAT", RobotHeartbeatGuard.buildReadSampleCommand(heartbeatPath));
-    appendSection(sb, nonce, "ROBOT_CMD", catIfFile(home + "/robotCommand"));
+    appendSection(sb, nonce, "ROBOT_CMD", "c " + q(home + "/robotCommand"));
     appendSection(
         sb,
         nonce,
         "DEPLOY_STAMP",
-        catIfFile(home + "/deploy/" + FluxContracts.DEPLOY_STAMP_FILENAME));
+        "c " + q(home + "/deploy/" + FluxContracts.DEPLOY_STAMP_FILENAME));
     appendSection(
         sb,
         nonce,
         "ACTIVE_PROFILE",
-        catIfFile(home + "/deploy/configs/" + FluxFig.ACTIVE_PROFILE_FILE));
-    String prevJar = q(home + "/jars/prev_stable.jar");
+        "c " + q(home + "/deploy/configs/" + FluxFig.ACTIVE_PROFILE_FILE));
     appendSection(
         sb,
         nonce,
         "PREV_JAR_EXISTS",
-        "if [ -f " + prevJar + " ] && [ -r " + prevJar + " ]; then echo EXISTS; fi");
+        "p="
+            + q(home + "/jars/prev_stable.jar")
+            + "; [ -f \"$p\" ]&&[ -r \"$p\" ]&&[ -s \"$p\" ]"
+            + "&&echo EXISTS");
     appendSection(
         sb,
         nonce,
         "PREV_DIR_EXISTS",
-        "if [ -d " + q(home + "/jars/prev_stable_deploy") + " ]; then echo EXISTS; fi");
+        "p="
+            + q(home + "/jars/prev_stable_deploy")
+            + "; [ -d \"$p\" ]&&[ -r \"$p\" ]&&[ -x"
+            + " \"$p\" ]&&echo EXISTS");
     appendSection(
         sb,
         nonce,
         "PREV_STAMP",
-        catIfFile(home + "/jars/prev_stable_deploy/" + FluxContracts.DEPLOY_STAMP_FILENAME));
-    String prevParams = q(home + "/jars/prev_stable_deploy/configs/parameters.csv");
+        "c " + q(home + "/jars/prev_stable_deploy/" + FluxContracts.DEPLOY_STAMP_FILENAME));
     appendSection(
         sb,
         nonce,
         "PREV_PARAMS",
-        "if [ -f "
-            + prevParams
-            + " ] && [ -r "
-            + prevParams
-            + " ]; then head -n 20 "
-            + prevParams
-            + "; fi");
+        "p="
+            + q(home + "/jars/prev_stable_deploy/configs/parameters.csv")
+            + "; [ -f \"$p\" ]&&[ -r \"$p\" ]&&[ -s \"$p\" ]&&head -n 20 \"$p\" 2>/dev/null"
+            + "||true");
     appendSection(
         sb,
         nonce,
         "LAST_STABLE_CFG_SHA",
-        catIfFile(home + "/" + ConfigSwitcher.LAST_STABLE_CONFIG_SHA_FILE));
+        "c " + q(home + "/" + ConfigSwitcher.LAST_STABLE_CONFIG_SHA_FILE));
     appendSection(
         sb,
         nonce,
@@ -283,7 +306,7 @@ final class RemoteStatusProbe {
     if (parsedOpt.isEmpty()) {
       return Optional.empty();
     }
-    return Optional.of(decodeMetadata(parsedOpt.get()));
+    return Optional.of(decodeMetadata(parsedOpt.get(), nonce));
   }
 
   /**
@@ -377,8 +400,14 @@ final class RemoteStatusProbe {
   }
 
   static MetadataSnapshot decodeMetadata(Map<String, String> sec) throws IOException {
+    return decodeMetadata(sec, null);
+  }
+
+  static MetadataSnapshot decodeMetadata(Map<String, String> sec, String nonce) throws IOException {
+    String unreadable = (nonce != null && !nonce.isEmpty()) ? unreadableMarker(nonce) : null;
     String arch = safeTrim(sec.get("ARCH"));
-    String identityRaw = emptyToNull(sec.get("IDENTITY"));
+    boolean identityUnreadable = isUnreadable(sec.get("IDENTITY"), unreadable);
+    String identityRaw = identityUnreadable ? null : emptyToNull(sec.get("IDENTITY"));
     String serial = RobotFileOps.parseHardwareSerialOutput(sec.get("SERIAL"));
     RobotHeartbeatGuard.HeartbeatSample hbSample = null;
     String hbErr = "";
@@ -387,15 +416,25 @@ final class RemoteStatusProbe {
     } catch (IOException ex) {
       hbErr = ex.getMessage() != null ? ex.getMessage() : "heartbeat parse error";
     }
-    String activeJar = RobotFileOps.parseJarPathFromRobotCommand(emptyToNull(sec.get("ROBOT_CMD")));
-    String deployStampRaw = emptyToNull(sec.get("DEPLOY_STAMP"));
+    String robotCmdRaw =
+        isUnreadable(sec.get("ROBOT_CMD"), unreadable) ? null : emptyToNull(sec.get("ROBOT_CMD"));
+    String activeJar = RobotFileOps.parseJarPathFromRobotCommand(robotCmdRaw);
+    boolean deployStampUnreadable = isUnreadable(sec.get("DEPLOY_STAMP"), unreadable);
+    String deployStampRaw = deployStampUnreadable ? null : emptyToNull(sec.get("DEPLOY_STAMP"));
     DeployStamp deployStamp = DeployStamp.fromJson(deployStampRaw);
-    String activeProfileRaw = emptyToNull(sec.get("ACTIVE_PROFILE"));
+    boolean activeProfileUnreadable = isUnreadable(sec.get("ACTIVE_PROFILE"), unreadable);
+    String activeProfileRaw =
+        activeProfileUnreadable ? null : emptyToNull(sec.get("ACTIVE_PROFILE"));
     boolean prevJarExists = nonNull(sec.get("PREV_JAR_EXISTS")).contains("EXISTS");
     boolean prevDirExists = nonNull(sec.get("PREV_DIR_EXISTS")).contains("EXISTS");
-    DeployStamp prevStamp = DeployStamp.fromJson(emptyToNull(sec.get("PREV_STAMP")));
+    String prevStampRaw =
+        isUnreadable(sec.get("PREV_STAMP"), unreadable) ? null : emptyToNull(sec.get("PREV_STAMP"));
+    DeployStamp prevStamp = DeployStamp.fromJson(prevStampRaw);
     boolean prevParamsReadable = !nonNull(sec.get("PREV_PARAMS")).isBlank();
-    String lastStableCfgSha = safeTrim(sec.get("LAST_STABLE_CFG_SHA"));
+    String lastStableCfgSha =
+        isUnreadable(sec.get("LAST_STABLE_CFG_SHA"), unreadable)
+            ? ""
+            : safeTrim(sec.get("LAST_STABLE_CFG_SHA"));
     RemoteFileWithMtime runMetaInt =
         parseMetaSafe("logs/" + FluxContracts.RUN_META_FILENAME, sec.get("RUN_META_INT"));
     RemoteFileWithMtime runMetaUsb =
@@ -422,7 +461,10 @@ final class RemoteStatusProbe {
         runMetaInt,
         runMetaUsb,
         diag,
-        logScan);
+        logScan,
+        identityUnreadable,
+        deployStampUnreadable,
+        activeProfileUnreadable);
   }
 
   private static RemoteFileWithMtime parseMetaSafe(String rel, String raw) {
@@ -443,9 +485,11 @@ final class RemoteStatusProbe {
     sb.append("; printf '\\n").append(sectionMarker(nonce, name)).append("\\n'; ").append(cmd);
   }
 
-  private static String catIfFile(String fullPath) {
-    String qp = q(fullPath);
-    return "if [ -f " + qp + " ]; then cat " + qp + "; fi";
+  private static boolean isUnreadable(String raw, String marker) {
+    if (marker == null || raw == null) {
+      return false;
+    }
+    return marker.equals(raw.trim()) || raw.endsWith(marker);
   }
 
   private static String shaIfFile(String fullPath) {

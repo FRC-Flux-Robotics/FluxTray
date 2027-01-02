@@ -374,6 +374,16 @@ public final class RobotSetupStateStore {
     return formatEffectiveConfigSummary(rawDir, rf);
   }
 
+  static String formatEffectiveConfigSummary(RemoteStatusProbe.MetadataSnapshot meta) {
+    if (meta == null) {
+      return "UNKNOWN (no metadata snapshot)";
+    }
+    if (meta.activeProfileUnreadable()) {
+      return "UNKNOWN (active-profile.txt unreadable)";
+    }
+    return formatEffectiveConfigSummary(meta.activeProfileRaw(), meta.newestRunMeta());
+  }
+
   static String formatEffectiveConfigSummary(String rawDir, RobotFileOps.RemoteFileWithMtime rf) {
     String directivePart = "";
     try {
@@ -1501,9 +1511,7 @@ public final class RobotSetupStateStore {
             ownerErr.get());
       }
       String effectiveConfig =
-          meta != null
-              ? formatEffectiveConfigSummary(meta.activeProfileRaw(), meta.newestRunMeta())
-              : readEffectiveConfigSummary(recovery);
+          meta != null ? formatEffectiveConfigSummary(meta) : readEffectiveConfigSummary(recovery);
       RemoteStatusProbe.HashSnapshot hashes = null;
       String hashErr = null;
       if (meta != null) {
